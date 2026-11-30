@@ -265,7 +265,7 @@ class BudgetPhaseOneTests(unittest.TestCase):
         self.assertEqual((3, 1, 3), (defaults["monthlyDays"], defaults["quarterlyMonths"], defaults["annualMonths"]))
         for invalidValue in (None, "", "-1", "1.5"):
             with self.subTest(invalidValue=invalidValue):
-                with self.assertRaisesRegex(ValidationError, "nonnegative whole numbers"):
+                with self.assertRaisesRegex(ValidationError, "Monthly Suggestion Window must be a nonnegative whole number"):
                     setBudgetSuggestionWindows(self.connection, invalidValue, "1", "3")
 
     def testComingUpIncludesOnlyActiveDatedPlansWithinSevenDays(self):

@@ -34,6 +34,18 @@ class PeriodTests(unittest.TestCase):
         self.assertEqual(("2025-12-01", "2025-12-31", 31), reportingPeriod("lastMonth", today=date(2026, 1, 10)))
         self.assertEqual(("2026-01-01", "2026-01-10", 10), reportingPeriod("yearToDate", today=date(2026, 1, 10)))
 
+    def testCalendarQuarterBoundariesAndDayCounts(self):
+        cases = (
+            ("thisQuarter", date(2024, 3, 31), "2024-01-01", "2024-03-31", 91),
+            ("lastQuarter", date(2024, 4, 1), "2024-01-01", "2024-03-31", 91),
+            ("thisQuarter", date(2026, 7, 1), "2026-07-01", "2026-09-30", 1),
+            ("thisQuarter", date(2026, 11, 26), "2026-10-01", "2026-12-31", 57),
+            ("lastQuarter", date(2026, 1, 1), "2025-10-01", "2025-12-31", 92),
+        )
+        for period, today, start, end, days in cases:
+            with self.subTest(period=period, today=today):
+                self.assertEqual((start, end, days), reportingPeriod(period, today=today))
+
 class RecentEventTests(unittest.TestCase):
     def testValidTransferIsCombinedAndInvalidTransferRowsRemainVisible(self):
         rows = [
@@ -65,6 +77,46 @@ class ReportingCalculationTests(unittest.TestCase):
              self.categoryIds.get(categoryName), transferId),
         )
         self.connection.commit()
+
+    def testLastYearAvailabilityUsesDatedLedgerActivity(self):
+        for transactionDate in ("2024-12-31", "2026-01-01"):
+            ledger.createTransaction(
+                self.connection, self.accountId, transactionDate, "Purchase", self.categoryIds["Wants"], "3.66"
+            )
+        client = ownerClient(createApp(self.databasePath))
+        with patch("app.date") as applicationDate:
+            applicationDate.today.return_value = date(2026, 1, 1)
+            self.assertIs(False, client.get("/api/dashboard").get_json()["lastYearAvailable"])
+
+            savingsId = createAccount(self.connection, "Savings", "cash")
+            ledger.createTransfer(self.connection, "2025-12-31", self.accountId, savingsId, "5.00")
+            self.assertIs(True, client.get("/api/dashboard").get_json()["lastYearAvailable"])
+            report = client.get("/api/dashboard?period=lastYear").get_json()
+            self.assertEqual(("2025-01-01", "2025-12-31", 365, 0), tuple(
+                report[key] for key in ("periodStart", "periodEnd", "dayCount", "expensesCents")
+            ))
+
+    def testDashboardMonthListUsesRollingCalendarYearAndKeepsOlderCustomReports(self):
+        for transactionDate in (
+            "2024-01-31", "2024-02-01", "2024-02-29", "2024-11-30",
+            "2024-12-01", "2025-01-01", "2025-02-01",
+        ):
+            ledger.createTransaction(
+                self.connection, self.accountId, transactionDate, "Purchase",
+                self.categoryIds["Wants"], "1.00",
+            )
+        client = ownerClient(createApp(self.databasePath))
+        with patch("app.date") as applicationDate:
+            applicationDate.today.return_value = date(2025, 1, 31)
+            self.assertEqual(["2024-11", "2024-02"], client.get("/api/report-periods?view=dashboard").get_json())
+            self.assertEqual(["2024-11", "2024-02", "2024-01"], client.get("/api/report-periods").get_json())
+
+            applicationDate.today.return_value = date(2025, 2, 1)
+            self.assertEqual(["2024-12", "2024-11"], client.get("/api/report-periods?view=dashboard").get_json())
+
+        report = client.get("/api/dashboard?period=custom&startDate=2024-01-01&endDate=2024-01-31")
+        self.assertEqual(200, report.status_code)
+        self.assertEqual(100, report.get_json()["expensesCents"])
 
     def testIncomeExpensesRefundsNetNeedsPercentagesAndPerDay(self):
         self.addLedgerRow("Recurring", -10000, "Recurring Needs")
@@ -319,7 +371,10 @@ class ReportingCalculationTests(unittest.TestCase):
         cases = [
             ("thisMonth", date(2024, 2, 10), None, None, "2024-02-01", "2024-02-29", 10),
             ("lastMonth", date(2026, 1, 10), None, None, "2025-12-01", "2025-12-31", 31),
+            ("thisQuarter", date(2024, 2, 10), None, None, "2024-01-01", "2024-03-31", 41),
+            ("lastQuarter", date(2026, 1, 10), None, None, "2025-10-01", "2025-12-31", 92),
             ("yearToDate", date(2024, 3, 1), None, None, "2024-01-01", "2024-03-01", 61),
+            ("lastYear", date(2025, 1, 10), None, None, "2024-01-01", "2024-12-31", 366),
             ("last30Days", date(2026, 1, 10), None, None, "2025-12-12", "2026-01-10", 30),
             ("custom", date(2024, 3, 1), "2024-02-29", "2024-03-01", "2024-02-29", "2024-03-01", 2),
         ]
@@ -672,6 +727,12 @@ class DashboardUiTests(unittest.TestCase):
         self.assertIn('<label>Breakdown <select id="dashboardBreakdown">', html)
         self.assertLess(html.index('id="dashboardBreakdown"'), html.index('id="dashboardPeriod"'))
         self.assertLess(html.index('id="dashboardPeriod"'), html.index('id="dashboardStartDate"'))
+        dashboardPeriods = html.split('<select id="dashboardPeriod">', 1)[1].split("</select>", 1)[0]
+        self.assertIn('<option value="thisQuarter">This Quarter</option>', dashboardPeriods)
+        self.assertIn('<option value="lastQuarter">Last Quarter</option>', dashboardPeriods)
+        self.assertLess(dashboardPeriods.index('value="last30Days"'), dashboardPeriods.index("<hr>"))
+        self.assertLess(dashboardPeriods.index("<hr>"), dashboardPeriods.index('value="lastMonth"'))
+        self.assertLess(dashboardPeriods.index('value="lastMonth"'), dashboardPeriods.index('value="custom"'))
         self.assertLess(html.index('id="dashboardStartDate"'), html.index('id="dashboardEndDate"'))
         self.assertNotIn('data-breakdown-view=', html)
         self.assertNotIn("<h3>26.10</h3>", html)

@@ -49,7 +49,8 @@ button, input, select { font: inherit; } button { appearance: none; background: 
 .checkboxLabel { align-items: center; display: flex; gap: .4rem; }
 .checkboxLabel input { min-height: auto; }
 .periodControls { align-items: end; display: flex; flex-wrap: wrap; gap: .5rem; }
-.customDateControls { align-items: end; display: flex; gap: .5rem; }
+.customDateControls { align-items: end; display: flex; flex-wrap: wrap; gap: .5rem; }
+.customDateControls .fieldError { flex-basis: 100%; }
 .summaryTable dl { display: grid; grid-template-columns: repeat(5, minmax(8rem, 1fr)); margin: .75rem 0; }
 .summaryTable dl div { border: 1px solid var(--border); border-right: 0; padding: .5rem; }
 .summaryTable dl div:last-child { border-right: 1px solid var(--border); }
@@ -96,6 +97,10 @@ button, input, select { font: inherit; } button { appearance: none; background: 
 #bulkEntryTable input, #bulkEntryTable select { width: 100%; }
 #bulkEntryTable tr.bulkHangingRow td { background: var(--surface); border-bottom-style: dashed; }
 dialog { background: var(--background); border: 1px solid var(--input-border); color: var(--text); border-radius: 3px; max-width: 30rem; width: calc(100% - 2rem); } dialog::backdrop { background: rgb(0 0 0 / 35%); } dialog form, dialog > div { display: grid; gap: .75rem; } dialog h2, dialog h3, dialog blockquote, dialog p { margin: 0; } fieldset { border: 1px solid var(--border); display: grid; gap: .75rem; } .dialogActions { display: flex; gap: .5rem; justify-content: flex-end; } .formError { color: #b3261e; min-height: 1.2em; margin: 0; } .formHint { color: var(--muted); font-size: .9rem; margin: 0; }
+.fieldError:empty { display: none; }
+.fieldError:not(:empty) { color: #b3261e; color: light-dark(#b3261e, #f28b82); margin: .25rem 0 0; }
+[data-server-invalid] { outline: 1px solid currentColor; }
+#transactionCategoryError:not(:empty) { color: #b3261e; color: light-dark(#b3261e, #f28b82); margin-top: .25rem; }
 @media (max-width: 40rem) {
   .temporaryNotification { left: 0; transform: none; width: 100%; }
   .filterForm .descriptionFilter { flex: 0 1 auto; }

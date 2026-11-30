@@ -190,7 +190,7 @@ assert.equal(friendlyAuditTimestamp("Not recorded"), "Not recorded");
 const assert = require("node:assert/strict");
 let browserSession={userId:7,ledgerId:"one"},currentPath="/",offlineMode=false,lastDashboard=null,lastDashboardQuery=null,cachedBalanceSnapshot=null,dashboardRequestId=0,dashboardCurrentDate=null;
 const controls=new Map();
-const document={body:{dataset:{}},querySelector(selector){return this.getElementById(selector.slice(1));},getElementById(id){if(!controls.has(id))controls.set(id,{textContent:"",hidden:false,replaceChildren(){this.textContent="";}});return controls.get(id);}};
+const document={body:{dataset:{}},querySelector(selector){return this.getElementById(selector.slice(1));},getElementById(id){if(!controls.has(id))controls.set(id,{textContent:"",hidden:false,hasAttribute(){return false;},replaceChildren(){this.textContent="";}});return controls.get(id);}};
 let snapshots=[],readError=false,renderedBalances=null,renderedDashboard=null,saved=0,resolveRead;
 const OfflineFinance={async available(userId){assert.equal(userId,7);if(readError)throw Error("storage denied");return {snapshots};}};
 function offlineUpdatedLabel(){return "Updated 2:35 PM";}
@@ -329,6 +329,7 @@ async function check(){
         javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
         functions = "\n".join(javascript[javascript.index(start):javascript.index(end)] for start, end in (
             ("function dollars(", "function friendlyCalendarDate("),
+            ("function showTransactionCategoryError(", "async function newTransaction("),
             ("function editOrdinaryTransaction(", "async function removeEditedTransaction("),
             ("function renderRecentTransactions(", "function dashboardQuery("),
         ))
@@ -355,7 +356,7 @@ async function check(){
         events = combinedRecentEvents(rows, limit=len(rows))
         harness = r'''
 const assert = require("node:assert/strict");
-function element(){return {children:[],dataset:{},value:"",checked:false,hidden:false,append(...children){this.children.push(...children);},replaceChildren(){this.children=[];},insertCell(){const cell=element();this.children.push(cell);return cell;},insertRow(){return this.insertCell();},addEventListener(event,callback){this[event]=callback;},reset(){this.dataset={};},close(){this.open=false;}};}
+function element(){return {children:[],dataset:{},value:"",checked:false,hidden:false,removeAttribute(){},append(...children){this.children.push(...children);},replaceChildren(){this.children=[];},insertCell(){const cell=element();this.children.push(cell);return cell;},insertRow(){return this.insertCell();},addEventListener(event,callback){this[event]=callback;},reset(){this.dataset={};},close(){this.open=false;}};}
 const controls={};
 const document={querySelector:selector=>controls[selector]??=element(),createElement:()=>element()};
 let browserSession={role:"owner"},simulatorRecordingRowId=null,currentPath="/",refreshes=0;
@@ -369,12 +370,14 @@ function setMixedCategoryOptions(control,options,placeholder,id){control.value=S
 function setOptions(control){control.value="";}
 function configurePendingEntry(){}
 function openDialog(dialog){dialog.open=true;}
+function updateReimbursementAvailability(){}
 function submittedMoneyValue(value){return value;}
 function editTransfer(id){transferEdits.push(id);}
 async function api(path,options){requests.push({path,...options});}
 async function ledgerNotification(){throw new Error("Unchanged save must not notify");}
 async function refreshDailyPage(){refreshes++;}
-function showFormError(form,error){throw error;}
+function showFormError(form,error){if(error.message)throw error;}
+async function refreshAfterSave(refresh){await refresh();}
 async function check(){
  const original=JSON.stringify(events);
  for(const [render,bodySelector] of [[renderRecentTransactions,"#recentTransactionRows"],[renderQuickUpdates,"#quickUpdateRows"]]){
@@ -391,6 +394,7 @@ async function check(){
    assert.equal(controls["#transactionDate"].value,event.date);
    assert.equal(controls["#transactionDescription"].value,event.description);
    assert.equal(controls["#transactionDialogTitle"].textContent,"Edit Transaction");
+   assert.equal(controls["#transactionCategory"].required,Boolean(event.categoryId));
    await saveTransaction({preventDefault(){},currentTarget:form});
    assert.deepEqual(requests.at(-1),{path:`/api/transactions/${event.id}`,method:"PATCH",body:JSON.stringify({date:event.date,accountId:String(event.accountId),description:event.description,categoryId:String(event.categoryId||""),amount,pinned:event.pinned,alsoLogReimbursement:false})});
    assert.equal(controls["#transactionDialog"].open,false);

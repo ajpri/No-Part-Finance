@@ -23,7 +23,12 @@ schemaVersion = 31
 
 
 class ValidationError(ValueError):
-    pass
+    def __init__(self, message, *, field=None, code=None, rows=None, rowId=None):
+        super().__init__(message)
+        self.field = field
+        self.code = code
+        self.rows = rows
+        self.rowId = rowId
 
 securitySchemaSql = """
 CREATE TABLE IF NOT EXISTS users (
@@ -792,7 +797,7 @@ def parseUsdTermCents(amountText, allowSign=True):
         amountText,
     )
     if not match or (match.group("whole") is None and match.group("fraction") is None):
-        raise ValidationError("Amount must use valid USD format")
+        raise ValidationError("Amount: use a value like 12.50.")
     wholeCents = int((match.group("whole") or "0").replace(",", "")) * 100
     fraction = (match.group("fraction") or "").ljust(2, "0")
     amountCents = wholeCents + int(fraction or "0")
@@ -824,28 +829,37 @@ def parseMoneyExpressionCents(rawAmount):
     return amountCents
 
 
-def parseMoneyCents(rawAmount, positiveOnly=False):
+def parseMoneyCents(rawAmount, positiveOnly=False, *, field=None, label="Amount"):
     """Parse a strict USD value or limited addition/subtraction expression to cents."""
-    amountCents = parseMoneyExpressionCents(rawAmount)
-    if positiveOnly and amountCents <= 0:
-        raise ValidationError("Amount must be greater than zero")
+    try:
+        amountCents = parseMoneyExpressionCents(rawAmount)
+        if positiveOnly and amountCents <= 0:
+            raise ValidationError("Amount must be greater than zero")
+    except ValidationError as error:
+        if not field:
+            raise
+        message = str(error)
+        if label != "Amount":
+            message = label + message.removeprefix("Amount")
+        raise ValidationError(message, field=field) from error
     return amountCents
 
 
-def validateDate(rawDate):
+def validateDate(rawDate, *, field=None, label="Date"):
+    message = f"Enter a valid {label.lower()}." if field else "Date must use YYYY-MM-DD"
     try:
         parsedDate = datetime.strptime(str(rawDate), "%Y-%m-%d").date()
     except ValueError as error:
-        raise ValidationError("Date must use YYYY-MM-DD") from error
+        raise ValidationError(message, field=field) from error
     if parsedDate.isoformat() != rawDate:
-        raise ValidationError("Date must use YYYY-MM-DD")
+        raise ValidationError(message, field=field)
     return rawDate
 
 
-def requireText(rawText, fieldName):
+def requireText(rawText, fieldName, *, field=None):
     textValue = str(rawText or "").strip()
     if not textValue:
-        raise ValidationError(f"{fieldName} is required")
+        raise ValidationError(f"{fieldName} is required", field=field)
     return textValue
 
 
@@ -891,16 +905,21 @@ def integerFieldValue(rawValue, errorMessage, optional=False):
     return integerValue
 
 
-def getAccount(connection, accountId, activeRequired=False):
+def getAccount(connection, accountId, activeRequired=False, *, field="accountId", label="Account"):
     requireLedger(connection)
-    accountId = integerFieldValue(accountId, "Account ID must be an integer", optional=True)
+    if accountId in (None, ""):
+        raise ValidationError("Choose an account." if label == "Account" else f"{label} is required.", field=field)
+    try:
+        accountId = integerFieldValue(accountId, f"{label} is unavailable.")
+    except ValidationError as error:
+        raise ValidationError(str(error), field=field) from error
     account = connection.execute(
         "SELECT * FROM scopedaccounts WHERE id = ?", (accountId,)
     ).fetchone()
     if not account:
-        raise ValidationError("Account does not exist")
+        raise ValidationError(f"{label} is unavailable.", field=field)
     if activeRequired and not account["active"]:
-        raise ValidationError("Account is archived")
+        raise ValidationError(f"{label} is archived", field=field)
     return account
 
 
@@ -918,11 +937,11 @@ def getSelectableCategory(connection, categoryId, allowArchived=False):
         (categoryId,),
     ).fetchone()
     if not category:
-        raise ValidationError("Category does not exist")
+        raise ValidationError("Category is unavailable.", field="categoryId")
     if not allowArchived and not category["active"]:
-        raise ValidationError("Category is archived")
+        raise ValidationError("Category is archived", field="categoryId")
     if category["hasChildren"]:
-        raise ValidationError("Rollup categories cannot receive transactions")
+        raise ValidationError("Rollup categories cannot receive transactions", field="categoryId")
     return category
 
 
@@ -932,15 +951,19 @@ def storedAmountForCategory(reportingRole, enteredAmountCents):
     return -enteredAmountCents
 
 
-def prepareTransaction(connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned=False):
+def prepareTransaction(connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned=False, *, reimbursement=False):
     requireLedger(connection)
-    validateDate(transactionDate)
-    description = requireText(description, "Description")
-    account = getAccount(connection, accountId, activeRequired=True)
+    prefix = "Reimbursement " if reimbursement else ""
+    fieldPrefix = "reimbursement." if reimbursement else ""
+    validateDate(transactionDate, field=f"{fieldPrefix}date", label=f"{prefix}Date")
+    description = requireText(description, f"{prefix}Description", field=f"{fieldPrefix}description")
+    account = getAccount(connection, accountId, activeRequired=True, field=f"{fieldPrefix}accountId", label=f"{prefix}Account")
     if account["accountClass"] == "system":
-        raise ValidationError("System Accounts may only be used for transfers")
+        raise ValidationError("System Accounts may only be used for transfers", field=f"{fieldPrefix}accountId")
+    if categoryId in (None, ""):
+        raise ValidationError("Choose a category.", field="categoryId")
     category = getSelectableCategory(connection, categoryId)
-    enteredAmountCents = parseMoneyCents(enteredAmount)
+    enteredAmountCents = parseMoneyCents(enteredAmount, field=f"{fieldPrefix}amount", label=f"{prefix}Amount")
     storedAmountCents = storedAmountForCategory(category["reportingRole"], enteredAmountCents)
     return (
         account["id"], transactionDate, description, storedAmountCents, category["id"],
@@ -989,7 +1012,7 @@ def createTransactionWithReimbursement(
         raise ValidationError("Select a valid Reimbursement Category in Settings")
     reimbursementValues = prepareTransaction(
         connection, reimbursementAccountId, reimbursementDate, reimbursementDescription,
-        reimbursementCategory["id"], reimbursementAmount, False,
+        reimbursementCategory["id"], reimbursementAmount, reimbursement=True,
     )
     with connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -1016,10 +1039,10 @@ def createBulkTransactions(connection, transactionRows):
     rowErrors = []
     for rowNumber, transactionRow in enumerate(transactionRows, 1):
         if not isinstance(transactionRow, dict):
-            rowErrors.append(f"Row {rowNumber}: row must be an object")
+            rowErrors.append({"row": rowNumber, "error": "Row must be an object."})
             continue
         if any(key in transactionRow for key in ("transferId", "fromAccountId", "toAccountId")):
-            rowErrors.append(f"Row {rowNumber}: transfers are not supported in Bulk Entry")
+            rowErrors.append({"row": rowNumber, "error": "transfers are not supported in Bulk Entry"})
             continue
         nonDateValues = [
             transactionRow.get("accountId"), transactionRow.get("description"),
@@ -1034,12 +1057,13 @@ def createBulkTransactions(connection, transactionRows):
                 transactionRow.get("amount"), False,
             )
             if prepared[3] == 0:
-                raise ValidationError("Amount must be nonzero")
+                raise ValidationError("Amount must be nonzero", field="amount")
             preparedRows.append(prepared)
         except (ValidationError, TypeError, ValueError) as error:
-            rowErrors.append(f"Row {rowNumber}: {error}")
+            rowErrors.append({"row": rowNumber, "field": getattr(error, "field", None), "error": str(error)})
     if rowErrors:
-        raise ValidationError("; ".join(rowErrors))
+        summary = "; ".join(f"Row {item['row']}: {item['error']}" for item in rowErrors)
+        raise ValidationError(summary, rows=rowErrors)
     if not preparedRows:
         raise ValidationError("Enter at least one transaction")
     with connection:
@@ -1066,19 +1090,17 @@ def updateTransaction(connection, transactionId, accountId, transactionDate, des
         raise ValidationError("Transaction does not exist")
     if existing["transferId"]:
         raise ValidationError("Edit linked transfers through the transfer operation")
-    validateDate(transactionDate)
-    description = requireText(description, "Description")
-    selectedAccountId = integerFieldValue(accountId, "Account ID must be an integer")
-    account = getAccount(
-        connection, accountId,
-        activeRequired=selectedAccountId != existing["accountId"],
-    )
+    validateDate(transactionDate, field="date")
+    description = requireText(description, "Description", field="description")
+    account = getAccount(connection, accountId)
+    if not account["active"] and account["id"] != existing["accountId"]:
+        raise ValidationError("Account is archived", field="accountId")
     if account["accountClass"] == "system":
         raise ValidationError("System Accounts may only be used for transfers")
-    enteredAmountCents = parseMoneyCents(enteredAmount)
+    enteredAmountCents = parseMoneyCents(enteredAmount, field="amount")
     if categoryId in (None, ""):
         if existing["categoryId"] is not None:
-            raise ValidationError("Category is required")
+            raise ValidationError("Choose a category.", field="categoryId")
         category = None
         storedAmountCents = enteredAmountCents
     else:
@@ -1137,13 +1159,13 @@ def defaultTransferDescription(destination):
 
 def prepareTransfer(connection, transactionDate, fromAccountId, toAccountId, enteredAmount, description):
     requireLedger(connection)
-    validateDate(transactionDate)
-    description = requireText(description, "Description")
-    amountCents = parseMoneyCents(enteredAmount, positiveOnly=True)
-    fromAccount = getAccount(connection, fromAccountId, activeRequired=True)
-    toAccount = getAccount(connection, toAccountId, activeRequired=True)
+    validateDate(transactionDate, field="date")
+    description = requireText(description, "Description", field="description")
+    amountCents = parseMoneyCents(enteredAmount, positiveOnly=True, field="amount")
+    fromAccount = getAccount(connection, fromAccountId, activeRequired=True, field="fromAccountId", label="From Account")
+    toAccount = getAccount(connection, toAccountId, activeRequired=True, field="toAccountId", label="To Account")
     if fromAccount["id"] == toAccount["id"]:
-        raise ValidationError("Transfer accounts must be different")
+        raise ValidationError("Choose a different To Account.", field="toAccountId")
     return fromAccount["id"], toAccount["id"], transactionDate, description, amountCents
 
 
@@ -1193,10 +1215,12 @@ def updateTransfer(connection, transferId, transactionDate, fromAccountId, toAcc
         raise ValidationError("Transfer accounts must be different")
     currentAccountIds = {row["accountId"] for row in transferRows}
     fromAccount = getAccount(
-        connection, fromAccountId, activeRequired=selectedFromAccountId not in currentAccountIds
+        connection, fromAccountId, activeRequired=selectedFromAccountId not in currentAccountIds,
+        field="fromAccountId", label="From Account",
     )
     toAccount = getAccount(
-        connection, toAccountId, activeRequired=selectedToAccountId not in currentAccountIds
+        connection, toAccountId, activeRequired=selectedToAccountId not in currentAccountIds,
+        field="toAccountId", label="To Account",
     )
     linkedSimulatorRowIds = [row["id"] for row in connection.execute(
         "SELECT id FROM scopedsimulatorRows WHERE executedTransactionId IN (?, ?)",
@@ -1465,8 +1489,10 @@ def createCategory(connection, name, parentCategoryId=None, displayOrder=0, offe
         return cursor.lastrowid
     except ValidationError:
         raise
-    except (sqlite3.IntegrityError, ValueError) as error:
-        raise ValidationError("Category name must be unique and display order must be an integer") from error
+    except sqlite3.IntegrityError as error:
+        if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
+            raise ValidationError("That category name is already in use.", field="name") from error
+        raise
 
 
 def updateCategory(connection, categoryId, name, parentCategoryId=None, displayOrder=0, active=True, offerReimbursement=False, reportingRole="expense"):
@@ -1534,8 +1560,10 @@ def updateCategory(connection, categoryId, name, parentCategoryId=None, displayO
             )
     except ValidationError:
         raise
-    except (sqlite3.IntegrityError, ValueError) as error:
-        raise ValidationError("Category name must be unique and display order must be an integer") from error
+    except sqlite3.IntegrityError as error:
+        if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
+            raise ValidationError("That category name is already in use.", field="name") from error
+        raise
 
 
 def deleteCategory(connection, categoryId):
@@ -1564,9 +1592,24 @@ def reportingPeriod(period, startDate=None, endDate=None, today=None):
     elif period == "lastMonth":
         periodEnd = today.replace(day=1) - timedelta(days=1)
         periodStart = periodEnd.replace(day=1)
+    elif period in ("thisQuarter", "lastQuarter"):
+        quarterStartMonth = ((today.month - 1) // 3) * 3 + 1
+        currentQuarterStart = today.replace(month=quarterStartMonth, day=1)
+        if period == "thisQuarter":
+            periodStart = currentQuarterStart
+            quarterEndMonth = quarterStartMonth + 2
+            periodEnd = periodStart.replace(
+                month=quarterEndMonth, day=monthrange(periodStart.year, quarterEndMonth)[1]
+            )
+        else:
+            periodEnd = currentQuarterStart - timedelta(days=1)
+            periodStart = periodEnd.replace(month=periodEnd.month - 2, day=1)
     elif period == "yearToDate":
         periodStart = today.replace(month=1, day=1)
         periodEnd = today
+    elif period == "lastYear":
+        periodEnd = today.replace(month=1, day=1) - timedelta(days=1)
+        periodStart = periodEnd.replace(month=1, day=1)
     elif period == "last30Days":
         periodStart = today - timedelta(days=29)
         periodEnd = today
@@ -1578,17 +1621,17 @@ def reportingPeriod(period, startDate=None, endDate=None, today=None):
         periodStart = monthDate.replace(day=1)
         periodEnd = monthDate.replace(day=monthrange(monthDate.year, monthDate.month)[1])
     elif period == "custom":
-        validateDate(startDate)
-        validateDate(endDate)
+        validateDate(startDate, field="startDate", label="Start date")
+        validateDate(endDate, field="endDate", label="End date")
         periodStart = datetime.strptime(startDate, "%Y-%m-%d").date()
         periodEnd = datetime.strptime(endDate, "%Y-%m-%d").date()
         if periodStart > periodEnd:
-            raise ValidationError("Start date must not be after end date")
+            raise ValidationError("Start date must not be after end date.", field="endDate")
     else:
         raise ValidationError("Reporting period is invalid")
     dayCount = (periodEnd - periodStart).days + 1
-    if period == "thisMonth":
-        dayCount = today.day
+    if period in ("thisMonth", "thisQuarter"):
+        dayCount = (today - periodStart).days + 1
     return periodStart.isoformat(), periodEnd.isoformat(), dayCount
 
 
@@ -1624,7 +1667,13 @@ def accountChangeGroups(accountResults):
 
 def dashboardReport(connection, period="thisMonth", startDate=None, endDate=None, today=None):
     requireLedger(connection)
+    today = today or date.today()
     periodStart, periodEnd, dayCount = reportingPeriod(period, startDate, endDate, today)
+    lastYearStart, lastYearEnd, _ = reportingPeriod("lastYear", today=today)
+    lastYearAvailable = connection.execute(
+        "SELECT 1 FROM scopedtransactions WHERE date BETWEEN ? AND ? LIMIT 1",
+        (lastYearStart, lastYearEnd),
+    ).fetchone() is not None
     invalidRollups = connection.execute(
         """SELECT c.name FROM scopedcategories c
            WHERE EXISTS (SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id)
@@ -1828,6 +1877,7 @@ def dashboardReport(connection, period="thisMonth", startDate=None, endDate=None
         "periodStart": periodStart,
         "periodEnd": periodEnd,
         "dayCount": dayCount,
+        "lastYearAvailable": lastYearAvailable,
         "expensesCents": expensesCents,
         "incomeCents": incomeCents,
         "netCents": incomeCents - expensesCents,
@@ -1882,8 +1932,10 @@ def createTemplate(connection, name, accountId, description, categoryId, entered
         return cursor.lastrowid
     except ValidationError:
         raise
-    except (sqlite3.IntegrityError, ValueError) as error:
-        raise ValidationError("Template name must be unique and display order must be an integer") from error
+    except sqlite3.IntegrityError as error:
+        if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
+            raise ValidationError("That template name is already in use.", field="name") from error
+        raise
 
 
 def updateTemplate(connection, templateId, name, accountId, description, categoryId, enteredAmount, displayOrder=0, active=True, prefillAmount=True):
@@ -1933,8 +1985,10 @@ def updateTemplate(connection, templateId, name, accountId, description, categor
             )
     except ValidationError:
         raise
-    except (sqlite3.IntegrityError, ValueError) as error:
-        raise ValidationError("Template name must be unique and display order must be an integer") from error
+    except sqlite3.IntegrityError as error:
+        if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
+            raise ValidationError("That template name is already in use.", field="name") from error
+        raise
 
 
 def deleteTemplate(connection, templateId):
@@ -1986,59 +2040,79 @@ def validateCompleteExpenseTemplate(connection, templateId):
     return template
 
 
-def setPaychecksPerYear(connection, rawValue):
-    requireLedger(connection)
+def budgetPaychecksPerYear(rawValue):
+    message = "Paychecks Per Year must be a positive whole number."
     try:
-        paychecksPerYear = int(rawValue)
+        value = int(rawValue)
     except (TypeError, ValueError) as error:
-        raise ValidationError("Paychecks Per Year must be a positive whole number") from error
-    if isinstance(rawValue, bool) or str(rawValue).strip() != str(paychecksPerYear) or paychecksPerYear <= 0:
-        raise ValidationError("Paychecks Per Year must be a positive whole number")
-    with connection:
-        connection.execute(
-            "INSERT INTO applicationSettings (key, value) VALUES ('paychecksPerYear', ?) ON CONFLICT(ledgerId, key) DO UPDATE SET value = excluded.value",
-            (str(paychecksPerYear),),
-        )
-    return paychecksPerYear
+        raise ValidationError(message, field="paychecksPerYear") from error
+    if isinstance(rawValue, bool) or str(rawValue).strip() != str(value) or value <= 0:
+        raise ValidationError(message, field="paychecksPerYear")
+    return value
 
 
-def setSuggestionRounding(connection, rawValue):
-    requireLedger(connection)
+def budgetSuggestionRounding(rawValue):
     if rawValue in (None, ""):
-        with connection:
-            connection.execute("DELETE FROM applicationSettings WHERE ledgerId = currentLedgerId() AND (key = 'suggestionRoundingCents')")
         return None
-    roundingCents = parseMoneyCents(rawValue, positiveOnly=True)
-    with connection:
-        connection.execute(
-            "INSERT INTO applicationSettings (key, value) VALUES ('suggestionRoundingCents', ?) ON CONFLICT(ledgerId, key) DO UPDATE SET value = excluded.value",
-            (str(roundingCents),),
-        )
-    return roundingCents
+    return parseMoneyCents(rawValue, positiveOnly=True, field="suggestionRounding", label="Rounding increment")
 
 
-def setBudgetSuggestionWindows(connection, monthlyDays, quarterlyMonths, annualMonths):
-    requireLedger(connection)
-    rawValues = {
-        "monthlySuggestionWindowDays": monthlyDays,
-        "quarterlySuggestionWindowMonths": quarterlyMonths,
-        "annualSuggestionWindowMonths": annualMonths,
-    }
-    parsedValues = {}
-    for key, rawValue in rawValues.items():
+def budgetSuggestionWindows(monthlyDays, quarterlyMonths, annualMonths):
+    windows = (
+        ("monthlySuggestionWindow", "Monthly Suggestion Window", "Days", monthlyDays),
+        ("quarterlySuggestionWindow", "Quarterly Suggestion Window", "Months", quarterlyMonths),
+        ("annualSuggestionWindow", "Annual Suggestion Window", "Months", annualMonths),
+    )
+    parsed = {}
+    for field, label, unit, rawValue in windows:
+        message = f"{label} must be a nonnegative whole number."
         try:
-            parsedValue = int(rawValue)
+            value = int(rawValue)
         except (TypeError, ValueError) as error:
-            raise ValidationError("Suggestion windows must be nonnegative whole numbers") from error
-        if isinstance(rawValue, bool) or str(rawValue).strip() != str(parsedValue) or parsedValue < 0:
-            raise ValidationError("Suggestion windows must be nonnegative whole numbers")
-        parsedValues[key] = parsedValue
+            raise ValidationError(message, field=field) from error
+        if isinstance(rawValue, bool) or str(rawValue).strip() != str(value) or value < 0:
+            raise ValidationError(message, field=field)
+        parsed[field + unit] = value
+    return parsed
+
+
+def writeBudgetSettings(connection, settings):
+    requireLedger(connection)
     with connection:
         connection.executemany(
             "INSERT INTO applicationSettings (key, value) VALUES (?, ?) ON CONFLICT(ledgerId, key) DO UPDATE SET value = excluded.value",
-            [(key, str(value)) for key, value in parsedValues.items()],
+            [(key, str(value)) for key, value in settings.items() if value is not None],
         )
-    return parsedValues
+        if "suggestionRoundingCents" in settings and settings["suggestionRoundingCents"] is None:
+            connection.execute("DELETE FROM applicationSettings WHERE ledgerId = currentLedgerId() AND key = 'suggestionRoundingCents'")
+
+
+def setPaychecksPerYear(connection, rawValue):
+    value = budgetPaychecksPerYear(rawValue)
+    writeBudgetSettings(connection, {"paychecksPerYear": value})
+    return value
+
+
+def setSuggestionRounding(connection, rawValue):
+    value = budgetSuggestionRounding(rawValue)
+    writeBudgetSettings(connection, {"suggestionRoundingCents": value})
+    return value
+
+
+def setBudgetSuggestionWindows(connection, monthlyDays, quarterlyMonths, annualMonths):
+    settings = budgetSuggestionWindows(monthlyDays, quarterlyMonths, annualMonths)
+    writeBudgetSettings(connection, settings)
+    return settings
+
+
+def setBudgetSettings(connection, paychecksPerYear, rounding, monthlyDays, quarterlyMonths, annualMonths):
+    settings = {
+        "paychecksPerYear": budgetPaychecksPerYear(paychecksPerYear),
+        "suggestionRoundingCents": budgetSuggestionRounding(rounding),
+        **budgetSuggestionWindows(monthlyDays, quarterlyMonths, annualMonths),
+    }
+    writeBudgetSettings(connection, settings)
+    return settings
 
 
 def applicationSettingInteger(connection, key, defaultValue):
@@ -3089,13 +3163,19 @@ def submissionContent(submitted, manual=False):
         fields.add("type")
     elif manual:
         fields.add("pinned")
+    if manual and kind == "transaction" and submitted.get("categoryId") in (None, "", 0):
+        raise ValidationError("Choose a category.", field="categoryId")
     if set(submitted) != fields:
         raise ValidationError("Submit exactly the supported ordinary or transfer fields; transfers have type transfer and no Category")
     if not isinstance(submitted["submissionId"], str) or not 1 <= len(submitted["submissionId"]) <= 128 or not submitted["submissionId"].strip():
         raise ValidationError("Submission ID must contain 1 through 128 characters")
     idFields = ("fromAccountId", "toAccountId") if kind == "transfer" else ("accountId", "categoryId")
-    if any(type(submitted[field]) is not int or submitted[field] <= 0 for field in idFields):
-        raise ValidationError("Account and Category IDs must be positive integers")
+    for field in idFields:
+        if type(submitted[field]) is not int or submitted[field] <= 0:
+            if not manual:
+                raise ValidationError("Account and Category IDs must be positive integers")
+            label = {"fromAccountId": "From Account", "toAccountId": "To Account", "accountId": "Account", "categoryId": "Category"}[field]
+            raise ValidationError(f"{label} is required.", field=field)
     if any(not isinstance(submitted[field], str) for field in ("date", "description", "amount")):
         raise ValidationError("Date, Description, and Amount must be strings; Amount is entered USD, not ledger cents")
     if manual and kind == "transaction" and type(submitted["pinned"]) is not bool:
@@ -3137,6 +3217,8 @@ def submitPendingEntry(connection, integrationId, submitted):
         existing = connection.execute("SELECT * FROM scopedpendingSubmissions WHERE integrationId IS ? AND submissionId = ?", (integrationId, submitted["submissionId"])).fetchone()
         if existing:
             if existing["originalContent"] != originalContent:
+                if integrationId is None:
+                    raise SubmissionConflict("Already submitted. Check Pending or Transactions.", code="pendingAlreadySubmitted")
                 raise SubmissionConflict("Submission ID already used with different content")
             return dict(existing), False
         review = integrationTransferReview(connection, submitted) if integrationId is not None and pendingKind(submitted) == "transfer" else submitted
@@ -3201,7 +3283,7 @@ def pendingReviewRows(connection):
 
 def validatePendingReviewVersion(proposal, reviewVersion):
     if type(reviewVersion) is not int or reviewVersion != proposal["reviewVersion"]:
-        raise SubmissionConflict("Review is stale: this proposal was saved in another view. Refresh before saving or deciding.")
+        raise SubmissionConflict("This item changed. Refresh Pending.", code="pendingStale", rowId=proposal["id"])
 
 
 def validatedReview(connection, proposal, row):
@@ -3216,7 +3298,7 @@ def validatedReview(connection, proposal, row):
     submissionContent(submitted)
     values, role = preparePending(connection, proposal["kind"], content, bool(proposal["pinned"]))
     if proposal["kind"] == "transaction" and row.get("reviewedRole") != role:
-        raise SubmissionConflict("Category Reporting Role changed. Review the current sign and approve again.")
+        raise SubmissionConflict("Category Reporting Role changed. Check the amount sign.", field="categoryId", code="pendingRoleChanged")
     return content, values
 
 
@@ -3230,7 +3312,7 @@ def savePendingReview(connection, proposalId, row, integrationUpdate=False):
         if not proposal and integrationUpdate:
             return None
         if not proposal or proposal["status"] != "Pending":
-            raise SubmissionConflict("Review is stale: this proposal is no longer Pending. Refresh before saving.")
+            raise SubmissionConflict("This item is no longer Pending. Refresh the list.", code="pendingStale", rowId=proposalId)
         requiredFields = {*pendingFields(proposal["kind"]), "reviewVersion"}
         if not integrationUpdate or proposal["kind"] == "transaction":
             requiredFields.add("reviewedRole")
@@ -3263,19 +3345,23 @@ def decidePendingTransactions(connection, decision, rows, approveAll=False):
         if approveAll:
             pendingIds = {proposal["id"] for proposal in connection.execute("SELECT id FROM scopedpendingSubmissions WHERE status = 'Pending'")}
             if pendingIds != set(proposalIds):
-                raise SubmissionConflict("Review is stale: the pending queue changed. Refresh before approving all.")
+                raise SubmissionConflict("The Pending list changed. Refresh it.", code="pendingStale")
         for row in rows:
             proposal = connection.execute("SELECT * FROM scopedpendingSubmissions WHERE id = ?", (row["id"],)).fetchone()
             if not proposal or proposal["status"] != "Pending":
-                raise SubmissionConflict("Review is stale: a selected proposal is no longer Pending. Refresh before deciding.")
+                raise SubmissionConflict("A selected item is no longer Pending. Refresh the list.", code="pendingStale", rowId=row["id"])
             validatePendingReviewVersion(proposal, row.get("reviewVersion", 0))
             if approveAll:
                 savedContent = json.loads(proposal["reviewContent"] or proposal["originalContent"])
                 if any(row.get(field) != savedContent[field] for field in pendingFields(proposal["kind"])):
-                    raise SubmissionConflict("Save or cancel all row changes before approving all pending transactions.")
+                    raise SubmissionConflict("Save or cancel this row’s edits before approving all.", rowId=row["id"])
             transactionId = transferId = None
             if decision == "approve":
-                content, values = validatedReview(connection, proposal, row)
+                try:
+                    content, values = validatedReview(connection, proposal, row)
+                except ValidationError as error:
+                    error.rowId = row["id"]
+                    raise
                 if proposal["kind"] == "transfer":
                     transferId, _ = insertTransfer(connection, values)
                 else:
@@ -3294,8 +3380,10 @@ def ledgerMoveSnapshot(connection, transactionId=None, transferId=None):
             raise ValidationError("Transfer is incomplete or invalid")
     else:
         row = connection.execute("SELECT * FROM scopedtransactions WHERE id = ?", (transactionId,)).fetchone()
-        if not row or row["transferId"] is not None or row["categoryId"] is None:
-            raise ValidationError("Only categorized ordinary transactions or valid transfers can move to Pending")
+        if not row or row["transferId"] is not None:
+            raise ValidationError("This entry is unavailable. Refresh Transactions.")
+        if row["categoryId"] is None:
+            raise ValidationError("Choose a category before moving to Pending.")
         rows = [row]
     snapshot = [{key: row[key] for key in ("id", "eventIdentity", "accountId", "date", "description", "amountCents", "categoryId", "transferId", "pinned")} for row in rows]
     if transferId is None:
@@ -3319,7 +3407,7 @@ def moveLedgerToPending(connection, requestId, snapshot, transactionId=None, tra
             return dict(existing), False
         current = ledgerMoveSnapshot(connection, transactionId, transferId)
         if current != snapshot:
-            raise SubmissionConflict("Ledger event changed. Refresh before moving to Pending.")
+            raise SubmissionConflict("This entry changed. Reopen it before moving to Pending.")
         first = current[0]
         submitted = {"submissionId": requestId, "date": first["date"], "description": first["description"]}
         if transferId is not None:

@@ -11,7 +11,7 @@ from pathlib import Path
 from platformConfiguration import configurationSample
 
 
-applicationVersion = "26.11.10"
+applicationVersion = "26.11.30"
 archiveRootName = "No-Part-Finance"
 includedFiles = (
     "app.py",

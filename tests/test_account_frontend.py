@@ -355,7 +355,7 @@ class RecoveryFrontendTests(unittest.TestCase):
     def render(self, mode, recoveryEnabled=True, fields=None, message=""):
         application = Flask(__name__)
         with application.app_context():
-            return render_template_string(Path("index.html").read_text(), mode=mode, title="Recovery test", csrfToken="synthetic-csrf", registrationEnabled=False, recoveryEnabled=recoveryEnabled, version="26.11.10", fields=fields or {}, message=message)
+            return render_template_string(Path("index.html").read_text(), mode=mode, title="Recovery test", csrfToken="synthetic-csrf", registrationEnabled=False, recoveryEnabled=recoveryEnabled, version="26.11.30", fields=fields or {}, message=message)
 
     def testAllAuthenticationModesExcludeApplicationContent(self):
         for mode in ("signIn", "register", "profile", "verify", "welcome", "forgotPassword", "resetPassword", "recoveryComplete", "unconfigured"):
@@ -363,7 +363,7 @@ class RecoveryFrontendTests(unittest.TestCase):
                 html = self.render(mode, message="<script>unsafe message</script>")
                 self.assertIn('src="/authentication.js"', html)
                 self.assertIn('class="signIn"', html)
-                self.assertIn("No Part Finance 26.11.10", html)
+                self.assertIn("No Part Finance 26.11.30", html)
                 self.assertNotIn('src="/app.js', html)
                 self.assertNotIn('id="dashboardPage"', html)
                 self.assertNotIn("<script>unsafe message</script>", html)

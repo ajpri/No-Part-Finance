@@ -737,7 +737,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "all (history only), thisMonth, lastMonth, yearToDate, last30Days, month:YYYY-MM or custom. This Month includes future dates in that month; reporting day divisor is elapsed days."
+            "description": "all (history only), thisMonth, lastMonth, thisQuarter, lastQuarter, yearToDate, lastYear, last30Days, month:YYYY-MM or custom. This Month and This Quarter include future dates through the end of the calendar period and use elapsed days for per-day reports. Last Quarter and Last Year cover the previous full calendar quarter and year, respectively."
           },
           {
             "name": "startDate",
@@ -1157,7 +1157,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "all (history only), thisMonth, lastMonth, yearToDate, last30Days, month:YYYY-MM or custom. This Month includes future dates in that month; reporting day divisor is elapsed days."
+            "description": "all (history only), thisMonth, lastMonth, thisQuarter, lastQuarter, yearToDate, lastYear, last30Days, month:YYYY-MM or custom. This Month and This Quarter include future dates through the end of the calendar period and use elapsed days for per-day reports. Last Quarter and Last Year cover the previous full calendar quarter and year, respectively."
           },
           {
             "name": "startDate",
@@ -1190,6 +1190,10 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "lastYearAvailable": {
+                      "type": "boolean",
+                      "description": "True when the selected ledger has a transaction row in the previous calendar year."
+                    },
                     "categoryReportingError": {
                       "type": ["string", "null"],
                       "description": "Null normally. If legacy rollups contain directly assigned transactions, identifies the categories needing manual correction; categories is empty while totals and other breakdowns remain valid."

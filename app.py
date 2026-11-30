@@ -8,7 +8,7 @@ import secrets
 import time
 import sys
 import threading
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from io import BytesIO
 from pathlib import Path
 
@@ -66,6 +66,7 @@ from database import (
     initializeDatabase,
     dashboardReport,
     reportingPeriod,
+    addCalendarMonths,
     schemaVersion,
     saveSimulatorRow,
     sendLedgerEventToSimulator,
@@ -76,6 +77,7 @@ from database import (
     simulatorWorkspace,
     minimumStatus,
     parseMoneyCents,
+    setBudgetSettings,
     setPaychecksPerYear,
     setSuggestionRounding,
     setBudgetSuggestionWindows,
@@ -888,7 +890,12 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             response = jsonify({"error": str(error)})
             response.headers["Retry-After"] = str(error.retryAfter)
             return response, 429
-        return jsonify({"error": str(error)}), 409 if isinstance(error, SubmissionConflict) else 400
+        response = {"error": str(error)}
+        if not request.path.startswith("/api/integration/"):
+            for key in ("field", "code", "rows", "rowId"):
+                if (value := getattr(error, key, None)) is not None:
+                    response[key] = value
+        return jsonify(response), 409 if isinstance(error, SubmissionConflict) else 400
 
     @app.errorhandler(RequestEntityTooLarge)
     def oversizedSubmission(error):
@@ -1050,8 +1057,9 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def getDashboard():
         connection = getDatabase()
         period = request.args.get("period", "thisMonth")
+        today = date.today()
         report = dashboardReport(
-            connection, period, request.args.get("startDate"), request.args.get("endDate")
+            connection, period, request.args.get("startDate"), request.args.get("endDate"), today=today
         )
         accountRows = [
             row for row in accountBalances(connection, activeOnly=True)
@@ -1086,7 +1094,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             ORDER BY t.date DESC, t.id DESC
             """
         ).fetchall()
-        report["currentDate"] = date.today().isoformat()
+        report["currentDate"] = today.isoformat()
         report["accounts"] = [dict(row) for row in accountRows]
         for account in report["accounts"]:
             account.update(accountEligibility(account))
@@ -1122,15 +1130,17 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.get("/api/report-periods")
     def reportPeriods():
-        previousMonth = (date.today().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+        currentMonth = date.today().replace(day=1)
+        previousMonth = addCalendarMonths(currentMonth, -1).isoformat()
+        oldestMonth = addCalendarMonths(currentMonth, -11).isoformat() if request.args.get("view") == "dashboard" else ""
         monthRows = getDatabase().execute(
             """
             SELECT DISTINCT substr(date, 1, 7) AS month
             FROM scopedtransactions
-            WHERE substr(date, 1, 7) < ?
+            WHERE date >= ? AND date < ?
             ORDER BY month DESC
             """,
-            (previousMonth,),
+            (oldestMonth, previousMonth),
         ).fetchall()
         return jsonify([row["month"] for row in monthRows])
 
@@ -1741,6 +1751,17 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     @app.get("/api/budget/template-suggestions")
     def getBudgetTemplateSuggestions():
         return jsonify(budgetTemplateSuggestions(getDatabase(), request.args.get("date")))
+
+    @app.put("/api/settings/budget")
+    def saveBudgetSettings():
+        settings = jsonObject()
+        requiredFields = {"paychecksPerYear", "suggestionRounding", "monthlyDays", "quarterlyMonths", "annualMonths"}
+        if set(settings) != requiredFields:
+            raise ValidationError("Submit all Budget Settings fields.")
+        return jsonify(setBudgetSettings(
+            getDatabase(), settings["paychecksPerYear"], settings["suggestionRounding"],
+            settings["monthlyDays"], settings["quarterlyMonths"], settings["annualMonths"],
+        ))
 
     @app.put("/api/settings/paychecks-per-year")
     def savePaychecksPerYear():

@@ -130,7 +130,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
     def testDocumentedRequestsVersionAndOwnerOnlyContract(self):
         from packageApplication import applicationVersion
         contract = self.owner.get("/openapi.json").get_json()
-        self.assertEqual("26.11.10", applicationVersion)
+        self.assertEqual("26.11.30", applicationVersion)
         self.assertEqual(applicationVersion, contract["info"]["version"])
         body = contract["paths"]["/api/integration/submissions"]["post"]["requestBody"]["content"]["application/json"]
         shapes = body["schema"]["oneOf"]
@@ -810,7 +810,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
     def testIntegrationPendingPublishedContractAndExamples(self):
         from packageApplication import applicationVersion
         contract = self.owner.get("/openapi.json").get_json()
-        self.assertEqual("26.11.10", applicationVersion)
+        self.assertEqual("26.11.30", applicationVersion)
         self.assertEqual(applicationVersion, contract["info"]["version"])
         pending = contract["paths"]["/api/integration/pending"]["get"]
         update = contract["paths"]["/api/integration/submissions/{proposalId}"]["put"]

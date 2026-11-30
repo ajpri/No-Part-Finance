@@ -97,7 +97,7 @@ All screenshots show AI-generated fictional finances from the included demo data
 
 ## Try the demo
 
-The GitHub source checkout includes `finance.demo.db`, with 740 ledger rows from January 1 through October 15, 2026, including 108 two-row transfers, realistic payroll and spending, refunds, templates, Budget configuration, and three Simulator plans. It is a freshly created fictional database with separate demo users. It contains no copied personal records, original password hashes, or integration secrets. Dates are fixed; select October 2026 or a custom range if the current reporting period is empty. Portable application ZIPs do not include this optional demo fixture.
+The GitHub source checkout includes `finance.demo.db`, with 740 ledger rows from January 1 through October 15, 2026, including 108 two-row transfers, realistic payroll and spending, refunds, templates, Budget configuration, and three Simulator plans. It is a freshly created fictional database with separate demo users. It contains no copied personal records, original password hashes, or integration secrets. Dates are fixed; select October 2026 or a custom range if the current reporting period is empty. The optional demo fixture is available in a Git checkout. Release packages and source archives omit it.
 
 Keep the supplied fixture unchanged by making a working copy. From the application folder on Linux:
 

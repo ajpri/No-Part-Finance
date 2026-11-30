@@ -61,7 +61,7 @@ async function check(){
         self.assertNotIn("owner password", response.get_data(as_text=True))
         worker = signedOut.get("/service-worker.js")
         self.assertEqual(200, worker.status_code)
-        self.assertIn("26.11.10", worker.get_data(as_text=True))
+        self.assertIn("26.11.30", worker.get_data(as_text=True))
         self.assertNotIn("__APPLICATION_VERSION__", worker.get_data(as_text=True))
         self.assertEqual("no-cache", worker.headers["Cache-Control"])
 

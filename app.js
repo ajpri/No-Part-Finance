@@ -67,18 +67,28 @@ function submittedMoneyValue(rawValue) {
 }
 
 async function evaluateMoneyInput(input) {
-  if (input.dataset.pendingField && input.closest("tr")?.saving) return;
+  const form = input.closest("form");
+  if (form?.pendingSubmissionBody || (input.dataset.pendingField && input.closest("tr")?.saving)) return;
   const requestId = Number(input.dataset.moneyRequestId || "0");
   const rawValue = input.value;
   if (!rawValue.trim()) return;
   try {
-    const result = await api("/api/money/evaluate", {method: "POST", body: JSON.stringify({expression: rawValue})});
+    const result = await api("/api/money/evaluate", {method: "POST", readOnly: true, body: JSON.stringify({expression: rawValue})});
     const dialog = input.closest("dialog");
-    if (!input.isConnected || Number(input.dataset.moneyRequestId || "0") !== requestId || input.value !== rawValue || (dialog && !dialog.open)) return;
+    if (!input.isConnected || form?.pendingSubmissionBody || Number(input.dataset.moneyRequestId || "0") !== requestId || input.value !== rawValue || (dialog && !dialog.open)) return;
     input.value = result.inputValue;
     if (input.dataset.pendingField) input.dispatchEvent(new Event("change"));
   } catch (error) {
-    if (input.isConnected && Number(input.dataset.moneyRequestId || "0") === requestId && input.value === rawValue) showFormError(input.closest("form"), error);
+    if (!input.isConnected || form?.pendingSubmissionBody || Number(input.dataset.moneyRequestId || "0") !== requestId || input.value !== rawValue) return;
+    if (input.dataset.pendingField) return; // Pending preview provides the row’s validation message.
+    if (form && !form.closest("dialog:not([open])")) {
+      let message = error.message;
+      if (error.status === 400 && message.startsWith("Amount")) {
+        if (input.id === "reimbursementAmount") message = "Reimbursement " + message;
+        if (input.id === "suggestionRounding") message = "Rounding increment" + message.slice("Amount".length);
+      }
+      showFormError(form, {message, field: error.status === 400 ? input.dataset.errorField : null}, false);
+    }
   }
 }
 
@@ -151,7 +161,11 @@ function friendlyAccountBalance(account, amountCents = account.balanceCents) {
 }
 
 async function ledgerNotification(action, accountIds) {
-  await loadReferenceData();
+  try { await loadReferenceData(); }
+  catch {
+    sendNotification(`${action}\nBalances couldn’t refresh.`);
+    return;
+  }
   const lines = [action];
   for (const accountId of accountIds) {
     const account = accounts.find((item) => item.id === Number(accountId));
@@ -694,16 +708,29 @@ async function api(path, options = {}) {
   const method = (options.method || "GET").toUpperCase();
   if (offlineMode && (method !== "GET" || !offlineRecovery)) throw new Error("Offline: this action requires a connection");
   let response;
-  const {background, ...requestOptions} = options;
+  const {background, readOnly, ...requestOptions} = options;
+  const isWrite = method !== "GET" && !readOnly;
   try { response = await fetch(path, {...requestOptions, headers: {"Content-Type": "application/json", ...(background === true ? {"X-Background-Request": "true"} : {}), ...(browserSession ? {"X-CSRF-Token": browserSession.csrfToken} : {}), ...((browserSession?.ledgerId || new URL(location.href).searchParams.get("ledger")) ? {"X-Ledger-ID": browserSession?.ledgerId || new URL(location.href).searchParams.get("ledger")} : {}), ...options.headers}}); }
-  catch (error) {
-    if (lifecycleReady && !offlineRecovery) await enterOffline();
+  catch {
+    if (lifecycleReady && !offlineRecovery) await enterOffline().catch(() => {});
+    const error = new Error(isWrite ? "Result unconfirmed. Check before retrying." : "Can’t connect. Try again.");
+    error.code = "connection";
+    error.unconfirmed = isWrite;
     throw error;
   }
-  const result = await response.json();
-  if (!response.ok) {
-    const error = new Error(result.error || "Request failed");
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result) {
+    const unavailable = isWrite ? "Result unconfirmed. Check before retrying." : "Couldn’t load. Try again.";
+    const serverMessage = typeof result?.error === "string" ? result.error : "";
+    let message = serverMessage || "Couldn’t complete this request.";
+    if (response.status === 413) message = "This request is too large.";
+    else if (response.status === 401) message = serverMessage || "Sign in again.";
+    else if (response.status === 403) message = serverMessage.startsWith("CSRF") ? "Your form expired. Reload to continue." : serverMessage || "You don’t have access.";
+    else if (!result || response.status >= 500) message = unavailable;
+    const error = new Error(message);
     error.status = response.status;
+    error.unconfirmed = isWrite && (response.ok || response.status >= 500);
+    for (const key of ["field", "code", "rows", "rowId"]) error[key] = result?.[key];
     if (response.status === 401 || response.status === 403) {
       try { await OfflineFinance.clear(browserSession?.userId, response.status === 401 ? null : browserSession?.ledgerId); } catch {}
       clearCachedDashboardBalances();
@@ -778,12 +805,36 @@ function setMixedCategoryOptions(select, rows, placeholder, currentValue = "") {
   select.value = currentValue ?? "";
 }
 
-function showFormError(form, error) {
-  form.querySelector(".formError").textContent = error.message;
+function clearInvalidField(control) {
+  control.removeAttribute("data-server-invalid");
+  control.removeAttribute("aria-invalid");
+  control.removeAttribute("aria-errormessage");
+}
+
+function markInvalidField(control, status) {
+  if (!control) return;
+  control.dataset.serverInvalid = "";
+  control.setAttribute("aria-invalid", "true");
+  control.setAttribute("aria-errormessage", status.id);
+}
+
+function showFormError(form, error, focus = true) {
+  const status = form.querySelector(".formError");
+  if (!status) return;
+  status.textContent = error.message;
+  for (const control of form.querySelectorAll("[data-server-invalid]")) {
+    if (control.getAttribute("aria-errormessage") === status.id) clearInvalidField(control);
+  }
+  if (!error.field) return;
+  const control = form.querySelector(`[data-error-field="${error.field}"]`);
+  status.id ||= `${form.id}-error`;
+  markInvalidField(control, status);
+  if (focus) control?.focus();
 }
 
 function openDialog(dialog, form) {
-  form.querySelector(".formError").textContent = "";
+  showFormError(form, {message: ""});
+  for (const control of form.querySelectorAll("[data-server-invalid]")) clearInvalidField(control);
   enhanceMoneyInputs(form);
   dialog.showModal();
 }
@@ -832,6 +883,11 @@ async function refreshDailyPage() {
   }
   if (currentPath === "/budget") await loadBudget();
   if (currentPath === "/simulator") await loadSimulator(simulator?.plan?.id);
+}
+
+async function refreshAfterSave(refresh, message = "Saved. Page couldn’t refresh.") {
+  try { await refresh(); }
+  catch { sendNotification(message); }
 }
 
 function renderReferenceSelectors() {
@@ -1140,6 +1196,13 @@ async function refreshTemplateSuggestions(preferredTemplateId = null) {
   if (preferredTemplateId !== null) select.value = String(preferredTemplateId);
 }
 
+function showTransactionCategoryError(message = "") {
+  const category = document.querySelector("#transactionCategory");
+  if (message) category.setAttribute("aria-invalid", "true");
+  else category.removeAttribute("aria-invalid");
+  document.querySelector("#transactionCategoryError").textContent = message;
+}
+
 async function newTransaction(preferredTemplateId = null) {
   const form = document.querySelector("#transactionForm");
   form.reset();
@@ -1152,7 +1215,10 @@ async function newTransaction(preferredTemplateId = null) {
   document.querySelector("#transactionDate").value = localCalendarDate();
   document.querySelector("#transactionDialogTitle").textContent = "New Transaction";
   setAccountOptions(document.querySelector("#transactionAccount"), activeAccountsWith(), "Select account");
-  setMixedCategoryOptions(document.querySelector("#transactionCategory"), selectableCategoriesWith(), "Select category");
+  const category = document.querySelector("#transactionCategory");
+  category.required = true;
+  setMixedCategoryOptions(category, selectableCategoriesWith(), "Select category");
+  showTransactionCategoryError();
   setOptions(document.querySelector("#transactionTemplate"), [], "None");
   document.querySelector("#showAllTemplatesLabel").hidden = false;
   setAccountOptions(document.querySelector("#reimbursementAccount"), activeAccountsWith(), "Select account");
@@ -1168,6 +1234,8 @@ async function newTransaction(preferredTemplateId = null) {
   }
 }
 
+let bulkEntryErrorId = 0;
+
 function addBulkEntryRow(hanging = true) {
   const row = document.querySelector("#bulkEntryRows").insertRow();
   if (hanging) row.classList.add("bulkHangingRow");
@@ -1178,6 +1246,17 @@ function addBulkEntryRow(hanging = true) {
   const amountInput = document.createElement("input"); amountInput.inputMode = "decimal"; amountInput.placeholder = "0.00";
   for (const control of [dateInput, accountSelect, descriptionInput, categorySelect, amountInput]) row.insertCell().append(control);
   const actionCell = row.insertCell();
+  const status = document.createElement("p");
+  status.dataset.bulkError = "";
+  status.id = `bulk-row-error-${++bulkEntryErrorId}`;
+  status.className = "fieldError";
+  status.setAttribute("role", "alert");
+  status.hidden = true;
+  actionCell.append(status);
+  const fields = ["date", "accountId", "description", "categoryId", "amount"];
+  [dateInput, accountSelect, descriptionInput, categorySelect, amountInput].forEach((control, index) => {
+    control.dataset.errorField = fields[index];
+  });
   const finishRow = () => {
     if (!row.classList.contains("bulkHangingRow")) return;
     const complete = dateInput.value && accountSelect.value && descriptionInput.value.trim()
@@ -1201,15 +1280,37 @@ function newBulkEntry() {
 async function saveBulkEntry(event) {
   event.preventDefault();
   const form = event.currentTarget;
-  const rows = [...document.querySelectorAll("#bulkEntryRows tr")].map((row) => {
-    const controls = row.querySelectorAll("input, select");
-    return {date: controls[0].value, accountId: controls[1].value, description: controls[2].value, categoryId: controls[3].value, amount: controls[4].value};
-  });
-  try {
-    await api("/api/transactions/bulk", {method: "POST", body: JSON.stringify({rows})});
-    document.querySelector("#bulkEntryDialog").close();
-    await refreshDailyPage();
-  } catch (error) { showFormError(form, error); }
+  if (form.writeBusy) return;
+  const entryRows = [...document.querySelectorAll("#bulkEntryRows tr")];
+  const rows = entryRows.map((row) => Object.fromEntries(
+    [...row.querySelectorAll("[data-error-field]")].map((control) => [control.dataset.errorField, control.value])
+  ));
+  showFormError(form, {message: ""});
+  for (const row of entryRows) {
+    row.querySelector("[data-bulk-error]").hidden = true;
+    for (const control of row.querySelectorAll("[data-server-invalid]")) clearInvalidField(control);
+  }
+  form.writeBusy = true;
+  try { await api("/api/transactions/bulk", {method: "POST", body: JSON.stringify({rows})}); }
+  catch (error) {
+    if (!error.rows?.length) { showFormError(form, error); return; }
+    showFormError(form, {message: "Fix the marked rows. Nothing saved."});
+    let first;
+    for (const failure of error.rows) {
+      const row = entryRows[failure.row - 1];
+      if (!row) continue;
+      const status = row.querySelector("[data-bulk-error]");
+      status.textContent = failure.error;
+      status.hidden = false;
+      const control = row.querySelector(`[data-error-field="${failure.field}"]`);
+      markInvalidField(control, status);
+      first ||= control || row.querySelector("[data-error-field]");
+    }
+    first?.focus();
+    return;
+  } finally { form.writeBusy = false; }
+  document.querySelector("#bulkEntryDialog").close();
+  await refreshAfterSave(refreshDailyPage);
 }
 
 function editOrdinaryTransaction(transaction) {
@@ -1227,11 +1328,13 @@ function editOrdinaryTransaction(transaction) {
   document.querySelector("#transactionPinned").checked = Boolean(transaction.pinned);
   document.querySelector("#transactionDialogTitle").textContent = "Edit Transaction";
   setAccountOptions(document.querySelector("#transactionAccount"), activeAccountsWith(transaction.accountId), "Select account", transaction.accountId);
-  setMixedCategoryOptions(document.querySelector("#transactionCategory"), selectableCategoriesWith(transaction.categoryId), transaction.categoryId ? "Select category" : "Uncategorized", transaction.categoryId);
+  const category = document.querySelector("#transactionCategory");
+  category.required = Boolean(transaction.categoryId);
+  setMixedCategoryOptions(category, selectableCategoriesWith(transaction.categoryId), transaction.categoryId ? "Select category" : "Uncategorized", transaction.categoryId);
+  showTransactionCategoryError();
   setOptions(document.querySelector("#transactionTemplate"), activeTemplates(), "None");
   document.querySelector("#showAllTemplatesLabel").hidden = true;
-  document.querySelector("#alsoLogReimbursementLabel").hidden = true;
-  document.querySelector("#reimbursementFields").hidden = true;
+  updateReimbursementAvailability();
   document.querySelector("#transactionAmountHint").textContent = transaction.categoryId ? "Enter ordinary expenses and income as positive amounts. Use a negative amount for an Expense refund or an Income reversal." : "Uncategorized history uses the actual signed ledger amount.";
   openDialog(document.querySelector("#transactionDialog"), form);
 }
@@ -1239,25 +1342,33 @@ function editOrdinaryTransaction(transaction) {
 async function saveTransaction(event) {
   event.preventDefault();
   const form = event.currentTarget;
+  if (form.pendingBusy) return;
+  if (form.pendingSubmissionBody) {
+    showFormError(form, {message: "Check Pending before saving to the ledger."});
+    return;
+  }
   const transactionId = document.querySelector("#transactionId").value;
   const alsoLogReimbursement = !transactionId && document.querySelector("#alsoLogReimbursement").checked;
   const payload = {date: document.querySelector("#transactionDate").value, accountId: document.querySelector("#transactionAccount").value, description: document.querySelector("#transactionDescription").value, categoryId: document.querySelector("#transactionCategory").value, amount: document.querySelector("#transactionAmount").value, pinned: document.querySelector("#transactionPinned").checked, alsoLogReimbursement};
   if (alsoLogReimbursement) payload.reimbursement = {accountId: document.querySelector("#reimbursementAccount").value, description: document.querySelector("#reimbursementDescription").value, amount: document.querySelector("#reimbursementAmount").value, date: document.querySelector("#reimbursementDate").value};
   const body = JSON.stringify(payload);
+  showFormError(form, {message: ""});
+  form.pendingBusy = true;
   try {
     const simulatorRecordPath = simulatorRecordingRowId && !transactionId ? `/api/simulator/plans/${simulator.plan.id}/rows/${simulatorRecordingRowId}/transaction` : null;
     await api(transactionId ? `/api/transactions/${transactionId}` : simulatorRecordPath || "/api/transactions", {method: transactionId ? "PATCH" : "POST", body});
-    const unchanged = transactionId && form.dataset.originalValues === JSON.stringify({...payload,accountId:String(payload.accountId),categoryId:String(payload.categoryId||""),amount:submittedMoneyValue(payload.amount)});
-    if (!unchanged) {
-      const affectedAccountIds = [payload.accountId];
-      if (transactionId && form.dataset.previousAccountId && Number(form.dataset.previousAccountId) !== Number(payload.accountId)) affectedAccountIds.push(form.dataset.previousAccountId);
-      await ledgerNotification(transactionId ? "Saved - Transaction updated" : "Saved - Transaction added", affectedAccountIds);
-    }
-    simulatorRecordingRowId = null;
-    document.querySelector("#transactionDialog").close();
-    if (currentPath === "/new") window.location.assign(ledgerUrl("/"));
-    else await refreshDailyPage();
-  } catch (error) { showFormError(form, error); }
+  } catch (error) { showFormError(form, error); return; }
+  finally { form.pendingBusy = false; }
+  simulatorRecordingRowId = null;
+  document.querySelector("#transactionDialog").close();
+  const unchanged = transactionId && form.dataset.originalValues === JSON.stringify({...payload,accountId:String(payload.accountId),categoryId:String(payload.categoryId||""),amount:submittedMoneyValue(payload.amount)});
+  if (!unchanged) {
+    const affectedAccountIds = [payload.accountId];
+    if (transactionId && form.dataset.previousAccountId && Number(form.dataset.previousAccountId) !== Number(payload.accountId)) affectedAccountIds.push(form.dataset.previousAccountId);
+    await ledgerNotification(transactionId ? "Saved - Transaction updated" : "Saved - Transaction added", affectedAccountIds);
+  }
+  if (currentPath === "/new") window.location.assign(ledgerUrl("/"));
+  else await refreshAfterSave(refreshDailyPage);
 }
 
 async function removeEditedTransaction() {
@@ -1273,7 +1384,7 @@ async function removeEditedTransaction() {
     });
     document.querySelector("#transactionDialog").close();
     await ledgerNotification("Deleted - Transaction deleted", [accountId]);
-    await refreshDailyPage();
+    await refreshAfterSave(refreshDailyPage, "Deleted. Page couldn’t refresh.");
   } catch (error) {
     showFormError(form, error);
   }
@@ -1364,12 +1475,27 @@ async function editTransfer(transferId) {
 async function saveTransfer(event) {
   event.preventDefault();
   const form = event.currentTarget;
+  if (form.pendingBusy) return;
+  if (form.pendingSubmissionBody) {
+    showFormError(form, {message: "Check Pending before saving to the ledger."});
+    return;
+  }
   const transferId = document.querySelector("#transferId").value;
   const payload = {date: document.querySelector("#transferDate").value, fromAccountId: document.querySelector("#transferFromAccount").value, toAccountId: document.querySelector("#transferToAccount").value, amount: document.querySelector("#transferAmount").value, description: document.querySelector("#transferDescription").value};
-  const body = JSON.stringify(payload);
   const comparisonBody = JSON.stringify({...payload, amount: submittedMoneyValue(payload.amount)});
-  try { const simulatorRecordPath=simulatorRecordingRowId&&!transferId?`/api/simulator/plans/${simulator.plan.id}/rows/${simulatorRecordingRowId}/transfer`:null;await api(transferId ? `/api/transfers/${transferId}` : simulatorRecordPath||"/api/transfers", {method: transferId ? "PATCH" : "POST", body});if(!transferId||form.dataset.originalValues!==comparisonBody)await ledgerNotification(transferId?"Saved - Transfer updated":"Saved - Transfer added",[document.querySelector("#transferFromAccount").value,document.querySelector("#transferToAccount").value]);simulatorRecordingRowId=null; document.querySelector("#transferDialog").close(); await refreshDailyPage(); }
-  catch (error) { showFormError(form, error); }
+  showFormError(form, {message: ""});
+  form.pendingBusy = true;
+  try {
+    const simulatorRecordPath = simulatorRecordingRowId && !transferId ? `/api/simulator/plans/${simulator.plan.id}/rows/${simulatorRecordingRowId}/transfer` : null;
+    await api(transferId ? `/api/transfers/${transferId}` : simulatorRecordPath || "/api/transfers", {method: transferId ? "PATCH" : "POST", body: JSON.stringify(payload)});
+  } catch (error) { showFormError(form, error); return; }
+  finally { form.pendingBusy = false; }
+  simulatorRecordingRowId = null;
+  document.querySelector("#transferDialog").close();
+  if (!transferId || form.dataset.originalValues !== comparisonBody) {
+    await ledgerNotification(transferId ? "Saved - Transfer updated" : "Saved - Transfer added", [payload.fromAccountId, payload.toAccountId]);
+  }
+  await refreshAfterSave(refreshDailyPage);
 }
 
 async function removeEditedTransfer() {
@@ -1385,13 +1511,14 @@ async function removeEditedTransfer() {
     });
     document.querySelector("#transferDialog").close();
     await ledgerNotification("Deleted - Transfer deleted", accountIds);
-    await refreshDailyPage();
+    await refreshAfterSave(refreshDailyPage, "Deleted. Page couldn’t refresh.");
   } catch (error) {
     showFormError(form, error);
   }
 }
 
 function applyTransactionTemplate(event) {
+  showTransactionCategoryError();
   const template = templates.find((item) => item.id === Number(event.target.value));
   if (!template) {
     document.querySelector("#transactionAccount").value = "";
@@ -1663,6 +1790,14 @@ async function loadDashboard(background = false) {
   const selectedQuery = dashboardQuery(), ledgerId = browserSession?.ledgerId;
   dashboardRefreshLabel("Updating…");
   document.querySelector("#dashboardRefreshRetry").hidden = true;
+  const dateError = document.querySelector("#dashboardDateError");
+  if (dateError) {
+    dateError.textContent = "";
+    for (const id of ["dashboardStartDate", "dashboardEndDate"]) {
+      const input = document.querySelector(`#${id}`);
+      if (input.hasAttribute("data-server-invalid")) clearInvalidField(input);
+    }
+  }
   try {
     const dashboard = await api(`/api/dashboard?${selectedQuery}`, {background: background === true});
     if (requestId !== dashboardRequestId || selectedQuery !== dashboardQuery() || ledgerId !== browserSession?.ledgerId) return;
@@ -1671,17 +1806,43 @@ async function loadDashboard(background = false) {
     document.body.dataset.cachedBalances = "false";
     dashboardCurrentDate = dashboard.currentDate;
     lastDashboard = dashboard;
-    lastDashboardQuery = selectedQuery;
+    lastDashboardQuery = dashboardQuery();
     await cacheDashboard();
     document.querySelector("#dashboardRefreshMessage").textContent = "";
   } catch (error) {
-    if (requestId !== dashboardRequestId || offlineMode) return;
+    if (requestId !== dashboardRequestId || selectedQuery !== dashboardQuery() || offlineMode) return;
+    if (dateError && ["startDate", "endDate"].includes(error.field)) {
+      dateError.textContent = error.message;
+      const input = document.querySelector(error.field === "startDate" ? "#dashboardStartDate" : "#dashboardEndDate");
+      markInvalidField(input, dateError);
+      dashboardRefreshLabel("");
+      return;
+    }
     dashboardRefreshLabel(error.status === 401 || error.status === 403 ? error.message : "Couldn't refresh");
     document.querySelector("#dashboardRefreshRetry").hidden = false;
   }
 }
 
+function setDashboardLastYearOption(period, available) {
+  const lastYear = period.querySelector('option[value="lastYear"]');
+  if (available && !lastYear) {
+    period.insertBefore(option(period, "lastYear", "Last Year"), period.querySelector('option[value="last30Days"]'));
+  } else if (!available) {
+    lastYear?.remove();
+  }
+}
+
 function renderDashboard(dashboard) {
+  const period = document.querySelector("#dashboardPeriod");
+  if (period.value === "lastYear" && !dashboard.lastYearAvailable) selectDashboardCustomRange(dashboard);
+  setDashboardLastYearOption(period, dashboard.lastYearAvailable);
+  if (dashboard.currentDate) {
+    const reportingMonth = new Date(`${dashboard.currentDate.slice(0, 7)}-01T00:00:00Z`);
+    const monthFormat = {month: "long", timeZone: "UTC"};
+    period.querySelector('option[value="thisMonth"]').textContent = `This Month (${reportingMonth.toLocaleDateString("en-US", monthFormat)})`;
+    reportingMonth.setUTCMonth(reportingMonth.getUTCMonth() - 1);
+    period.querySelector('option[value="lastMonth"]').textContent = `Last Month (${reportingMonth.toLocaleDateString("en-US", monthFormat)})`;
+  }
   renderDashboardAccounts(dashboard);
   renderDashboardCategories(dashboard);
   renderDashboardExpenseAccounts(dashboard);
@@ -1699,22 +1860,54 @@ function renderDashboard(dashboard) {
   document.querySelector("#dashboardPerDay").textContent = dollars(dashboard.perDayCents);
 }
 
-async function initializeDashboardPeriods(background = false) {
-  const months = await api("/api/report-periods", {background: background === true});
-  for (const select of [document.querySelector("#dashboardPeriod"), document.querySelector("#periodFilter")]) {
-    const selectedValue = select.value;
-    for (const item of [...select.options]) if (item.value.startsWith("month:")) item.remove();
-    const customOption = select.querySelector('option[value="custom"]');
-    for (const month of months) {
-      const monthDate = new Date(`${month}-01T00:00:00`);
-      const monthOption = document.createElement("option");
-      monthOption.value = `month:${month}`;
-      monthOption.textContent = monthDate.toLocaleDateString("en-US", {month: "long", year: "numeric"});
-      select.insertBefore(monthOption, customOption);
+function updateDashboardCustomDates() {
+  const custom = document.querySelector("#dashboardPeriod").value === "custom";
+  document.querySelector("#dashboardCustomDates").hidden = !custom;
+  document.querySelector("#dashboardStartDate").disabled = !custom;
+  document.querySelector("#dashboardEndDate").disabled = !custom;
+  if (!custom) {
+    document.querySelector("#dashboardDateError").textContent = "";
+    for (const id of ["dashboardStartDate", "dashboardEndDate"]) {
+      const input = document.querySelector(`#${id}`);
+      if (input.hasAttribute("data-server-invalid")) clearInvalidField(input);
     }
-    if (selectedValue.startsWith("month:") && ![...select.options].some((item) => item.value === selectedValue)) option(select, selectedValue, selectedValue.slice(6));
-    select.value = selectedValue;
   }
+  return custom;
+}
+
+function selectDashboardCustomRange({periodStart, periodEnd}) {
+  document.querySelector("#dashboardStartDate").value = periodStart;
+  document.querySelector("#dashboardEndDate").value = periodEnd;
+  document.querySelector("#dashboardPeriod").value = "custom";
+  updateDashboardCustomDates();
+}
+
+function replaceNamedMonthOptions(select, months) {
+  for (const item of [...select.options]) if (item.value.startsWith("month:")) item.remove();
+  const customOption = select.querySelector('option[value="custom"]');
+  for (const month of months) select.insertBefore(option(select, month.value, month.label), customOption);
+}
+
+async function initializeDashboardPeriods(background = false, transactionHistory = false) {
+  const path = transactionHistory ? "/api/report-periods" : "/api/report-periods?view=dashboard";
+  const months = await api(path, {background: background === true});
+  const select = document.querySelector(transactionHistory ? "#periodFilter" : "#dashboardPeriod");
+  if (!transactionHistory && select.value.startsWith("month:") && !months.includes(select.value.slice(6))) {
+    const query = dashboardQuery();
+    const range = lastDashboardQuery === query
+      ? lastDashboard
+      : await api(`/api/dashboard?${query}`, {background: background === true});
+    if (dashboardQuery() === query) selectDashboardCustomRange(range);
+  }
+  const selectedValue = select.value;
+  replaceNamedMonthOptions(select, months.map((month) => ({
+    value: `month:${month}`,
+    label: new Date(`${month}-01T00:00:00`).toLocaleDateString("en-US", {month: "long", year: "numeric"}),
+  })));
+  if (transactionHistory && selectedValue.startsWith("month:") && !months.includes(selectedValue.slice(6))) {
+    option(select, selectedValue, selectedValue.slice(6));
+  }
+  select.value = selectedValue;
 }
 
 function renderAccounts() {
@@ -2620,31 +2813,20 @@ function makePlannedPayment(item) {
 async function saveBudgetSettings(event) {
   event.preventDefault();
   const form = event.currentTarget;
+  if (form.writeBusy) return;
+  showFormError(form, {message: ""});
+  form.writeBusy = true;
   try {
-    await api("/api/settings/paychecks-per-year", {
-      method: "PUT",
-      body: JSON.stringify({
-        paychecksPerYear: document.querySelector("#paychecksPerYear").value
-      })
-    });
-    await api("/api/settings/suggestion-rounding", {
-      method: "PUT",
-      body: JSON.stringify({
-        amount: document.querySelector("#suggestionRounding").value
-      })
-    });
-    await api("/api/settings/budget-suggestion-windows", {
-      method: "PUT",
-      body: JSON.stringify({
-        monthlyDays: document.querySelector("#monthlySuggestionWindow").value,
-        quarterlyMonths: document.querySelector("#quarterlySuggestionWindow").value,
-        annualMonths: document.querySelector("#annualSuggestionWindow").value
-      })
-    });
-    await loadSettings();
-  } catch (error) {
-    showFormError(form, error);
-  }
+    await api("/api/settings/budget", {method: "PUT", body: JSON.stringify({
+      paychecksPerYear: document.querySelector("#paychecksPerYear").value,
+      suggestionRounding: document.querySelector("#suggestionRounding").value,
+      monthlyDays: document.querySelector("#monthlySuggestionWindow").value,
+      quarterlyMonths: document.querySelector("#quarterlySuggestionWindow").value,
+      annualMonths: document.querySelector("#annualSuggestionWindow").value,
+    })});
+  } catch (error) { showFormError(form, error); return; }
+  finally { form.writeBusy = false; }
+  await refreshAfterSave(loadSettings, "Settings saved. Couldn’t refresh.");
 }
 
 function applyTheme(theme) {
@@ -2991,11 +3173,16 @@ async function start() {
   const path = currentPath;
   document.querySelector(path === "/pending" ? "#pendingPage" : path === "/transactions" ? "#transactionsPage" : path === "/settings" ? "#settingsPage" : path === "/budget" ? "#budgetPage" : path === "/simulator" ? "#simulatorPage" : "#dashboardPage").hidden = false;
   for (const link of document.querySelectorAll("header a")) if (link.getAttribute("href") === (path === "/new" ? "/" : path)) link.setAttribute("aria-current", "page");
-  for (const button of document.querySelectorAll("[data-close]")) button.addEventListener("click", () => button.closest("dialog").close());
   for (const dialog of document.querySelectorAll("dialog")) {
+    const form = dialog.querySelector("form");
+    const isSaving = () => form?.pendingBusy || form?.writeBusy;
+    for (const button of dialog.querySelectorAll("[data-close]")) {
+      button.addEventListener("click", () => { if (!isSaving()) dialog.close(); });
+    }
+    dialog.addEventListener("cancel", (event) => { if (isSaving()) event.preventDefault(); });
     let pointerStartedOnBackdrop = false;
     dialog.addEventListener("pointerdown", (event) => { pointerStartedOnBackdrop = event.target === dialog; });
-    dialog.addEventListener("pointerup", (event) => { if (pointerStartedOnBackdrop && event.target === dialog) dialog.close(); pointerStartedOnBackdrop = false; });
+    dialog.addEventListener("pointerup", (event) => { if (pointerStartedOnBackdrop && event.target === dialog && !isSaving()) dialog.close(); pointerStartedOnBackdrop = false; });
   }
   await showCachedDashboardBalances();
   await initializeLedgerNavigation();
@@ -3021,7 +3208,7 @@ async function start() {
   document.querySelector("#pendingForm").hidden = browserSession.role === "auditor";
   const application = await api("/api/application");
   document.querySelector("#applicationVersion").textContent = application.version;
-  if (path === "/transactions") { await loadReferenceData(); await initializeDashboardPeriods(); renderReferenceSelectors(); await loadTransactions(); }
+  if (path === "/transactions") { await loadReferenceData(); await initializeDashboardPeriods(false, true); renderReferenceSelectors(); await loadTransactions(); }
   if (path === "/settings") await loadSettings();
   if (path === "/settings") showSettingsSection();
   if (path === "/budget") await loadBudget();
@@ -3080,6 +3267,13 @@ document.querySelector("#newPlannedPaymentButton").addEventListener("click", new
 document.querySelector("#plannedPaymentForm").addEventListener("submit", savePlannedPayment);
 document.querySelector("#deletePlannedPaymentButton").addEventListener("click", removePlannedPayment);
 document.querySelector("#budgetSettingsForm").addEventListener("submit", saveBudgetSettings);
+document.addEventListener("input", (event) => {
+  const control = event.target;
+  if (!control.hasAttribute("data-server-invalid")) return;
+  const status = document.getElementById(control.getAttribute("aria-errormessage"));
+  clearInvalidField(control);
+  if (status) status.textContent = "";
+});
 function refreshSinkingFundDate(){const value=document.querySelector("#sinkingFundAsOfDate").value;if(value&&value!==loadedSinkingFundDate)loadBudget();}
 document.querySelector("#sinkingFundAsOfDate").addEventListener("change",refreshSinkingFundDate);
 document.querySelector("#sinkingFundAsOfDate").addEventListener("blur",refreshSinkingFundDate);
@@ -3100,8 +3294,14 @@ document.querySelector("#accountNameForm").addEventListener("submit", saveAccoun
 document.querySelector("#accountPasswordForm").addEventListener("submit", changeAccountPassword);
 document.querySelector(".settingsNavigation").addEventListener("click", useSettingsFragmentNavigation);
 document.querySelector(".budgetNavigation").addEventListener("click", useBudgetFragmentNavigation);
-document.querySelector("#transactionCategory").addEventListener("change", updateReimbursementAvailability); document.querySelector("#alsoLogReimbursement").addEventListener("change", updateReimbursementFields);
-document.querySelector("#dashboardTransactionButton").addEventListener("click", () => newTransaction()); document.querySelector("#dashboardTransferButton").addEventListener("click", newTransfer); document.querySelector("#hideZeroBalances").addEventListener("change", loadDashboard); document.querySelector("#dashboardPeriod").addEventListener("change", (event) => { const custom = event.target.value === "custom"; document.querySelector("#dashboardCustomDates").hidden = !custom; document.querySelector("#dashboardStartDate").disabled = !custom; document.querySelector("#dashboardEndDate").disabled = !custom; if (!custom) loadDashboard(); }); document.querySelector("#dashboardStartDate").addEventListener("change", () => { if (document.querySelector("#dashboardEndDate").value) loadDashboard(); }); document.querySelector("#dashboardEndDate").addEventListener("change", () => { if (document.querySelector("#dashboardStartDate").value) loadDashboard(); });
+const transactionCategory = document.querySelector("#transactionCategory");
+transactionCategory.addEventListener("invalid", () => showTransactionCategoryError("Choose a category."));
+transactionCategory.addEventListener("change", () => {
+  showTransactionCategoryError();
+  updateReimbursementAvailability();
+});
+document.querySelector("#alsoLogReimbursement").addEventListener("change", updateReimbursementFields);
+document.querySelector("#dashboardTransactionButton").addEventListener("click", () => newTransaction()); document.querySelector("#dashboardTransferButton").addEventListener("click", newTransfer); document.querySelector("#hideZeroBalances").addEventListener("change", loadDashboard); document.querySelector("#dashboardPeriod").addEventListener("change", () => { if (!updateDashboardCustomDates()) loadDashboard(); }); document.querySelector("#dashboardStartDate").addEventListener("change", () => { if (document.querySelector("#dashboardEndDate").value) loadDashboard(); }); document.querySelector("#dashboardEndDate").addEventListener("change", () => { if (document.querySelector("#dashboardStartDate").value) loadDashboard(); });
 document.querySelector("#dashboardBreakdown").addEventListener("change", (event) => { showDashboardBreakdown(event.target.value); cacheDashboard(); });
 document.querySelector("#newSimulatorPlanButton").addEventListener("click",()=>openSimulatorPlanDialog("new"));
 document.querySelector("#emptyNewSimulatorPlanButton").addEventListener("click",()=>openSimulatorPlanDialog("new"));
@@ -3327,7 +3527,7 @@ async function refreshPendingSummaryGroup(selectedOnly) {
     return;
   }
   try {
-    const summary = await api("/api/pending/summary", {method: "POST", body: JSON.stringify({rows})});
+    const summary = await api("/api/pending/summary", {method: "POST", readOnly: true, body: JSON.stringify({rows})});
     if (requestId !== state.requestId) return;
     transactionTotal.textContent = summary.transactionDisplay ?? "Unavailable";
     transferTotal.textContent = summary.transferDisplay ?? "Unavailable";
@@ -3355,9 +3555,22 @@ function updatePendingRowActions(row) {
   }
 }
 
+function showPendingRowError(row, error, focus = false) {
+  const status = row.querySelector("[data-pending-status]");
+  status.textContent = error.message;
+  status.hidden = false;
+  const control = error.field ? row.querySelector(`[data-pending-field="${error.field}"]`) : null;
+  markInvalidField(control, status);
+  if (focus) (control || row.querySelector("[data-pending-selected]"))?.focus();
+}
+
+function showPendingRefresh() {
+  document.querySelector("#refreshPendingButton").hidden = false;
+}
+
 async function savePendingRow(row) {
   if (row.saving || pendingDecisionBusy) return;
-  const status = row.querySelector("[data-pending-status]");
+  row.previewError = null;
   const controls = [...row.querySelectorAll("input, select, button")];
   try {
     row.saving = true;
@@ -3365,11 +3578,17 @@ async function savePendingRow(row) {
     // Ignore an earlier blur-format response while saving this exact validated draft.
     for (const control of controls) if (control.dataset.moneyEnhanced) control.dataset.moneyRequestId = String(Number(control.dataset.moneyRequestId || "0") + 1);
     const amount = row.querySelector("[data-pending-field=amount]");
-    const formatted = await api("/api/money/evaluate", {method: "POST", body: JSON.stringify({expression: amount.value})});
+    const formatted = await api("/api/money/evaluate", {method: "POST", readOnly: true, body: JSON.stringify({expression: amount.value})}).catch((error) => {
+      if (error.status === 400) error.field = "amount";
+      throw error;
+    });
     amount.value = formatted.inputValue;
     const draft = pendingDraft(row);
     await previewPendingRow(row);
-    if (!row.previewValid || row.previewSignature !== JSON.stringify(draft)) return;
+    if (!row.previewValid || row.previewSignature !== JSON.stringify(draft)) {
+      if (row.previewError) row.querySelector(`[data-pending-field="${row.previewError.field}"]`)?.scrollIntoView({block: "nearest"});
+      return;
+    }
     const {id, ...fields} = draft;
     const result = await api(`/api/pending/${id}`, {method: "PATCH", body: JSON.stringify({...fields, reviewedRole: row.reviewedRole, reviewVersion: row.reviewVersion})});
     row.reviewVersion = result.reviewVersion;
@@ -3377,10 +3596,13 @@ async function savePendingRow(row) {
     updatePendingRowActions(row);
     sendNotification("Row saved. Item remains Pending.");
   } catch (error) {
-    status.textContent = error.message; status.hidden = false;
+    row.previewError = error;
+    showPendingRowError(row, error);
+    if (error.code === "pendingStale") showPendingRefresh();
   } finally {
     row.saving = false;
     controls.forEach((control) => { control.disabled = false; });
+    if (row.previewError?.field) row.querySelector(`[data-pending-field="${row.previewError.field}"]`)?.focus();
     updatePendingRowActions(row);
   }
 }
@@ -3411,11 +3633,13 @@ async function previewPendingRow(row, refreshSummary = true) {
   const requestId = (row.previewRequestId || 0) + 1;
   row.previewRequestId = requestId;
   row.reviewedRole = null; row.previewValid = false; row.previewSignature = null;
+  row.previewChecking = true; row.previewError = null;
   const status = row.querySelector("[data-pending-status]");
   status.textContent = ""; status.hidden = true;
+  for (const control of row.querySelectorAll("[data-server-invalid]")) clearInvalidField(control);
   const draft = pendingDraft(row);
   try {
-    const preview = await api("/api/pending/preview", {method: "POST", body: JSON.stringify({...draft, kind: row.dataset.kind})});
+    const preview = await api("/api/pending/preview", {method: "POST", readOnly: true, body: JSON.stringify({...draft, kind: row.dataset.kind})});
     if (row.previewRequestId !== requestId || JSON.stringify(pendingDraft(row)) !== JSON.stringify(draft)) return;
     row.previewValid = true; row.reviewedRole = preview.reviewedRole; row.previewSignature = JSON.stringify(draft);
     if (row.dataset.kind !== "transfer" && row.dataset.originalRole !== preview.reviewedRole) {
@@ -3423,7 +3647,12 @@ async function previewPendingRow(row, refreshSummary = true) {
       status.hidden = false;
     }
   } catch (error) {
-    if (row.previewRequestId === requestId) { status.textContent = `Needs correction: ${error.message}`; status.hidden = false; }
+    if (row.previewRequestId === requestId) {
+      row.previewError = error;
+      showPendingRowError(row, error);
+    }
+  } finally {
+    if (row.previewRequestId === requestId) row.previewChecking = false;
   }
 }
 
@@ -3434,6 +3663,7 @@ async function loadPendingReview() {
   document.querySelector("#pendingSelectedSummaryStatus").textContent = "";
   document.querySelector("#pendingSummaryStatus").textContent = "";
   const review = await api("/api/pending");
+  document.querySelector("#refreshPendingButton").hidden = true;
   const transactionBody = document.querySelector("#pendingRows"), transferBody = document.querySelector("#pendingTransferRows");
   transactionBody.replaceChildren(); transferBody.replaceChildren();
   document.querySelector("#pendingTransactionsHeading").textContent = `Transactions (${review.transactionCount})`;
@@ -3470,7 +3700,7 @@ async function loadPendingReview() {
         }
       });
     }
-    const status = document.createElement("div"); status.dataset.pendingStatus = "true"; status.className = "formHint"; status.setAttribute("role", "status"); status.hidden = true; row.lastElementChild.append(status);
+    const status = document.createElement("div"); status.id = `pending-error-${proposal.id}`; status.dataset.pendingStatus = "true"; status.className = "formHint"; status.setAttribute("role", "status"); status.hidden = true; row.lastElementChild.append(status);
     row.savedDraft = pendingDraft(row);
     const actions = row.insertCell();
     const save = document.createElement("button"); save.type = "button"; save.textContent = "Save Row"; save.dataset.pendingSave = "true"; save.hidden = true;
@@ -3497,43 +3727,88 @@ async function loadPendingReview() {
 async function decidePendingSelection(decision, approveAll = false) {
   if (pendingDecisionBusy) return;
   const form = document.querySelector("#pendingForm");
+  showFormError(form, {message: ""});
+  const allRows = pendingReviewElements();
+  const selected = approveAll ? allRows : allRows.filter((row) => row.querySelector("[data-pending-selected]").checked);
+  if (!selected.length) { showFormError(form, {message: "Select at least one item."}); return; }
+  if (allRows.some((row) => row.saving)) { showFormError(form, {message: "Wait for the row save to finish."}); return; }
+  const rows = [];
+  for (const row of selected) {
+    const draft = pendingDraft(row);
+    if (approveAll && JSON.stringify(draft) !== JSON.stringify(row.savedDraft)) {
+      showPendingRowError(row, {message: "Save or cancel this row’s edits."}, true);
+      showFormError(form, {message: "Save or cancel the marked row’s edits."});
+      return;
+    }
+    if (decision === "approve" && (!row.previewValid || row.previewSignature !== JSON.stringify(draft))) {
+      if (row.previewChecking) {
+        showFormError(form, {message: "Checking selected items. Try again shortly."});
+      } else {
+        const error = row.previewError || {message: "Check this row again."};
+        const checkUnavailable = error.code === "connection" || error.status >= 500;
+        showFormError(form, {message: checkUnavailable ? "Couldn’t check the selected item." : "Check the marked row."});
+        showPendingRowError(row, error, true);
+        if (!row.previewError || checkUnavailable) previewPendingRow(row);
+      }
+      return;
+    }
+    rows.push(decision === "approve" ? {...draft, reviewedRole: row.reviewedRole, reviewVersion: row.reviewVersion} : {id: draft.id, reviewVersion: row.reviewVersion});
+  }
+  const transactionCount = selected.filter((row) => row.dataset.kind === "transaction").length;
+  if (approveAll && !window.confirm(`Approve all ${rows.length} pending items — ${transactionCount} transactions and ${rows.length - transactionCount} transfers? This will add them to your ledger.`)) return;
+  if (decision === "reject" && selected.some((row) => row.dataset.kind === "transfer") && !window.confirm(`Reject ${rows.length} selected pending item${rows.length === 1 ? "" : "s"} - ${transactionCount} transactions and ${rows.length - transactionCount} transfers? This cannot be undone.`)) return;
+  pendingDecisionBusy = true;
   try {
-    const allRows = pendingReviewElements();
-    const selected = approveAll ? allRows : allRows.filter((row) => row.querySelector("[data-pending-selected]").checked);
-    if (!selected.length) throw new Error("Select at least one proposal.");
-    if (pendingReviewElements().some((row) => row.saving)) throw new Error("Wait for selected rows to finish saving.");
-    const rows = selected.map((row) => {
-      const draft = pendingDraft(row);
-      if (approveAll && JSON.stringify(draft) !== JSON.stringify(row.savedDraft)) throw new Error("Save or cancel all row changes before approving all pending transactions.");
-      if (decision === "approve" && (!row.previewValid || row.previewSignature !== JSON.stringify(draft))) throw new Error("Correct selected rows and wait for validation before approval.");
-      return decision === "approve" ? {...draft, reviewedRole: row.reviewedRole, reviewVersion: row.reviewVersion} : {id: draft.id, reviewVersion: row.reviewVersion};
-    });
-    const transactionCount = selected.filter((row) => row.dataset.kind === "transaction").length;
-    if (approveAll && !window.confirm(`Approve all ${rows.length} pending items — ${transactionCount} transactions and ${rows.length - transactionCount} transfers? This will add them to your ledger.`)) return;
-    if (decision === "reject" && selected.some((row) => row.dataset.kind === "transfer") && !window.confirm(`Reject ${rows.length} selected pending item${rows.length === 1 ? "" : "s"} - ${transactionCount} transactions and ${rows.length - transactionCount} transfers? This cannot be undone.`)) return;
-    pendingDecisionBusy = true;
-    const result = await api("/api/pending/decision", {method: "POST", body: JSON.stringify({decision, rows, approveAll})});
-    form.querySelector(".formError").textContent = "";
+    let result;
+    try { result = await api("/api/pending/decision", {method: "POST", body: JSON.stringify({decision, rows, approveAll})}); }
+    catch (error) {
+      showFormError(form, error);
+      const row = selected.find((item) => Number(item.dataset.id) === error.rowId);
+      if (row) showPendingRowError(row, error, true);
+      if (error.code === "pendingStale" || error.unconfirmed) showPendingRefresh();
+      if (error.code === "pendingRoleChanged" && row) await previewPendingRow(row);
+      return;
+    }
+    const action = decision === "approve" ? "Approved" : "Rejected";
+    const confirmed = `${action} ${result.count} item${result.count === 1 ? "" : "s"}.`;
     const drafts = allRows.filter((row) => !selected.includes(row) && row.classList.contains("unsavedRow")).map((row) => ({id: row.dataset.id, draft: pendingDraft(row)}));
-    await loadPendingReview();
-    for (const saved of drafts) { const row = pendingReviewElements().find((item) => item.dataset.id === saved.id); if (!row) continue; for (const control of row.querySelectorAll("[data-pending-field]")) control.value = saved.draft[control.dataset.pendingField]; updatePendingRowActions(row); await previewPendingRow(row); }
+    selected.forEach((row) => row.remove());
+    try {
+      await loadPendingReview();
+      for (const saved of drafts) {
+        const row = pendingReviewElements().find((item) => item.dataset.id === saved.id);
+        if (!row) continue;
+        for (const control of row.querySelectorAll("[data-pending-field]")) control.value = saved.draft[control.dataset.pendingField];
+        updatePendingRowActions(row);
+        await previewPendingRow(row);
+      }
+    } catch {
+      showPendingRefresh();
+      showFormError(form, {message: `${confirmed} Pending couldn’t refresh.`});
+      sendNotification(confirmed);
+      return;
+    }
     if (decision === "approve" && result.count === 1 && rows.length === 1) {
       const approved = rows[0];
       const transfer = selected[0].dataset.kind === "transfer";
       await ledgerNotification(transfer ? "Approved - Transfer added" : "Approved - Transaction added", transfer ? [approved.fromAccountId, approved.toAccountId] : [approved.accountId]);
-    } else {
-      sendNotification(`${decision === "approve" ? "Approved" : "Rejected"} ${result.count} proposal${result.count === 1 ? "" : "s"}.`);
-    }
-  } catch (error) {
-    showFormError(form, error);
-    if (error.message.startsWith("Category Reporting Role changed.")) {
-      await Promise.all(pendingReviewElements().map((row) => previewPendingRow(row)));
-    }
+    } else sendNotification(confirmed);
   } finally {
     pendingDecisionBusy = false;
     pendingReviewElements().forEach(updatePendingRowActions);
   }
 }
+
+document.querySelector("#refreshPendingButton").addEventListener("click", async (event) => {
+  if (pendingDecisionBusy || pendingReviewElements().some((row) => row.saving)) return;
+  const form = document.querySelector("#pendingForm");
+  if (form.querySelector(".unsavedRow") && !window.confirm("Refresh Pending and discard unsaved edits?")) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try { await loadReferenceData(); await loadPendingReview(); showFormError(form, {message: ""}); }
+  catch { showFormError(form, {message: "Couldn’t refresh Pending."}); showPendingRefresh(); }
+  finally { button.disabled = false; }
+});
 
 document.querySelector("#reviewPendingButton").addEventListener("click", () => window.location.assign(ledgerUrl("/pending")));
 document.querySelector("#logOutButton").addEventListener("click", async () => { await api("/api/logout", {method: "POST"}); try { await OfflineFinance.clear(browserSession?.userId); } catch {} location.assign("/sign-in"); });
@@ -3563,12 +3838,13 @@ function entryRequestId() {
 function configurePendingEntry(kind, editing, ledgerPath = null) {
   const form = document.querySelector(`#${kind.toLowerCase()}Form`);
   form.pendingRequestId = entryRequestId(); form.pendingBusy = false;
+  form.pendingSubmissionBody = null;
   form.movePath = ledgerPath;
   form.moveSnapshot = ledgerPath ? api(`${ledgerPath}/pending-snapshot`).then((result) => {
     const original = JSON.parse(form.dataset.originalValues), first = result.snapshot[0];
     const matches = original.date === first.date && original.description === first.description && (kind === "Transfer" ? Number(original.fromAccountId) === first.accountId && Number(original.toAccountId) === result.snapshot[1].accountId && original.amount === first.enteredAmount : Number(original.accountId) === first.accountId && Number(original.categoryId) === first.categoryId && original.pinned === Boolean(first.pinned) && original.amount === first.enteredAmount);
-    return matches ? result.snapshot : null;
-  }).catch(() => null) : null;
+    return matches ? {snapshot: result.snapshot} : {error: new Error("This entry changed. Reopen it before moving to Pending.")};
+  }).catch((error) => ({error})) : null;
   document.querySelector(`#save${kind}PendingButton`).hidden = editing;
   document.querySelector(`#move${kind}PendingButton`).hidden = !editing || !ledgerPath;
   updatePendingEntryAvailability();
@@ -3581,7 +3857,7 @@ function updatePendingEntryAvailability() {
   let hint = document.querySelector("#pendingReimbursementHint");
   if (!hint) { hint = document.createElement("p"); hint.id = "pendingReimbursementHint"; hint.className = "formHint"; button.closest(".dialogActions").before(hint); }
   hint.hidden = !paired || button.hidden;
-  hint.textContent = "Uncheck Also log reimbursement to save one Pending item.";
+  hint.textContent = "Uncheck Also log reimbursement to save as Pending.";
 }
 
 function entryPayload(kind) {
@@ -3591,38 +3867,59 @@ function entryPayload(kind) {
 
 async function saveEntryPending(kind) {
   const form = document.querySelector(`#${kind.toLowerCase()}Form`);
-  if (form.pendingBusy) return;
-  try {
-    if (kind === "Transaction" && document.querySelector("#alsoLogReimbursement").checked) throw new Error("Uncheck Also log reimbursement to save one Pending item.");
-    if (!form.reportValidity()) return;
-    form.pendingBusy = true;
-    await api("/api/pending/manual", {method: "POST", body: JSON.stringify({submissionId: form.pendingRequestId, ...entryPayload(kind)})});
-    document.querySelector(`#${kind.toLowerCase()}Dialog`).close();
-    simulatorRecordingRowId = null;
-    sendNotification("Saved — Item remains Pending until Owner or Member approval.");
-    if (currentPath === "/new") window.location.assign(ledgerUrl("/"));
-    else { await refreshDailyPage(); await refreshPendingCount(); }
-  } catch (error) { showFormError(form, error); }
-  finally { form.pendingBusy = false; }
+  if (form.pendingBusy || !form.reportValidity()) return;
+  if (kind === "Transaction" && document.querySelector("#alsoLogReimbursement").checked) {
+    showFormError(form, {message: "Uncheck Also log reimbursement to save as Pending."});
+    return;
+  }
+  const body = JSON.stringify({submissionId: form.pendingRequestId, ...entryPayload(kind)});
+  const retrying = Boolean(form.pendingSubmissionBody);
+  if (retrying && form.pendingSubmissionBody !== body) {
+    showFormError(form, {message: "Check Pending before saving a changed draft."});
+    return;
+  }
+  showFormError(form, {message: ""});
+  form.pendingSubmissionBody ||= body;
+  form.pendingBusy = true;
+  try { await api("/api/pending/manual", {method: "POST", body: form.pendingSubmissionBody}); }
+  catch (error) {
+    if (error.unconfirmed) {
+      showFormError(form, {message: "Save unconfirmed. Retry Save as Pending."});
+    } else {
+      if (error.code !== "pendingAlreadySubmitted" && (!retrying || error.status === 400 || error.status === 413)) form.pendingSubmissionBody = null;
+      showFormError(form, error);
+    }
+    return;
+  } finally { form.pendingBusy = false; }
+  form.pendingSubmissionBody = null;
+  document.querySelector(`#${kind.toLowerCase()}Dialog`).close();
+  simulatorRecordingRowId = null;
+  sendNotification("Saved to Pending.");
+  if (currentPath === "/new") window.location.assign(ledgerUrl("/"));
+  else await refreshAfterSave(async () => { await refreshDailyPage(); await refreshPendingCount(); }, "Saved to Pending. Couldn’t refresh.");
 }
 
 async function moveEntryPending(kind) {
   const form = document.querySelector(`#${kind.toLowerCase()}Form`);
   if (form.pendingBusy || !form.movePath) return;
+  showFormError(form, {message: ""});
+  form.pendingBusy = true;
   try {
     const payload = entryPayload(kind), {type, ...ordinaryFields} = payload;
     const comparison = kind === "Transfer" ? {...ordinaryFields, fromAccountId: String(payload.fromAccountId), toAccountId: String(payload.toAccountId), amount: submittedMoneyValue(payload.amount)} : {...payload, accountId: String(payload.accountId), categoryId: String(payload.categoryId || ""), amount: submittedMoneyValue(payload.amount), alsoLogReimbursement: false};
     // Compare fields by value; object property order is not draft state.
     const original = JSON.parse(form.dataset.originalValues);
-    if (Object.keys(original).some((key) => original[key] !== comparison[key])) throw new Error("Save or Cancel Changes first. Move to Pending uses the persisted event.");
-    const snapshot = await form.moveSnapshot;
-    if (!snapshot) throw new Error("This event cannot move to Pending. Reopen the editor to refresh it.");
+    if (Object.keys(original).some((key) => original[key] !== comparison[key])) throw new Error("Save or cancel your edits first.");
+    const {snapshot, error} = await form.moveSnapshot;
+    if (error) {
+      if (error.code === "connection" || error.status >= 500) throw new Error("Can’t check this entry. Reopen it to retry.");
+      throw error;
+    }
     if (!window.confirm("Move this event to Pending? It will be removed from balances and reports immediately until approval. Linked Simulator rows will return to Planned and affect projections again, retaining their saved values. Later approval will not relink them. Rejection leaves the event outside the ledger.")) return;
-    form.pendingBusy = true;
     await api(`${form.movePath}/move-to-pending`, {method: "POST", body: JSON.stringify({requestId: form.pendingRequestId, snapshot})});
     document.querySelector(`#${kind.toLowerCase()}Dialog`).close();
-    sendNotification("Moved — Event removed from ledger and awaiting Pending approval.");
-    await refreshDailyPage(); await refreshPendingCount();
+    sendNotification("Moved to Pending.");
+    await refreshAfterSave(async () => { await refreshDailyPage(); await refreshPendingCount(); }, "Moved to Pending. Couldn’t refresh.");
   } catch (error) { showFormError(form, error); }
   finally { form.pendingBusy = false; }
 }
@@ -3950,7 +4247,13 @@ async function cacheDashboard() {
 function restoreDashboardControls(snapshot) {
   for (const [id, saved] of Object.entries(snapshot.controls)) {
     const control = document.getElementById(id);
-    if (saved.options) { control.replaceChildren(); for (const item of saved.options) option(control, item.value, item.label); }
+    if (saved.options && id === "dashboardPeriod") {
+      setDashboardLastYearOption(control, snapshot.dashboard?.lastYearAvailable);
+      replaceNamedMonthOptions(control, saved.options.filter((item) => item.value.startsWith("month:")));
+    } else if (saved.options) {
+      control.replaceChildren();
+      for (const item of saved.options) option(control, item.value, item.label);
+    }
     control.value = saved.value;
     if (typeof saved.checked === "boolean") control.checked = saved.checked;
   }
@@ -4098,6 +4401,7 @@ async function recoverOffline() {
       document.body.dataset.offline = "false";
       for (const [control, disabled] of offlineDisabledControls) if (control.isConnected) control.disabled = disabled;
       offlineDisabledControls.clear();
+      updateDashboardCustomDates();
       for (const link of document.querySelectorAll("a[data-offline-disabled]")) {
         if (link.dataset.offlineDisabled) link.setAttribute("aria-disabled", link.dataset.offlineDisabled);
         else link.removeAttribute("aria-disabled");
@@ -4111,8 +4415,8 @@ async function recoverOffline() {
       document.querySelector("#ledgerSelect").disabled = false;
       document.body.dataset.role = session.role;
       if (session.role === "auditor") applyAuditorControls();
-      lastDashboard = dashboard; lastDashboardQuery = dashboardQuery(); dashboardCurrentDate = dashboard.currentDate;
       renderDashboard(dashboard);
+      lastDashboard = dashboard; lastDashboardQuery = dashboardQuery(); dashboardCurrentDate = dashboard.currentDate;
       await cacheDashboard();
       if (offlineColdStart) { location.replace(ledgerUrl(location.pathname === "/settings" ? "/settings#system" : "/")); return; }
       if (currentPath === "/settings") { document.querySelector("#settingsPage").hidden = false; showSettingsSection(); }
@@ -4180,6 +4484,6 @@ document.querySelector("#onlineClearOfflineButton").addEventListener("click", as
 });
 
 start().catch(async (error) => {
-  if (error instanceof TypeError) await enterOffline();
+  if (error.code === "connection") await enterOffline();
   else document.querySelector("main").textContent = error.message;
 });

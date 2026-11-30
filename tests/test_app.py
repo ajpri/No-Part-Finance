@@ -50,6 +50,78 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("selectableCategoriesWith().length === 0", javascript)
         self.assertNotIn("accounts.length > 0 && categories.length > 0", javascript)
 
+    def testMissingTransactionCategoryReturnsAnActionableErrorWithoutWrites(self):
+        account = self.client.post("/api/accounts", json={"name": "Checking", "accountClass": "cash"})
+        entry = {"accountId": account.get_json()["id"], "date": "2026-11-24", "description": "Purchase", "amount": "8.11"}
+        connection = connectDatabase(self.databasePath)
+        try:
+            before = list(connection.iterdump())
+            for category in ({}, {"categoryId": None}, {"categoryId": ""}):
+                with self.subTest(category=category):
+                    response = self.client.post("/api/transactions", json={**entry, **category})
+                    self.assertEqual(400, response.status_code)
+                    self.assertEqual({"error": "Choose a category.", "field": "categoryId"}, response.get_json())
+            for category in ({}, {"categoryId": None}, {"categoryId": ""}, {"categoryId": 0}):
+                with self.subTest(category=category, pending=True):
+                    pending = {**entry, "submissionId": "missing-category", "pinned": False, **category}
+                    response = self.client.post("/api/pending/manual", json=pending)
+                    self.assertEqual(400, response.status_code)
+                    self.assertEqual({"error": "Choose a category.", "field": "categoryId"}, response.get_json())
+            self.assertEqual(before, list(connection.iterdump()))
+        finally:
+            connection.close()
+
+    def testEntryErrorsIdentifyFieldsAndPendingRetriesAreSafe(self):
+        fromAccount = self.client.post("/api/accounts", json={"name": "Checking", "accountClass": "cash"}).get_json()["id"]
+        toAccount = self.client.post("/api/accounts", json={"name": "Savings", "accountClass": "cash"}).get_json()["id"]
+        expense = self.client.post("/api/categories", json={"name": "Claims", "offerReimbursement": True}).get_json()["id"]
+        income = self.client.post("/api/categories", json={"name": "Reimbursement", "reportingRole": "income"}).get_json()["id"]
+        self.assertEqual(200, self.client.put("/api/settings/reimbursement-category", json={"categoryId": income}).status_code)
+        entry = {"accountId": fromAccount, "date": "2026-11-24", "description": "Purchase",
+                 "categoryId": expense, "amount": "8.00 + 0.11"}
+        reimbursement = {"accountId": toAccount, "date": entry["date"], "description": "Claim", "amount": "abc"}
+        response = self.client.post("/api/transactions", json={
+            **entry, "alsoLogReimbursement": True, "reimbursement": reimbursement,
+        })
+        self.assertEqual(400, response.status_code)
+        self.assertEqual("reimbursement.amount", response.get_json()["field"])
+        self.assertIn("Reimbursement Amount", response.get_json()["error"])
+
+        bulk = self.client.post("/api/transactions/bulk", json={"rows": [entry, {**entry, "accountId": ""}]})
+        self.assertEqual(400, bulk.status_code)
+        self.assertEqual([{"row": 2, "field": "accountId", "error": "Choose an account."}], bulk.get_json()["rows"])
+        self.assertEqual([], self.client.get("/api/transactions?period=all").get_json())
+
+        pending = {"submissionId": "entry-retry", **entry, "pinned": False}
+        first = self.client.post("/api/pending/manual", json=pending)
+        retry = self.client.post("/api/pending/manual", json=pending)
+        changed = self.client.post("/api/pending/manual", json={**pending, "amount": "8.11"})
+        self.assertEqual((201, 200, 409), (first.status_code, retry.status_code, changed.status_code))
+        self.assertEqual(first.get_json(), retry.get_json())
+        self.assertEqual("pendingAlreadySubmitted", changed.get_json()["code"])
+
+        transfer = {"type": "transfer", "submissionId": "transfer-retry", "date": entry["date"],
+                    "description": "Transfer", "amount": "5.00", "fromAccountId": fromAccount, "toAccountId": 9999}
+        response = self.client.post("/api/pending/manual", json=transfer)
+        self.assertEqual(400, response.status_code)
+        self.assertEqual({"error": "To Account is unavailable.", "field": "toAccountId"}, response.get_json())
+
+    def testBudgetSettingsAreValidatedAndWrittenTogether(self):
+        path = "/api/settings/budget"
+        settings = {"paychecksPerYear": "26", "suggestionRounding": "5", "monthlyDays": "3",
+                    "quarterlyMonths": "1", "annualMonths": "3"}
+        self.assertEqual(200, self.client.put(path, json=settings).status_code)
+        before = self.client.get("/api/settings").get_json()
+        invalid = self.client.put(path, json={**settings, "paychecksPerYear": "30", "suggestionRounding": "abc"})
+        self.assertEqual(400, invalid.status_code)
+        self.assertEqual("suggestionRounding", invalid.get_json()["field"])
+        self.assertEqual(before, self.client.get("/api/settings").get_json())
+        updated = self.client.put(path, json={**settings, "paychecksPerYear": "30", "suggestionRounding": ""})
+        self.assertEqual(200, updated.status_code)
+        after = self.client.get("/api/settings").get_json()
+        self.assertEqual("30", after["paychecksPerYear"])
+        self.assertNotIn("suggestionRoundingCents", after)
+
     def testFreshOrdinaryEntryPreservesOpeningBalanceSignsAndRestart(self):
         emptyPath = Path(self.temporaryDirectory.name) / "first-use.db"
         application = createApp(emptyPath)
@@ -170,8 +242,8 @@ class ApplicationTests(unittest.TestCase):
                 html = response.get_data(as_text=True)
                 self.assertIn("<title>No Part Finance</title>", html)
                 self.assertIn('id="dashboardPage"', html)
-                self.assertIn('src="/app.js?v=26.11.10"', html)
-                self.assertIn("<h3>26.11.10</h3>", html)
+                self.assertIn('src="/app.js?v=26.11.30"', html)
+                self.assertIn("<h3>26.11.30</h3>", html)
                 self.assertNotIn('src="/authentication.js"', html)
                 self.assertNotIn('name="csrfToken"', html)
                 self.assertNotIn('action="/sign-in"', html)
@@ -191,13 +263,13 @@ class ApplicationTests(unittest.TestCase):
         response = self.client.get("/health")
         self.assertEqual(200, response.status_code)
         self.assertEqual(
-            {"applicationVersion": "26.11.10", "schemaVersion": 31, "status": "ok"},
+            {"applicationVersion": "26.11.30", "schemaVersion": 31, "status": "ok"},
             response.get_json(),
         )
 
     def testApplicationIdentityIsExposedFromOneVersionValue(self):
         details = self.client.get("/api/application").get_json()
-        self.assertEqual({"name": "No Part Finance", "version": "26.11.10"}, details)
+        self.assertEqual({"name": "No Part Finance", "version": "26.11.30"}, details)
         response = self.client.get("/")
         html = response.get_data(as_text=True)
         response.close()

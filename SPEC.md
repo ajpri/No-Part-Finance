@@ -4,7 +4,7 @@
 
 This is the product specification for No Part Finance. It describes implemented behavior by feature rather than by release order. Future work and the approved next milestone live in `ROADMAP.md`.
 
-The authoritative application version is the exact string `26.11.10`, defined once by `applicationVersion` in `packageApplication.py`. Settings, the bottom-center sign-in footer, served asset-version references, OpenAPI version metadata, version-bearing package filenames, and command-line version output use that same value. Release History includes the October changes under `Earlier versions`.
+The authoritative application version is the exact string `26.11.30`, defined once by `applicationVersion` in `packageApplication.py`. Settings, the bottom-center sign-in footer, served asset-version references, OpenAPI version metadata, version-bearing package filenames, and command-line version output use that same value. Release History summarizes entry and Pending validation, save feedback, atomic Budget Settings updates, and Dashboard reporting presets for this release and groups prior changes under `Earlier versions`.
 
 ## Product Intent
 
@@ -575,7 +575,9 @@ Category has no remembered default.
 
 Description is required.
 
-Category is required for a normal transaction.
+When the server can identify an invalid entry field, mark and focus it after Save or Save as Pending and preserve the draft. Use the field’s label for transfer endpoints and Reimbursement fields. Report committed writes separately from failures fetching balances or refreshing the page.
+
+Category is required for a normal transaction. Both Save and Save as Pending flag a missing Category at the selector before submitting, with the message `Choose a category.` and the other entered values preserved. Editing historical uncategorized transactions still allows the Category to remain blank.
 
 Amount is required.
 
@@ -1277,7 +1279,13 @@ Reporting totals for `This Month` include every transaction dated from the first
 
 For a completed calendar month, use every day in that month.
 
+`This Quarter` includes every transaction dated from the first through the last calendar day of the current calendar quarter, including future-dated transactions. Per-day reporting uses elapsed calendar days from the start of the quarter through today.
+
+`Last Quarter` uses the previous complete calendar quarter for both totals and the per-day divisor, including the previous year's October through December quarter when today is in January through March.
+
 For `Year to Date`, use the number of days elapsed in the current year through today.
+
+`Last Year` uses January 1 through December 31 of the previous calendar year for both totals and the per-day divisor.
 
 For `Last 30 Days`, use 30.
 
@@ -1299,20 +1307,24 @@ Default:
 This Month
 ```
 
-Required options:
+The dropdown shows the options in this order:
 
 ```text
 This Month
+This Quarter
+Last Quarter
+Year to Date
+Last Year
+Last 30 Days
+──────────
 Last Month
 Previous calendar months
-Year to Date
-Last 30 Days
 Custom Range
 ```
 
-Previous calendar months should be available without requiring separate spreadsheet style tabs.
+The divider separates the top presets from Last Month and the named historical months. Show Last Year only when the selected ledger contains at least one dated transaction row in the previous calendar year. If a selected Last Year preset becomes unavailable, keep the report dates as a Custom Range.
 
-They may be labeled using actual month names.
+The Dashboard month choices cover the current calendar month and previous 11 calendar months. This Month and Last Month cover the two newest months and include the month name in parentheses, such as `This Month (November)` and `Last Month (October)`. The labels follow the server calendar on refresh. Older months within this window appear by name in descending order when they contain ledger activity. Use Custom Range for older dates.
 
 Example:
 
@@ -1322,7 +1334,7 @@ June 2026
 May 2026
 ```
 
-Selecting `Custom Range` reveals start and end date controls.
+Selecting `Custom Range` reveals start and end date controls. Show a date validation error beside them and keep the last loaded results visible.
 
 The same period concept should be reused for transaction filtering where practical.
 
@@ -1377,7 +1389,7 @@ Use a solid green background with black text for every primary `+ Transaction` a
 
 When the installed app or browser tab returns from hidden to visible, refresh Dashboard data without reloading the page. Preserve existing values, selected reporting period/custom dates, Breakdown, Hide zeros, scroll position, and open-form drafts. Keep an accessible Updating status and failure/Retry feedback in a fixed reserved space in the action row; status changes must not shift content. Replace results together on success, retain previous values on failure, deduplicate return requests, and ignore responses for an older request, selection, or ledger.
 
-A shared 60-second timer runs only while visible. On every authorized page it refreshes the Pending count without replacing review rows. Dashboard also checks the server's calendar date: after rollover refresh totals and available reporting periods, including month/year boundaries. Check immediately on return. Relative periods follow the new date; explicit months and custom dates remain selected. Auditors receive calendar refresh but no Pending access. Other pages' main content is not automatically refreshed.
+A shared 60-second timer runs only while visible. On every authorized page it refreshes the Pending count without replacing review rows. Dashboard also checks the server's calendar date: after rollover refresh totals and available reporting periods, including month/year boundaries. Check immediately on return. Relative periods follow the new date. Preserve explicit months and custom dates. If a selected named month leaves the dropdown, switch to Custom Range with that month's original inclusive dates. Auditors receive calendar refresh but no Pending access. Other pages' main content is not automatically refreshed.
 
 Dashboard and Transactions each permanently show Review Pending (count) in their top actions for authorized Owner/Member users: yellow and enabled for a positive count, disabled at zero. Dashboard has no appearing/disappearing yellow Pending banner.
 
@@ -1973,7 +1985,7 @@ Use concise errors that distinguish malformed USD syntax, excess decimal places,
 
 ### Application Version and Release Summary
 
-Settings System displays the authoritative application version above Database Status. The Release History modal has exactly two release groups: the authoritative application version `26.11.10`, followed by `Earlier versions`. The current-version group summarizes My Account name/password changes; session and notification-device management, device labels, and notification permission cleanup; and optional email password recovery. Include portable Waitress serving, configurable listening address/port, and optional login persistence across restarts in the current-version summary. Derive its heading from the authoritative application version. Group the October `26.10` summary under `Earlier versions` alongside the former August and September summaries. Preserve its three bullets covering shared ledgers, CLI and profile setup, optional registration and email verification, and Audit log; integrations submitting transactions and transfers for human review and approval; and shared Pending review, account selector pins, and Budget template shortcuts. Retain the two earlier bullets covering accounts, transactions, transfers, reporting, and backups; and Budget and Simulator planning, templates, and bulk entry. Do not show separate October, August, or September headings. Keep implementation details out of these summaries and do not add a separate patch-version history entry, extra controls, or another page. Keep the displayed version and summaries synchronized.
+Settings System displays the authoritative application version above Database Status. The Release History modal has exactly two release groups. Its first heading uses the authoritative application version `26.11.30` and summarizes field and row validation, save and retry feedback, atomic Budget Settings updates, and Dashboard period choices. The second heading is `Earlier versions` and retains the prior summaries for account and session management, recovery, deployment, cached balances, ledger sharing, integrations, Pending review, and the earlier financial and planning features. Keep the displayed version and summaries synchronized.
 
 The Release History modal ends with the `About the Name` quotation “The best part is no part, the best process is no process, it weighs nothing, costs nothing, can't go wrong.”, attributed to Elon Musk and identified as the inspiration for No Part Finance. Do not show the version in the application bar or add external loading, tracking, or links.
 
@@ -2475,7 +2487,9 @@ API updates change only saved review content and reviewVersion. They preserve or
 
 The Owner's and Member's existing New Transaction and New Transfer/Payment forms offer secondary `Save as Pending` alongside normal ledger Save. In New Transaction and New Transfer/Payment, the ledger submit action uses the existing green positive-action style and Save as Pending uses the shared Yellow style; Cancel remains neutral. Ledger Save also uses the green positive-action style in persisted transaction and transfer/payment editors. Date defaults to browser-local today, is editable, may be future-dated, and is preserved through approval. Template prefills remain editable and create no recurring or linked planning state. Ordinary entries retain their Pin setting for eventual approval. Python applies the same Reporting Role signs and eligibility as normal entry; transfers require positive Amount and have no Category.
 
-Saving creates one durable proposal with the fixed source label `Manual`, closes the form on success, and gives concise existing success feedback. Validation failures preserve fields. Paired `Also log reimbursement` makes Save as Pending unavailable with an instruction to uncheck it; never omit a selected companion silently. This new-entry action is absent from persisted editors and Bulk Entry. It creates no ledger or Simulator execution link. Pending and Rejected entries affect no balances, Income, Expenses, reporting, Budget, or Simulator, and dates never trigger automatic approval or execution.
+Saving creates one durable proposal with the fixed source label `Manual` and closes the form on success. An unconfirmed browser save can retry the same submitted values and request identity. A changed draft must be checked against Pending before another submission. Confirmed saves remain successful when the page or count cannot refresh. Validation failures preserve fields. Paired `Also log reimbursement` makes Save as Pending unavailable with an instruction to uncheck it; never omit a selected companion silently. This new-entry action is absent from persisted editors and Bulk Entry. It creates no ledger or Simulator execution link. Pending and Rejected entries affect no balances, Income, Expenses, reporting, Budget, or Simulator, and dates never trigger automatic approval or execution.
+
+The Pending review page distinguishes a row still being checked from a row that needs correction, focuses the affected row or field, and offers Refresh Pending when the queue or row has changed. Move to Pending preserves the cause of a failed entry check and distinguishes changed entries from unavailable checks.
 
 Manual creation is Owner-or-Member/session/CSRF protected, with durable per-request retry identity preventing duplicate creation after repeated clicks or lost responses. Different requests are independent even if their financial fields match. Backend attribution cannot be supplied by an integration; Manual does not use a fake integration credential. Saved corrections, rejected records, and original retry content persist separately.
 
@@ -2531,7 +2545,7 @@ Budget is an informational planning layer over the authoritative accounts, trans
 
 Budget is informational planning layered over the existing financial system. Accounts, transactions, categories, templates, and reporting remain authoritative and independently managed. Budget references them by stable ID and may open the existing transaction workflow, but it never changes balances, creates transactions automatically, tracks paid status, matches transactions, allocates money, or creates a second ledger. Accounts, categories, and templates remain managed in Settings.
 
-Settings includes a `Budget` section alongside Accounts, Categories, Templates, Audit log, and System. It stores the positive whole-number `Paychecks Per Year` setting, optional suggestion rounding, and nonnegative template suggestion windows described below. Do not show a `Budget Settings` shortcut beside `New Recurring Budget Item`. The contextual setup message for a missing Paychecks Per Year value may link directly to `Settings#budget`. It does not add a last-paycheck date, payday interval, or paycheck calendar.
+Settings includes a `Budget` section alongside Accounts, Categories, Templates, Audit log, and System. It stores the positive whole-number `Paychecks Per Year` setting, optional suggestion rounding, and nonnegative template suggestion windows described below. The browser saves and validates these settings together. If any setting is invalid, none of the changes is saved. Do not show a `Budget Settings` shortcut beside `New Recurring Budget Item`. The contextual setup message for a missing Paychecks Per Year value may link directly to `Settings#budget`. It does not add a last-paycheck date, payday interval, or paycheck calendar.
 
 #### Sinking Fund Plans
 
