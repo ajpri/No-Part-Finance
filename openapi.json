@@ -3,7 +3,7 @@
   "info": {
     "title": "No Part Finance Integration API",
     "version": "__APPLICATION_VERSION__",
-    "description": "No Part Finance is a self-hosted personal finance application for tracking Cash and Credit Accounts, recording transactions and transfers, and reporting Income and Expenses by Category. Budget provides informational planning, and Simulator projects future account balances without changing the ledger. Each ledger has one Owner, Members with ordinary financial capabilities, and read-only Auditors. Users can access multiple authorized ledgers.\n\nThis integration API lets external agents and programs read financial and planning information, submit proposed ordinary transactions or transfers/payments for Owner or Member review, read and update all current Pending items, and check their own submission status. It cannot directly create ledger transactions, approve proposals, or change application configuration.\n\nRespect entered USD signs: Income ledger=entered; Expense ledger=-entered. Expense refunds and Income reversals use negative entered dollars. Computed response money uses integer cents and dates use ISO calendar dates; editable Pending amount fields retain entered USD strings. Human approval is always required; pending/rejected proposals affect no financial totals. Owner review corrections may be saved while a proposal remains Pending; original content continues to identify agent retries.\n\n/docs and this contract are public and contain only fictional examples; all documented API operations require Bearer authentication. Secrets are recoverable in finance.db. Full-installation CLI packages and migration backups retain credentials. Ledger-scoped browser downloads omit password hashes and integration secret values; exported keys cannot authenticate. No outbound delivery or vendor-specific compatibility is provided.\n\nTransfers require type=transfer, a positive entered USD amount, distinct eligible active From/To Accounts, explicit Date and Description, and no Category. After approval From is negative and To positive with zero sum. Manual creation and moving existing events to Pending are Owner/Member browser actions, unavailable to Bearer callers; all Pending items, including Manual and moved events, are readable and updateable through the Pending API. Terminal status history remains caller-specific. Each Bearer key is permanently scoped to one ledger; supplied record IDs never broaden access. Disabled or permanently revoked keys cannot authenticate. Owners and Members can re-enable Disabled keys, but cannot re-enable Revoked keys. No ledger selector parameter is supported."
+    "description": "No Part Finance is a self-hosted personal finance application for tracking Cash and Credit Accounts, recording transactions and transfers, and reporting Income and Expenses by Category. Budget provides informational planning, and Simulator projects future account balances without changing the ledger. Each ledger has one Owner, Members with ordinary financial capabilities, and read-only Auditors. Users can access multiple authorized ledgers.\n\nThis integration API lets external agents and programs read financial and planning information, submit proposed ordinary transactions or transfers/payments for Owner or Member review, read and update all current Pending items, and check their own submission status. It cannot directly create ledger transactions, approve proposals, or change application configuration.\n\nRespect entered amount signs: Income ledger=entered; Expense ledger=-entered. Expense refunds and Income reversals use negative entered dollars. Computed JSON amounts use integer cents, and dates use ISO calendar dates. Editable Pending amount fields retain entered decimal strings. CSV export formats the transaction display amount as decimal USD. Human approval is always required; pending/rejected proposals affect no financial totals. Owner review corrections may be saved while a proposal remains Pending; original content continues to identify agent retries.\n\n/docs and this contract are public and contain only fictional examples; all documented API operations require Bearer authentication. Secrets are recoverable in finance.db. Full-installation CLI packages and migration backups retain credentials. Ledger-scoped browser downloads omit password hashes and integration secret values; exported keys cannot authenticate. No outbound delivery or vendor-specific compatibility is provided.\n\nTransfers require type=transfer, a positive entered USD amount, distinct eligible active From/To Accounts, explicit Date and Description, and no Category. After approval From is negative and To positive with zero sum. Manual creation and moving existing events to Pending are Owner/Member browser actions, unavailable to Bearer callers; all Pending items, including Manual and moved events, are readable and updateable through the Pending API. Terminal status history remains caller-specific. Each Bearer key is permanently scoped to one ledger; supplied record IDs never broaden access. Disabled or permanently revoked keys cannot authenticate. Owners and Members can re-enable Disabled keys, but cannot re-enable Revoked keys. No ledger selector parameter is supported."
   },
   "security": [
     {
@@ -18,6 +18,293 @@
         "description": "Owner/Member-created active integration secret, supplied only in Authorization header. No browser login, direct ledger/configuration writes, or approval/rejection privileges. Submissions persist proposals for Owner or Member review."
       }
     },
+    "parameters": {
+      "ReportStartDate": {
+        "name": "startDate",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "format": "date",
+          "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
+        },
+        "description": "Required with custom; inclusive."
+      },
+      "ReportEndDate": {
+        "name": "endDate",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "format": "date",
+          "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
+        },
+        "description": "Required with custom; inclusive."
+      },
+      "TransactionHistoryPeriod": {
+        "name": "period",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "default": "last30Days"
+        },
+        "description": "all (history only), thisMonth, lastMonth, thisQuarter, lastQuarter, yearToDate, lastYear, fiscalYearToDate, lastFiscalYear, last30Days, month:YYYY-MM or custom. This Month and This Quarter include future dates through the end of the calendar period and use elapsed days for per-day reports. Last Quarter and Last Year cover the previous full calendar quarter and year, respectively. Fiscal periods use the ledger's fiscal year start month."
+      },
+      "TransactionHistoryType": {
+        "name": "type",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "all",
+            "transactions",
+            "transfers"
+          ],
+          "default": "all"
+        },
+        "description": ""
+      },
+      "TransactionHistoryAccountId": {
+        "name": "accountId",
+        "in": "query",
+        "required": false,
+        "description": "Positive integer Account ID. Matches either side of a valid transfer. Archived IDs are valid.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "TransactionHistoryCategoryId": {
+        "name": "categoryId",
+        "in": "query",
+        "required": false,
+        "description": "Positive integer Category ID. Excludes transfers. Archived IDs are valid.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "TransactionHistoryDescription": {
+        "name": "description",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Case-insensitive substring."
+      },
+      "TransactionHistorySort": {
+        "name": "sort",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "date",
+            "account",
+            "description",
+            "category",
+            "amount"
+          ],
+          "default": "date"
+        },
+        "description": ""
+      },
+      "TransactionHistoryDirection": {
+        "name": "direction",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "default": "desc"
+        },
+        "description": ""
+      },
+      "TransactionHistoryAmountMode": {
+        "name": "amountMode",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "any",
+            "exact",
+            "lessThan",
+            "greaterThan",
+            "between",
+            "withinDollar"
+          ],
+          "default": "any"
+        },
+        "description": "Compare absolute ledger-event magnitude; Between inclusive, inequalities strict."
+      },
+      "TransactionHistoryAmount": {
+        "name": "amount",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "description": "USD for Exact/Less/Greater/withinDollar; withinDollar must be whole-dollar."
+      },
+      "TransactionHistoryAmountMin": {
+        "name": "amountMin",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Between inclusive minimum USD."
+      },
+      "TransactionHistoryAmountMax": {
+        "name": "amountMax",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Between inclusive maximum USD."
+      },
+      "TransactionHistoryLimit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "description": "Optional page size. All matching rows when both limit and offset are omitted. Defaults to 100 when only offset is supplied."
+      },
+      "TransactionHistoryOffset": {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "description": "Optional live-snapshot offset for a paginated export. Defaults to 0 when only limit is supplied."
+      },
+      "BudgetAsOfDate": {
+        "name": "date",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string",
+          "format": "date",
+          "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
+        },
+        "description": "Sinking Fund target date only; other summaries retain their normal date basis."
+      },
+      "SimulatorPlan": {
+        "name": "plan",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "description": "Stable ID, falling back to oldest plan if absent/invalid/unavailable."
+      },
+      "IntegrationReadPeriod": {
+        "name": "period",
+        "in": "query",
+        "required": false,
+        "schema": {
+          "type": "string"
+        },
+        "description": "all (history only), thisMonth, lastMonth, thisQuarter, lastQuarter, yearToDate, lastYear, fiscalYearToDate, lastFiscalYear, last30Days, month:YYYY-MM or custom. This Month and This Quarter include future dates through the end of the calendar period and use elapsed days for per-day reports. Last Quarter and Last Year cover the previous full calendar quarter and year, respectively. Fiscal periods use the ledger's fiscal year start month."
+      }
+    },
+    "responses": {
+      "PrintableHtml": {
+        "description": "Self-contained HTML report with Content-Type text/html; charset=utf-8.",
+        "content": {
+          "text/html": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "InvalidReportRequest": {
+        "description": "Malformed fields, unsupported filters or validation failure",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "IntegrationAuthenticationRequired": {
+        "description": "Missing, invalid or revoked Bearer secret",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "IntegrationUnavailable": {
+        "description": "Owner not configured",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "ReportServerError": {
+        "description": "Unexpected failure without private details",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "IntegrationForbidden": {
+        "description": "Prohibited operation",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "IntegrationConflict": {
+        "description": "Conflicting retry or stale review",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "IntegrationRequestTooLarge": {
+        "description": "Request exceeds 1 MiB",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
     "schemas": {
       "Error": {
         "type": "object",
@@ -29,6 +316,420 @@
             "type": "string"
           }
         }
+      },
+      "SavingsGoalRead": {
+        "type": "object",
+        "required": [
+          "id",
+          "revision",
+          "name",
+          "accountId",
+          "accountName",
+          "targetBasis",
+          "fixedTargetCents",
+          "budgetMonths",
+          "ignoreExpectedIncome",
+          "roundingCents",
+          "budgetScope",
+          "selectedBudgetKeys",
+          "targetDate",
+          "savedCents",
+          "targetCents",
+          "remainingCents",
+          "aboveTargetCents",
+          "progressPercent",
+          "completed",
+          "pastDue",
+          "contributions",
+          "paceCents"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "name": {
+            "type": "string"
+          },
+          "accountId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "accountName": {
+            "type": "string"
+          },
+          "targetBasis": {
+            "type": "string",
+            "enum": [
+              "fixed",
+              "budget"
+            ]
+          },
+          "fixedTargetCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "budgetMonths": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "ignoreExpectedIncome": {
+            "type": "boolean"
+          },
+          "roundingCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "budgetScope": {
+            "type": "string",
+            "enum": [
+              "all",
+              "selected"
+            ]
+          },
+          "selectedBudgetKeys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "targetDate": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date"
+          },
+          "savedCents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "targetCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "remainingCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "aboveTargetCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "progressPercent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 100
+          },
+          "completed": {
+            "type": "boolean"
+          },
+          "pastDue": {
+            "type": "boolean"
+          },
+          "contributions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "paceCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "monthlyBaseCents": {
+            "type": "integer",
+            "description": "Present when a Budget target can be evaluated."
+          },
+          "unroundedTargetCents": {
+            "type": "integer",
+            "description": "Present when a Budget target can be evaluated."
+          },
+          "missingBudgetItems": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "key",
+                "name"
+              ],
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Present when selected Budget items are unavailable."
+          }
+        }
+      },
+      "SavingsGoalAccountTotals": {
+        "type": "object",
+        "required": [
+          "accountId",
+          "accountName",
+          "count",
+          "balanceCents",
+          "savedCents",
+          "unassignedCents",
+          "overAllocated",
+          "shortfallCents"
+        ],
+        "properties": {
+          "accountId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "accountName": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "balanceCents": {
+            "type": "integer"
+          },
+          "savedCents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unassignedCents": {
+            "type": "integer"
+          },
+          "overAllocated": {
+            "type": "boolean"
+          },
+          "shortfallCents": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "SavingsGoalsRead": {
+        "type": "object",
+        "required": [
+          "goals",
+          "accounts",
+          "count",
+          "targetCents",
+          "savedCents",
+          "remainingCents"
+        ],
+        "properties": {
+          "goals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SavingsGoalRead"
+            }
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SavingsGoalAccountTotals"
+            }
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "targetCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "savedCents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "remainingCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "TransactionHistoryEvent": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "accountId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "date": {
+            "type": "string",
+            "format": "date",
+            "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
+          },
+          "description": {
+            "type": "string"
+          },
+          "categoryId": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "transferId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pinned": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "accountName": {
+            "type": "string"
+          },
+          "accountClass": {
+            "type": "string"
+          },
+          "categoryName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "categoryRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "expense",
+              "income",
+              null
+            ]
+          },
+          "amountCents": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Authoritative integer cents; never floating-point dollars."
+          },
+          "enteredAmountCents": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Authoritative integer cents; never floating-point dollars."
+          },
+          "displayAmountCents": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Authoritative integer cents; never floating-point dollars."
+          },
+          "combinedTransfer": {
+            "type": "boolean"
+          },
+          "simulatorEligible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "date",
+          "amountCents",
+          "displayAmountCents",
+          "combinedTransfer"
+        ],
+        "description": "Ordinary amountCents is signed ledger cents. Income entered/display = ledger; Expense entered/display = -ledger. Combined valid transfer amount/display are unsigned; id is its largest ledger-row ID and transferId identifies the pair. Invalid linked and uncategorized rows preserve raw signed ledger/display cents."
+      },
+      "SubmissionStatus": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "submissionId": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Pending",
+              "Approved",
+              "Rejected"
+            ]
+          },
+          "transactionId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Approved ordinary ledger-row ID, otherwise null; may become null after ledger deletion. Transfer approvals always return null here."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "transaction",
+              "transfer"
+            ]
+          },
+          "transferId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Approved transfer group identifier; null for ordinary or Pending/Rejected proposals. Retained after ledger deletion: history lookup may find no rows. Retry remains Approved and never recreates a group."
+          },
+          "reviewVersion": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "submissionId",
+          "status",
+          "transactionId",
+          "kind",
+          "transferId",
+          "reviewVersion"
+        ]
       }
     }
   },
@@ -147,74 +848,25 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -294,74 +946,25 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -370,7 +973,7 @@
       "get": {
         "operationId": "readTemplates",
         "summary": "Read templates",
-        "description": "Complete unpaginated snapshot except transactions (default 100, max 500). Unknown query filters are rejected. Uses authoritative existing Python calculations.",
+        "description": "Complete template snapshot ordered alphabetically by name, ignoring case. Unknown query filters are rejected.",
         "parameters": [],
         "responses": {
           "200": {
@@ -427,9 +1030,6 @@
                           1
                         ]
                       },
-                      "displayOrder": {
-                        "type": "integer"
-                      },
                       "accountName": {
                         "type": [
                           "string",
@@ -465,74 +1065,25 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -553,80 +1104,31 @@
                   "additionalProperties": {
                     "type": "string"
                   },
-                  "description": "Budget suggestion settings, paychecksPerYear and reimbursementCategoryId. No credential state."
+                  "description": "Budget suggestion settings, paychecksPerYear, reimbursementCategoryId, displayCurrency, locale, and fiscalYearStartMonth. No credential state."
                 }
               }
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -652,74 +1154,334 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
+          "500": {
+            "$ref": "#/components/responses/ReportServerError"
+          }
+        }
+      }
+    },
+    "/api/integration/read/dashboard.html": {
+      "get": {
+        "operationId": "printDashboardHtml",
+        "summary": "Print Dashboard as HTML",
+        "description": "Balances, balance alerts, pinned and recent transactions, totals for the selected inclusive period, and the requested breakdown.",
+        "parameters": [
+          {
+            "name": "period",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "thisMonth"
+            },
+            "description": "thisMonth, lastMonth, thisQuarter, lastQuarter, yearToDate, lastYear, fiscalYearToDate, lastFiscalYear, last30Days, month:YYYY-MM, or custom. Custom uses inclusive ISO startDate and endDate."
+          },
+          {
+            "$ref": "#/components/parameters/ReportStartDate"
+          },
+          {
+            "$ref": "#/components/parameters/ReportEndDate"
+          },
+          {
+            "name": "breakdown",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "default": "expenseCategory",
+              "enum": [
+                "expenseCategory",
+                "expenseCategoryAccount",
+                "expenseAccount",
+                "expenseAccountCategory",
+                "incomeAccount",
+                "netChangeAccount",
+                "balanceChangeAccount"
+              ]
+            },
+            "description": "The single Dashboard breakdown shown in the report."
+          },
+          {
+            "name": "hideZeros",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": true
+            },
+            "description": "Use false to include zero balances and breakdown rows. Active minimum balance alerts remain visible."
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/PrintableHtml"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
+          "500": {
+            "$ref": "#/components/responses/ReportServerError"
+          }
+        }
+      }
+    },
+    "/api/integration/read/transactions.html": {
+      "get": {
+        "operationId": "printTransactionsHtml",
+        "summary": "Print Transactions as HTML",
+        "description": "The same history filters and ordering as CSV. With neither limit nor offset, prints all matches. Totals always cover all matching transactions.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TransactionHistoryPeriod"
+          },
+          {
+            "$ref": "#/components/parameters/ReportStartDate"
+          },
+          {
+            "$ref": "#/components/parameters/ReportEndDate"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryType"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAccountId"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryCategoryId"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryDescription"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistorySort"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryDirection"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAmountMode"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAmount"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAmountMin"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAmountMax"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryLimit"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryOffset"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/PrintableHtml"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
+          "500": {
+            "$ref": "#/components/responses/ReportServerError"
+          }
+        }
+      }
+    },
+    "/api/integration/read/budget.html": {
+      "get": {
+        "operationId": "printBudgetHtml",
+        "summary": "Print Budget as HTML",
+        "description": "This Month, Coming Up, Monthly Recurring Expenses, Flexible Category Budgets, Sinking Funds, Planned Debt Payments, and Expected Monthly Income.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/BudgetAsOfDate"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/PrintableHtml"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
+          "500": {
+            "$ref": "#/components/responses/ReportServerError"
+          }
+        }
+      }
+    },
+    "/api/integration/read/simulator.html": {
+      "get": {
+        "operationId": "printSimulatorHtml",
+        "summary": "Print Simulator as HTML",
+        "description": "The selected saved plan, its worksheet, summary totals, and projected account balances. This read does not repair ledger links or save drafts.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SimulatorPlan"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/PrintableHtml"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
+          "500": {
+            "$ref": "#/components/responses/ReportServerError"
+          }
+        }
+      }
+    },
+    "/api/integration/read/settings.html": {
+      "get": {
+        "operationId": "printSettingsHtml",
+        "summary": "Print Settings as HTML",
+        "description": "A ledger preference summary for budget, reimbursement, and integration transfer defaults.",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/PrintableHtml"
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
+          "500": {
+            "$ref": "#/components/responses/ReportServerError"
+          }
+        }
+      }
+    },
+    "/api/integration/read/transactions.csv": {
+      "get": {
+        "operationId": "downloadTransactionsCsv",
+        "summary": "Download transaction history as CSV",
+        "description": "Uses the same filters, sort order, and ledger scope as JSON transaction history. Returns all matching rows unless limit or offset is supplied. Excludes summary totals, and includeSummary is unsupported. Columns are Date, Account, Description, Category, and Amount. Names are resolved, dates are ISO, and Amount is a signed two-decimal USD value using the Transactions page display sign. An empty result returns the header only.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/TransactionHistoryPeriod"
+          },
+          {
+            "$ref": "#/components/parameters/ReportStartDate"
+          },
+          {
+            "$ref": "#/components/parameters/ReportEndDate"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryType"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAccountId"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryCategoryId"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryDescription"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistorySort"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryDirection"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAmountMode"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAmount"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAmountMin"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryAmountMax"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryLimit"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionHistoryOffset"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "CSV attachment named transactions.csv with Content-Type text/csv; charset=utf-8.",
+            "headers": {
+              "Content-Disposition": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
+                  "type": "string"
+                },
+                "example": "attachment; filename=\"transactions.csv\""
+              }
+            },
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Date,Account,Description,Category,Amount\r\n2026-10-01,Example Cash,Example groceries,Groceries,50.00\r\n"
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -731,157 +1493,57 @@
         "description": "Complete unpaginated snapshot except transactions (default 100, max 500). Unknown query filters are rejected. Uses authoritative existing Python calculations.",
         "parameters": [
           {
-            "name": "period",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            },
-            "description": "all (history only), thisMonth, lastMonth, thisQuarter, lastQuarter, yearToDate, lastYear, last30Days, month:YYYY-MM or custom. This Month and This Quarter include future dates through the end of the calendar period and use elapsed days for per-day reports. Last Quarter and Last Year cover the previous full calendar quarter and year, respectively."
+            "$ref": "#/components/parameters/IntegrationReadPeriod"
           },
           {
-            "name": "startDate",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "format": "date",
-              "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
-            },
-            "description": "Required with custom; inclusive."
+            "$ref": "#/components/parameters/ReportStartDate"
           },
           {
-            "name": "endDate",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "format": "date",
-              "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
-            },
-            "description": "Required with custom; inclusive."
+            "$ref": "#/components/parameters/ReportEndDate"
           },
           {
-            "name": "type",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "enum": [
-                "all",
-                "transactions",
-                "transfers"
-              ],
-              "default": "all"
-            },
-            "description": ""
+            "$ref": "#/components/parameters/TransactionHistoryType"
           },
           {
             "name": "accountId",
             "in": "query",
             "required": false,
-            "description": "Optional positive integer Account ID; archived IDs are valid. Blank, zero, negative and malformed values return 400. A valid positive ID with no matches returns an empty successful history envelope.",
+            "description": "Optional positive integer Account ID; archived IDs are valid. Blank, zero, negative and malformed values return 400. A valid positive ID with no matches returns an empty successful history envelope. Matches either side of a valid combined transfer.",
             "schema": {
               "type": "integer",
               "minimum": 1
-            },
-            "description": "Matches either transfer side."
+            }
           },
           {
             "name": "categoryId",
             "in": "query",
             "required": false,
-            "description": "Optional positive integer Category ID; archived IDs are valid. Blank, zero, negative and malformed values return 400. A valid positive ID with no matches returns an empty successful history envelope.",
+            "description": "Optional positive integer Category ID; archived IDs are valid. Blank, zero, negative and malformed values return 400. A valid positive ID with no matches returns an empty successful history envelope. Excludes transfers.",
             "schema": {
               "type": "integer",
               "minimum": 1
-            },
-            "description": "Excludes transfers."
+            }
           },
           {
-            "name": "description",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            },
-            "description": "Case-insensitive substring."
+            "$ref": "#/components/parameters/TransactionHistoryDescription"
           },
           {
-            "name": "sort",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "enum": [
-                "date",
-                "account",
-                "description",
-                "category",
-                "amount"
-              ],
-              "default": "date"
-            },
-            "description": ""
+            "$ref": "#/components/parameters/TransactionHistorySort"
           },
           {
-            "name": "direction",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "enum": [
-                "asc",
-                "desc"
-              ],
-              "default": "desc"
-            },
-            "description": ""
+            "$ref": "#/components/parameters/TransactionHistoryDirection"
           },
           {
-            "name": "amountMode",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "enum": [
-                "any",
-                "exact",
-                "lessThan",
-                "greaterThan",
-                "between",
-                "withinDollar"
-              ],
-              "default": "any"
-            },
-            "description": "Compare absolute ledger-event magnitude; Between inclusive, inequalities strict."
+            "$ref": "#/components/parameters/TransactionHistoryAmountMode"
           },
           {
-            "name": "amount",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            },
-            "description": "USD for Exact/Less/Greater/withinDollar; withinDollar must be whole-dollar."
+            "$ref": "#/components/parameters/TransactionHistoryAmount"
           },
           {
-            "name": "amountMin",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            },
-            "description": "Between inclusive minimum USD."
+            "$ref": "#/components/parameters/TransactionHistoryAmountMin"
           },
           {
-            "name": "amountMax",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            },
-            "description": "Between inclusive maximum USD."
+            "$ref": "#/components/parameters/TransactionHistoryAmountMax"
           },
           {
             "name": "includeSummary",
@@ -932,96 +1594,7 @@
                     "transactions": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "integer",
-                            "minimum": 1
-                          },
-                          "accountId": {
-                            "type": "integer",
-                            "minimum": 1
-                          },
-                          "date": {
-                            "type": "string",
-                            "format": "date",
-                            "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
-                          },
-                          "description": {
-                            "type": "string"
-                          },
-                          "categoryId": {
-                            "type": [
-                              "integer",
-                              "null"
-                            ]
-                          },
-                          "transferId": {
-                            "type": [
-                              "string",
-                              "null"
-                            ]
-                          },
-                          "pinned": {
-                            "type": "integer",
-                            "enum": [
-                              0,
-                              1
-                            ]
-                          },
-                          "accountName": {
-                            "type": "string"
-                          },
-                          "accountClass": {
-                            "type": "string"
-                          },
-                          "categoryName": {
-                            "type": [
-                              "string",
-                              "null"
-                            ]
-                          },
-                          "categoryRole": {
-                            "type": [
-                              "string",
-                              "null"
-                            ],
-                            "enum": [
-                              "expense",
-                              "income",
-                              null
-                            ]
-                          },
-                          "amountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "enteredAmountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "displayAmountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "combinedTransfer": {
-                            "type": "boolean"
-                          },
-                          "simulatorEligible": {
-                            "type": "boolean"
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "date",
-                          "amountCents",
-                          "displayAmountCents",
-                          "combinedTransfer"
-                        ],
-                        "description": "Ordinary amountCents is signed ledger cents. Income entered/display = ledger; Expense entered/display = -ledger. Combined valid transfer amount/display are unsigned; id is its largest ledger-row ID and transferId identifies the pair. Invalid linked and uncategorized rows preserve raw signed ledger/display cents."
+                        "$ref": "#/components/schemas/TransactionHistoryEvent"
                       }
                     },
                     "total": {
@@ -1072,74 +1645,25 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -1151,35 +1675,13 @@
         "description": "Complete unpaginated snapshot except transactions (default 100, max 500). Unknown query filters are rejected. Uses authoritative existing Python calculations.",
         "parameters": [
           {
-            "name": "period",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            },
-            "description": "all (history only), thisMonth, lastMonth, thisQuarter, lastQuarter, yearToDate, lastYear, last30Days, month:YYYY-MM or custom. This Month and This Quarter include future dates through the end of the calendar period and use elapsed days for per-day reports. Last Quarter and Last Year cover the previous full calendar quarter and year, respectively."
+            "$ref": "#/components/parameters/IntegrationReadPeriod"
           },
           {
-            "name": "startDate",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "format": "date",
-              "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
-            },
-            "description": "Required with custom; inclusive."
+            "$ref": "#/components/parameters/ReportStartDate"
           },
           {
-            "name": "endDate",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "format": "date",
-              "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
-            },
-            "description": "Required with custom; inclusive."
+            "$ref": "#/components/parameters/ReportEndDate"
           }
         ],
         "responses": {
@@ -1195,7 +1697,10 @@
                       "description": "True when the selected ledger has a transaction row in the previous calendar year."
                     },
                     "categoryReportingError": {
-                      "type": ["string", "null"],
+                      "type": [
+                        "string",
+                        "null"
+                      ],
                       "description": "Null normally. If legacy rollups contain directly assigned transactions, identifies the categories needing manual correction; categories is empty while totals and other breakdowns remain valid."
                     },
                     "accounts": {
@@ -1315,191 +1820,13 @@
                     "recentTransactions": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "integer",
-                            "minimum": 1
-                          },
-                          "accountId": {
-                            "type": "integer",
-                            "minimum": 1
-                          },
-                          "date": {
-                            "type": "string",
-                            "format": "date",
-                            "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
-                          },
-                          "description": {
-                            "type": "string"
-                          },
-                          "categoryId": {
-                            "type": [
-                              "integer",
-                              "null"
-                            ]
-                          },
-                          "transferId": {
-                            "type": [
-                              "string",
-                              "null"
-                            ]
-                          },
-                          "pinned": {
-                            "type": "integer",
-                            "enum": [
-                              0,
-                              1
-                            ]
-                          },
-                          "accountName": {
-                            "type": "string"
-                          },
-                          "accountClass": {
-                            "type": "string"
-                          },
-                          "categoryName": {
-                            "type": [
-                              "string",
-                              "null"
-                            ]
-                          },
-                          "categoryRole": {
-                            "type": [
-                              "string",
-                              "null"
-                            ],
-                            "enum": [
-                              "expense",
-                              "income",
-                              null
-                            ]
-                          },
-                          "amountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "enteredAmountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "displayAmountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "combinedTransfer": {
-                            "type": "boolean"
-                          },
-                          "simulatorEligible": {
-                            "type": "boolean"
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "date",
-                          "amountCents",
-                          "displayAmountCents",
-                          "combinedTransfer"
-                        ],
-                        "description": "Ordinary amountCents is signed ledger cents. Income entered/display = ledger; Expense entered/display = -ledger. Combined valid transfer amount/display are unsigned; id is its largest ledger-row ID and transferId identifies the pair. Invalid linked and uncategorized rows preserve raw signed ledger/display cents."
+                        "$ref": "#/components/schemas/TransactionHistoryEvent"
                       }
                     },
                     "quickUpdates": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "integer",
-                            "minimum": 1
-                          },
-                          "accountId": {
-                            "type": "integer",
-                            "minimum": 1
-                          },
-                          "date": {
-                            "type": "string",
-                            "format": "date",
-                            "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
-                          },
-                          "description": {
-                            "type": "string"
-                          },
-                          "categoryId": {
-                            "type": [
-                              "integer",
-                              "null"
-                            ]
-                          },
-                          "transferId": {
-                            "type": [
-                              "string",
-                              "null"
-                            ]
-                          },
-                          "pinned": {
-                            "type": "integer",
-                            "enum": [
-                              0,
-                              1
-                            ]
-                          },
-                          "accountName": {
-                            "type": "string"
-                          },
-                          "accountClass": {
-                            "type": "string"
-                          },
-                          "categoryName": {
-                            "type": [
-                              "string",
-                              "null"
-                            ]
-                          },
-                          "categoryRole": {
-                            "type": [
-                              "string",
-                              "null"
-                            ],
-                            "enum": [
-                              "expense",
-                              "income",
-                              null
-                            ]
-                          },
-                          "amountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "enteredAmountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "displayAmountCents": {
-                            "type": "integer",
-                            "format": "int64",
-                            "description": "Authoritative integer cents; never floating-point dollars."
-                          },
-                          "combinedTransfer": {
-                            "type": "boolean"
-                          },
-                          "simulatorEligible": {
-                            "type": "boolean"
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "date",
-                          "amountCents",
-                          "displayAmountCents",
-                          "combinedTransfer"
-                        ],
-                        "description": "Ordinary amountCents is signed ledger cents. Income entered/display = ledger; Expense entered/display = -ledger. Combined valid transfer amount/display are unsigned; id is its largest ledger-row ID and transferId identifies the pair. Invalid linked and uncategorized rows preserve raw signed ledger/display cents."
+                        "$ref": "#/components/schemas/TransactionHistoryEvent"
                       }
                     },
                     "categories": {
@@ -1606,74 +1933,25 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -1685,15 +1963,7 @@
         "description": "Complete unpaginated snapshot except transactions (default 100, max 500). Unknown query filters are rejected. Uses authoritative existing Python calculations.",
         "parameters": [
           {
-            "name": "date",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "format": "date",
-              "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
-            },
-            "description": "Sinking Fund target date only; other summaries retain their normal date basis."
+            "$ref": "#/components/parameters/BudgetAsOfDate"
           }
         ],
         "responses": {
@@ -1812,74 +2082,57 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
+          "500": {
+            "$ref": "#/components/responses/ReportServerError"
+          }
+        }
+      }
+    },
+    "/api/integration/read/savings-goals": {
+      "get": {
+        "operationId": "readSavingsGoals",
+        "summary": "Read savings goals",
+        "description": "Complete read-only snapshot for the Bearer key's ledger. Includes live targets, progress and pace using the server's current calendar date, account totals and overall totals. Query parameters are rejected.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Savings Goals snapshot",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/SavingsGoalsRead"
                 }
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationUnavailable"
+          },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -1891,13 +2144,7 @@
         "description": "Complete unpaginated snapshot except transactions (default 100, max 500). Unknown query filters are rejected. Uses authoritative existing Python calculations.",
         "parameters": [
           {
-            "name": "plan",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string"
-            },
-            "description": "Stable ID, falling back to oldest plan if absent/invalid/unavailable."
+            "$ref": "#/components/parameters/SimulatorPlan"
           }
         ],
         "responses": {
@@ -2043,74 +2290,25 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       }
@@ -2261,58 +2459,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "integer",
-                      "minimum": 1
-                    },
-                    "submissionId": {
-                      "type": "string"
-                    },
-                    "status": {
-                      "type": "string",
-                      "enum": [
-                        "Pending",
-                        "Approved",
-                        "Rejected"
-                      ]
-                    },
-                    "transactionId": {
-                      "type": [
-                        "integer",
-                        "null"
-                      ],
-                      "description": "Approved ordinary ledger-row ID, otherwise null; may become null after ledger deletion. Transfer approvals always return null here."
-                    },
-                    "kind": {
-                      "type": "string",
-                      "enum": [
-                        "transaction",
-                        "transfer"
-                      ]
-                    },
-                    "transferId": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "description": "Approved transfer group identifier; null for ordinary or Pending/Rejected proposals. Retained after ledger deletion: history lookup may find no rows. Retry remains Approved and never recreates a group."
-                    },
-                    "reviewVersion": {
-                      "type": "integer",
-                      "minimum": 0
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "submissionId",
-                    "status",
-                    "transactionId",
-                    "kind",
-                    "transferId",
-                    "reviewVersion"
-                  ]
+                  "$ref": "#/components/schemas/SubmissionStatus"
                 }
               }
             }
@@ -2322,131 +2469,31 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "integer",
-                      "minimum": 1
-                    },
-                    "submissionId": {
-                      "type": "string"
-                    },
-                    "status": {
-                      "type": "string",
-                      "enum": [
-                        "Pending",
-                        "Approved",
-                        "Rejected"
-                      ]
-                    },
-                    "transactionId": {
-                      "type": [
-                        "integer",
-                        "null"
-                      ],
-                      "description": "Approved ordinary ledger-row ID, otherwise null; may become null after ledger deletion. Transfer approvals always return null here."
-                    },
-                    "kind": {
-                      "type": "string",
-                      "enum": [
-                        "transaction",
-                        "transfer"
-                      ]
-                    },
-                    "transferId": {
-                      "type": [
-                        "string",
-                        "null"
-                      ],
-                      "description": "Approved transfer group identifier; null for ordinary or Pending/Rejected proposals. Retained after ledger deletion: history lookup may find no rows. Retry remains Approved and never recreates a group."
-                    },
-                    "reviewVersion": {
-                      "type": "integer",
-                      "minimum": 0
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "submissionId",
-                    "status",
-                    "transactionId",
-                    "kind",
-                    "transferId",
-                    "reviewVersion"
-                  ]
+                  "$ref": "#/components/schemas/SubmissionStatus"
                 }
               }
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         }
       },
@@ -2512,58 +2559,7 @@
                     "submissions": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "integer",
-                            "minimum": 1
-                          },
-                          "submissionId": {
-                            "type": "string"
-                          },
-                          "status": {
-                            "type": "string",
-                            "enum": [
-                              "Pending",
-                              "Approved",
-                              "Rejected"
-                            ]
-                          },
-                          "transactionId": {
-                            "type": [
-                              "integer",
-                              "null"
-                            ],
-                            "description": "Approved ordinary ledger-row ID, otherwise null; may become null after ledger deletion. Transfer approvals always return null here."
-                          },
-                          "kind": {
-                            "type": "string",
-                            "enum": [
-                              "transaction",
-                              "transfer"
-                            ]
-                          },
-                          "transferId": {
-                            "type": [
-                              "string",
-                              "null"
-                            ],
-                            "description": "Approved transfer group identifier; null for ordinary or Pending/Rejected proposals. Retained after ledger deletion: history lookup may find no rows. Retry remains Approved and never recreates a group."
-                          },
-                          "reviewVersion": {
-                            "type": "integer",
-                            "minimum": 0
-                          }
-                        },
-                        "required": [
-                          "id",
-                          "submissionId",
-                          "status",
-                          "transactionId",
-                          "kind",
-                          "transferId",
-                          "reviewVersion"
-                        ]
+                        "$ref": "#/components/schemas/SubmissionStatus"
                       }
                     },
                     "total": {
@@ -2594,74 +2590,25 @@
             }
           },
           "400": {
-            "description": "Malformed fields, unsupported filters or validation failure",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/InvalidReportRequest"
           },
           "401": {
-            "description": "Missing, invalid or revoked Bearer secret",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
           },
           "403": {
-            "description": "Prohibited operation",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationForbidden"
           },
           "409": {
-            "description": "Conflicting retry or stale review",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationConflict"
           },
           "413": {
-            "description": "Request exceeds 1 MiB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationRequestTooLarge"
           },
           "503": {
-            "description": "Owner not configured",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/IntegrationUnavailable"
           },
           "500": {
-            "description": "Unexpected failure without private details",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/ReportServerError"
           }
         },
         "description": "Lists only the authenticated integration’s submissions. Optional submissionId and status filters, existing pagination. Identifiers and kind describe the current decision. Ordinary Approved transactionId may become null after deletion; Approved transferId is retained after deletion though a ledger lookup may find no rows. Retries never recreate deleted events. Owner and API corrections remain separate from original retry type/content. Manual entries and moved ledger events are not listed by this caller-specific status operation; use /api/integration/pending for all current Pending sources. reviewVersion is included; successful Owner or API saves advance it."

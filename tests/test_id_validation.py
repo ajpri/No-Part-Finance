@@ -105,8 +105,8 @@ class AccountIdValidationTests(unittest.TestCase):
             ("PATCH", f"/api/transactions/{self.transactionId}", transaction, ("accountId", "categoryId")),
             ("POST", "/api/transfers", transfer, ("fromAccountId", "toAccountId")),
             ("PATCH", f"/api/transfers/{self.transferId}", transfer, ("fromAccountId", "toAccountId")),
-            ("POST", "/api/templates", {**template, "name": "New preset"}, ("accountId", "categoryId", "displayOrder")),
-            ("PATCH", f"/api/templates/{templateId}", template, ("accountId", "categoryId", "displayOrder")),
+            ("POST", "/api/templates", {**template, "name": "New preset"}, ("accountId", "categoryId")),
+            ("PATCH", f"/api/templates/{templateId}", template, ("accountId", "categoryId")),
             ("POST", "/api/categories", {"name": "New category"}, ("parentCategoryId", "displayOrder")),
             ("PATCH", f"/api/categories/{self.categoryId}", {"name": "Expense"}, ("parentCategoryId", "displayOrder")),
             ("POST", "/api/accounts", {"name": "New account", "accountClass": "cash"}, ("displayOrder",)),
@@ -135,7 +135,6 @@ class AccountIdValidationTests(unittest.TestCase):
                 lambda: ledger.createTransaction(self.connection, value, "2026-10-02", "Purchase", self.categoryId, "1.00"),
                 lambda: ledger.createTransaction(self.connection, self.cashId, "2026-10-02", "Purchase", value, "1.00"),
                 lambda: ledger.createCategory(self.connection, "Invalid parent", parentCategoryId=value),
-                lambda: ledger.createTemplate(self.connection, "Invalid order", None, None, None, None, displayOrder=value),
             ):
                 with self.assertRaises(ledger.ValidationError):
                     operation()
@@ -146,12 +145,12 @@ class AccountIdValidationTests(unittest.TestCase):
         category = self.client.post("/api/categories", json={"name": "Child", "parentCategoryId": str(parentId), "displayOrder": "-20"})
         self.assertEqual(201, category.status_code)
         childId = category.get_json()["id"]
-        preset = self.client.post("/api/templates", json={"name": "Typed preset", "accountId": str(self.cashId), "categoryId": str(childId), "description": "Purchase", "amount": "1.23", "displayOrder": "7"})
+        preset = self.client.post("/api/templates", json={"name": "Typed preset", "accountId": str(self.cashId), "categoryId": str(childId), "description": "Purchase", "amount": "1.23"})
         self.assertEqual(201, preset.status_code)
         transaction = self.client.post("/api/transactions", json={"accountId": str(self.cashId), "categoryId": str(childId), "date": "2026-10-02", "description": "Purchase", "amount": "1.23"})
         self.assertEqual(201, transaction.status_code)
         self.assertEqual((parentId, -20), tuple(self.connection.execute("SELECT parentCategoryId,displayOrder FROM categories WHERE id=?", (childId,)).fetchone()))
-        self.assertEqual((self.cashId, childId, 7), tuple(self.connection.execute("SELECT accountId,categoryId,displayOrder FROM transactionTemplates WHERE id=?", (preset.get_json()["id"],)).fetchone()))
+        self.assertEqual((self.cashId, childId), tuple(self.connection.execute("SELECT accountId,categoryId FROM transactionTemplates WHERE id=?", (preset.get_json()["id"],)).fetchone()))
         self.assertEqual((self.cashId, childId, -123), tuple(self.connection.execute("SELECT accountId,categoryId,amountCents FROM transactions WHERE id=?", (transaction.get_json()["id"],)).fetchone()))
         for index, empty in enumerate((None, "")):
             partial = self.client.post("/api/templates", json={"name": f"Partial {index}", "accountId": empty, "categoryId": empty})

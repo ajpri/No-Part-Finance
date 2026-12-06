@@ -3,6 +3,7 @@
 import tests  # Enable the production-database guard before application imports.
 from tests.test_support import initializeTestDatabase
 from tests.test_support import useHistoricalSchema21
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -34,6 +35,70 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(
             schemaVersion, self.connection.execute("PRAGMA user_version").fetchone()[0]
         )
+
+    def testVersion32UpgradeRemovesTemplateOrderAndKeepsPlansAndAudits(self):
+        accountId = database.createAccount(self.connection, "Checking", "cash")
+        categoryId = database.createCategory(self.connection, "Bills")
+        with self.connection:
+            self.connection.execute("ALTER TABLE transactionTemplates ADD COLUMN displayOrder INTEGER NOT NULL DEFAULT 0")
+            for action in ("INSERT", "UPDATE", "DELETE"):
+                self.connection.execute(f"DROP TRIGGER audittransactionTemplates{action}")
+            database.installTableAuditTriggers(self.connection, ("transactionTemplates",))
+        templateId = database.createTemplate(self.connection, "Rent", accountId, "Rent", categoryId, "25.00", prefillAmount=False)
+        with self.connection:
+            self.connection.execute("UPDATE transactionTemplates SET displayOrder = 17 WHERE id = ?", (templateId,))
+        planId = database.createSinkingFundPlan(self.connection, templateId, "monthly", "2026-12-09")
+        originalAudit = self.connection.execute("SELECT * FROM auditEvents ORDER BY id").fetchall()
+        self.connection.close()
+
+        initializeDatabase(self.databasePath)
+        initializeDatabase(self.databasePath)
+        self.connection = connectDatabase(self.databasePath)
+        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        template = dict(self.connection.execute("SELECT * FROM transactionTemplates WHERE id = ?", (templateId,)).fetchone())
+        self.assertNotIn("displayOrder", template)
+        self.assertEqual((templateId, "Rent", accountId, categoryId, 2500, 0),
+                         tuple(template[key] for key in ("id", "name", "accountId", "categoryId", "enteredAmountCents", "prefillAmount")))
+        self.assertEqual(templateId, self.connection.execute("SELECT templateId FROM sinkingFundPlans WHERE id = ?", (planId,)).fetchone()[0])
+        self.assertEqual(originalAudit, self.connection.execute("SELECT * FROM auditEvents ORDER BY id").fetchall())
+        self.assertIsNone(self.connection.execute("PRAGMA foreign_key_check").fetchone())
+        backupPath, = (self.databasePath.parent / "backups").glob("pre-migration-v32-to-v32-*.db")
+        with closing(sqlite3.connect(backupPath)) as backup:
+            self.assertEqual(17, backup.execute("SELECT displayOrder FROM transactionTemplates WHERE id = ?", (templateId,)).fetchone()[0])
+            self.assertEqual(("ok",), backup.execute("PRAGMA integrity_check").fetchone())
+
+        database.updateTemplate(self.connection, templateId, "Rent updated", accountId, "Rent", categoryId, "25.00")
+        lastAudit = self.connection.execute("SELECT afterValues FROM auditEvents ORDER BY id DESC LIMIT 1").fetchone()[0]
+        self.assertIn("Rent updated", lastAudit)
+        self.assertNotIn("displayOrder", lastAudit)
+
+    def testCompleteUnpublishedVersion33RequiresOptInAndPreservesAllRecords(self):
+        accountId = database.createAccount(self.connection, "Checking", "cash", openingBalance="25.00")
+        categoryId = database.createCategory(self.connection, "Bills")
+        database.createTransaction(self.connection, accountId, "2026-12-06", "Receipt", categoryId, "12.00")
+        database.saveSavingsGoal(self.connection, {
+            "name": "Buffer", "accountId": accountId, "targetBasis": "fixed", "fixedTarget": "20.00", "saved": "10.00",
+        })
+        with self.connection:
+            self.connection.execute("INSERT INTO dailyBackupState VALUES (1, '2026-12-06', 0)")
+            self.connection.execute("PRAGMA user_version = 33")
+        originalDump = list(self.connection.iterdump())
+        self.connection.close()
+
+        with self.assertRaisesRegex(RuntimeError, "newer than supported"):
+            initializeDatabase(self.databasePath)
+        self.assertFalse((self.databasePath.parent / "backups").exists())
+        initializeDatabase(self.databasePath, allowUnpublishedVersion33=True)
+        initializeDatabase(self.databasePath)
+
+        self.connection = connectDatabase(self.databasePath)
+        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(originalDump, list(self.connection.iterdump()))
+        self.assertIsNone(self.connection.execute("PRAGMA foreign_key_check").fetchone())
+        backupPath, = (self.databasePath.parent / "backups").glob("pre-migration-v33-to-v32-*.db")
+        with closing(sqlite3.connect(backupPath)) as backup:
+            self.assertEqual((33,), backup.execute("PRAGMA user_version").fetchone())
+            self.assertEqual(("ok",), backup.execute("PRAGMA integrity_check").fetchone())
 
     def testRestartPreservesRenamedAndDeletedCategoriesWithoutRecreatingDefaults(self):
         self.connection.executemany(
@@ -189,7 +254,7 @@ class DatabaseTests(unittest.TestCase):
         self.connection.close()
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
-        backups = list((self.databasePath.parent / "backups").glob("pre-migration-v4-to-v31-*.db"))
+        backups = list((self.databasePath.parent / "backups").glob("pre-migration-v4-to-v32-*.db"))
         self.assertEqual(1, len(backups))
         self.assertEqual("Preserved", self.connection.execute("SELECT name FROM accounts WHERE id = ?", (accountId,)).fetchone()[0])
         self.assertEqual("ok", self.connection.execute("PRAGMA integrity_check").fetchone()[0])

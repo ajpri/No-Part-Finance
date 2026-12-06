@@ -1,6 +1,8 @@
+import csv
 import hashlib
 import logging
 import json
+import re
 import os
 import sqlite3
 import tempfile
@@ -9,7 +11,7 @@ import time
 import sys
 import threading
 from datetime import date, datetime, timezone
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 from flask import Flask, Response, g, jsonify, request, send_file, send_from_directory, redirect, render_template_string
@@ -30,12 +32,15 @@ from platformConfiguration import loadConfiguration, synchronizeConfigurationFil
 from database import (
     ValidationError, testDatabaseGuardEnabled,
     renameLedger, accessibleLedgers, createPersonalLedger, sharingAccessList,
+    ledgerPreferences, saveLedgerPreferences, ledgerCurrencyOptions, ledgerLocaleOptions,
+    formatLedgerMoney, formatLedgerNumber, formatLedgerDate,
     sendSharingInvitation, recipientInvitations, decideSharingInvitation,
+    startOwnershipTransfer, receivedOwnershipTransfers, sentOwnershipTransfer, decideOwnershipTransfer,
     changeSharingAccess, InvitationRateLimit,
     localTimestamp, auditLogPage,
     bindLedger, exportLedgerDatabase, setIntegrationState,
     reconcileAccountBalance,
-    connectDatabase,
+    connectDatabase, dailyBackupFailure, saveDeviceLabel, validateDeviceLabel,
     accountBalances,
     validTransferRows,
     simulatorTransferMapping,
@@ -46,6 +51,7 @@ from database import (
     createTransaction,
     createTransactionWithReimbursement,
     createTemplate,
+    budgetTemplateEditVersion,
     createSinkingFundPlan,
     createFlexibleCategoryBudget,
     createExpectedIncomePlan,
@@ -66,8 +72,14 @@ from database import (
     initializeDatabase,
     dashboardReport,
     reportingPeriod,
+    lastYearHasTransactions,
     addCalendarMonths,
     schemaVersion,
+    deleteSavingsGoal,
+    saveSavingsGoal,
+    savingsGoalAllocation,
+    savingsGoalTargetPreview,
+    savingsGoalsSummary,
     saveSimulatorRow,
     sendLedgerEventToSimulator,
     simulatorLedgerMapping,
@@ -107,11 +119,17 @@ from database import (
     pendingCounts,
     ledgerMoveSnapshot,
     moveLedgerToPending,
+    moneyInputValue,
 )
 
 
 projectDirectory = Path(__file__).resolve().parent
+printStylesPath = projectDirectory / "print.css"
 databasePath = Path(os.environ.get("FINANCE_DATABASE_PATH", projectDirectory / "finance.db"))
+def descriptionSearchKey(description):
+    return "".join(character for character in description.casefold() if character.isalnum())
+
+
 def combinedRecentEvents(rows, limit=5):
     transferRows = {}
     for row in rows:
@@ -191,10 +209,11 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
     persistentLogins = configuration["persistLoginOnRestart"]
     if not persistentLogins and clearSavedSessions:
-        startupConnection = connectDatabase(activeDatabasePath)
+        startupConnection = connectDatabase(activeDatabasePath, dailyBackups=True)
         try:
-            with startupConnection:
-                startupConnection.execute("DELETE FROM browserSessions")
+            if startupConnection.execute("SELECT 1 FROM browserSessions LIMIT 1").fetchone():
+                with startupConnection:
+                    startupConnection.execute("DELETE FROM browserSessions")
         finally:
             startupConnection.close()
     sessions = {}
@@ -221,10 +240,12 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def refreshPersistentSessions(connection, now):
         if not persistentLogins:
             return
-        with connection:
-            connection.execute("""DELETE FROM browserSessions WHERE expiresAt <= ? OR NOT EXISTS (
-                SELECT 1 FROM users u WHERE u.id = browserSessions.userId AND u.authVersion = browserSessions.authVersion
-                AND u.enabled = 1 AND u.passwordSetupRequired = 0 AND u.deleted = 0 AND u.registrationExpired = 0)""", (now,))
+        expiredSessions = """FROM browserSessions WHERE expiresAt <= ? OR NOT EXISTS (
+            SELECT 1 FROM users u WHERE u.id = browserSessions.userId AND u.authVersion = browserSessions.authVersion
+            AND u.enabled = 1 AND u.passwordSetupRequired = 0 AND u.deleted = 0 AND u.registrationExpired = 0)"""
+        if connection.execute("SELECT 1 " + expiredSessions + " LIMIT 1", (now,)).fetchone():
+            with connection:
+                connection.execute("DELETE " + expiredSessions, (now,))
         restored = {}
         for row in connection.execute("SELECT * FROM browserSessions").fetchall():
             try:
@@ -253,6 +274,15 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             with getDatabase() as connection:
                 connection.execute("DELETE FROM browserSessions WHERE tokenDigest = ?", (key,))
         sessions.pop(key, None)
+
+    @app.after_request
+    def showDailyBackupStatus(response):
+        if response.status_code < 500 and request.path.startswith("/api/") and (g.get("user") or {}).get("role") == "owner":
+            try:
+                response.headers["X-Daily-Backup-Failed"] = "true" if dailyBackupFailure(getDatabase()) else "false"
+            except sqlite3.Error:
+                logging.warning("Could not read the daily database backup status.")
+        return response
 
     @app.after_request
     def persistSessionActivity(response):
@@ -414,17 +444,18 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                     return jsonify({"error": "Complete account verification and required profile fields before using the application"}), 403
                 return redirect(identityDestination(g.user))
         isMutation = request.method not in {"GET", "HEAD", "OPTIONS"}
-        identityEndpoints = {"sessionDetails", "ledgers", "invitations", "invitationDecision", "logOut", "completeProfile", "verifyCode", "resendCode", "registrationWelcome", "ownAccount", "saveOwnName", "saveOwnPassword", "ownSessions", "revokeOwnSessions", "ownNotificationDevices", "disableOwnNotifications", "renameOwnNotificationDevice"}
+        identityEndpoints = {"sessionDetails", "ledgers", "invitations", "invitationDecision", "ownershipTransfers", "ownershipTransferDecision", "logOut", "completeProfile", "verifyCode", "resendCode", "registrationWelcome", "ownAccount", "saveOwnName", "saveOwnPassword", "ownSessions", "renameOwnSessionDevice", "revokeOwnSessions", "ownNotificationDevices", "disableOwnNotifications", "renameOwnNotificationDevice"}
         identityOnly = request.endpoint in identityEndpoints and not (request.endpoint == "invitations" and isMutation)
-        if request.path.startswith("/api/") and len(g.accessibleLedgers) > 1 and not (request.headers.get("X-Ledger-ID") or request.args.get("ledger")) and not identityOnly:
+        ledgerRead = request.path.startswith("/api/") or request.endpoint == "browserPrintReport"
+        if ledgerRead and len(g.accessibleLedgers) > 1 and not (request.headers.get("X-Ledger-ID") or request.args.get("ledger")) and not identityOnly:
             return jsonify({"error": "Select a ledger for this request"}), 409
-        if not g.user["ledgerId"] and request.path.startswith("/api/") and request.endpoint not in identityEndpoints:
+        if not g.user["ledgerId"] and ledgerRead and request.endpoint not in identityEndpoints:
             return jsonify({"error": "No access to the selected ledger"}), 403
-        ownerOnly = request.endpoint in {"downloadBackup", "downloadApplicationPackage", "sharingMember", "cancelInvitation"} or (request.endpoint == "saveLedgerName" and isMutation) or (request.endpoint == "invitations" and isMutation)
+        ownerOnly = request.endpoint in {"downloadBackup", "downloadApplicationPackage", "sharingMember", "cancelInvitation", "offerOwnershipTransfer", "cancelOwnershipTransfer", "updateLedgerPreferences"} or (request.endpoint == "saveLedgerName" and isMutation) or (request.endpoint == "invitations" and isMutation)
         if ownerOnly and g.user["role"] != "owner":
             return jsonify({"error": "Owner access required"}), 403
         auditorRestricted = {"integrationSecrets", "editIntegrationLabel", "revealIntegrationSecret", "revokeIntegrationSecret", "changeIntegrationState", "reviewPending", "pendingStatus", "pushEnrollment", "savePendingRow", "previewPending", "summarizePending", "decidePending", "transactionPendingSnapshot", "transferPendingSnapshot"}
-        nonpersistentPosts = {"evaluateMoneyExpression", "accountMinimumHelper", "accountUtilizationWarningHelper", "logOut", "ledgers", "invitationDecision", "completeProfile", "verifyCode", "resendCode", "registrationWelcome", "ownAccount", "saveOwnName", "saveOwnPassword", "ownSessions", "revokeOwnSessions", "ownNotificationDevices", "disableOwnNotifications", "renameOwnNotificationDevice"}
+        nonpersistentPosts = {"evaluateMoneyExpression", "accountMinimumHelper", "accountUtilizationWarningHelper", "logOut", "ledgers", "invitationDecision", "ownershipTransferDecision", "completeProfile", "verifyCode", "resendCode", "registrationWelcome", "ownAccount", "saveOwnName", "saveOwnPassword", "ownSessions", "renameOwnSessionDevice", "revokeOwnSessions", "ownNotificationDevices", "disableOwnNotifications", "renameOwnNotificationDevice"}
         if g.user["role"] == "auditor" and (request.endpoint in auditorRestricted or (isMutation and request.endpoint not in nonpersistentPosts)):
             return jsonify({"error": "Read-only Auditor access"}), 403
         if isMutation and not csrfValid():
@@ -668,7 +699,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.get("/api/session")
     def sessionDetails():
-        return {"userId": g.user["id"], "role": g.user["role"], "username": g.user["username"], "firstName": g.user["firstName"], "lastName": g.user["lastName"], "csrfToken": g.browserSession["csrfToken"], "expiresAt": g.browserSession["expiresAt"], "ledgerId": g.user["ledgerId"], "ledgers": g.accessibleLedgers, "defaultLedgerName": defaultLedgerName(g.user["firstName"], g.user["lastName"])}
+        return {"userId": g.user["id"], "role": g.user["role"], "username": g.user["username"], "firstName": g.user["firstName"], "lastName": g.user["lastName"], "csrfToken": g.browserSession["csrfToken"], "expiresAt": g.browserSession["expiresAt"], "ledgerId": g.user["ledgerId"], "ledgers": g.accessibleLedgers, "ledgerPreferences": ledgerPreferences(getDatabase()) if g.user["ledgerId"] else None, "defaultLedgerName": defaultLedgerName(g.user["firstName"], g.user["lastName"])}
 
     def accountDetails():
         user = getDatabase().execute("SELECT id, username, firstName, lastName FROM users WHERE id = ?", (g.user["id"],)).fetchone()
@@ -716,8 +747,42 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                 return jsonify({"error": "Sign In required"}), 401
             active = [dict(value, current=(key == sessionKey(request.cookies.get("npfSession")))) for key, value in sessions.items()
                 if value.get("userId") == g.user["id"] and value.get("authVersion") == g.user["authVersion"] and value["expiresAt"] > time.time()]
+        labels = dict(getDatabase().execute("SELECT installationId, label FROM deviceLabels WHERE userId = ?", (g.user["id"],)).fetchall())
         fields = ("id", "client", "lastIp", "signedInAt", "lastActiveAt", "current")
-        return jsonify([{field: value[field] for field in fields} for value in sorted(active, key=lambda value: (not value["current"], -value["signedInAt"], value["id"]))])
+        return jsonify([{**{field: value[field] for field in fields}, "label": labels.get(value.get("installationId"), "")}
+                        for value in sorted(active, key=lambda value: (not value["current"], -value["signedInAt"], value["id"]))])
+
+    @app.post("/api/account/sessions/label")
+    def renameOwnSessionDevice():
+        submitted = request.get_json(silent=True)
+        if not isinstance(submitted, dict) or set(submitted) != {"id", "label"} or not isinstance(submitted["id"], str):
+            raise ValidationError("Submit a session and device label")
+        label = validateDeviceLabel(submitted["label"])
+        currentToken = sessionKey(request.cookies.get("npfSession"))
+        userId, authVersion = g.user["id"], g.user["authVersion"]
+        with authenticationLock:
+            if sessions.get(currentToken) is not g.browserSession:
+                return jsonify({"error": "Sign In required"}), 401
+            now = time.time()
+            target = next(((key, value) for key, value in sessions.items() if value.get("id") == submitted["id"]
+                           and value.get("userId") == userId and value.get("authVersion") == authVersion
+                           and value["expiresAt"] > now and value.get("installationId")), None)
+            if target is None:
+                raise ValidationError("Session is no longer available")
+            targetToken, value = target
+            connection = getDatabase()
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if persistentLogins:
+                    storedTokens = {row[0] for row in connection.execute("""SELECT tokenDigest FROM browserSessions
+                        WHERE tokenDigest IN (?, ?) AND userId = ? AND authVersion = ? AND expiresAt > ?""",
+                        (currentToken, targetToken, userId, authVersion, time.time()))}
+                    if currentToken not in storedTokens:
+                        return jsonify({"error": "Sign In required"}), 401
+                    if targetToken not in storedTokens:
+                        raise ValidationError("Session is no longer available")
+                saveDeviceLabel(connection, userId, value["installationId"], label)
+        return jsonify({"status": "ok"})
 
     @app.post("/api/account/sessions/logout")
     def revokeOwnSessions():
@@ -756,9 +821,11 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             signedInInstallations = {value.get("installationId") for value in sessions.values()
                 if value.get("userId") == g.user["id"] and value.get("authVersion") == g.user["authVersion"] and value["expiresAt"] > now}
         devices = []
-        for row in getDatabase().execute("""SELECT p.id, p.client, p.installationId, p.subscription, l.name AS ledgerName
-            FROM pushSubscriptions p JOIN ledgers l ON l.id = p.ledgerId WHERE p.userId = ?""", (g.user["id"],)):
-            label = json.loads(row["subscription"]).get("deviceLabel", "")
+        for row in getDatabase().execute("""SELECT p.id, p.client, p.installationId, p.subscription, l.name AS ledgerName, d.label
+            FROM pushSubscriptions p JOIN ledgers l ON l.id = p.ledgerId
+            LEFT JOIN deviceLabels d ON d.userId = p.userId AND d.installationId = p.installationId
+            WHERE p.userId = ?""", (g.user["id"],)):
+            label = (row["label"] or "") if row["installationId"] else json.loads(row["subscription"]).get("deviceLabel", "")
             devices.append({"id": row["id"], "client": row["client"], "ledgerName": row["ledgerName"], "label": label,
                 "current": bool(row["installationId"] and row["installationId"] == g.browserSession.get("installationId")),
                 "sessionStatus": "unknown" if not row["installationId"] else "signed-in" if row["installationId"] in signedInInstallations else "no-active-session"})
@@ -803,11 +870,18 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     @app.get("/api/sharing")
     def sharingDetails():
         connection = getDatabase()
-        invitationRows = []
-        if g.user["role"] == "owner":
-            invitationRows = [dict(row) for row in connection.execute("""SELECT i.id, u.username, i.role, i.expiresAt FROM sharingInvitations i
+        owner = g.user["role"] == "owner"
+        sharing = {
+            "members": sharingAccessList(connection, includeOwnershipEligibility=owner), "invitations": [],
+            "ledgerPreferences": ledgerPreferences(connection),
+            "currencyOptions": {code: label for code, (label, _) in ledgerCurrencyOptions.items()},
+            "localeOptions": {code: details[0] for code, details in ledgerLocaleOptions.items()},
+        }
+        if owner:
+            sharing["invitations"] = [dict(row) for row in connection.execute("""SELECT i.id, u.username, i.role, i.expiresAt FROM sharingInvitations i
                 JOIN users u ON u.id = i.recipientUserId WHERE i.ledgerId = currentLedgerId() AND i.status = 'Pending' AND i.expiresAt > ? ORDER BY i.id""", (int(time.time()),))]
-        return jsonify({"members": sharingAccessList(connection), "invitations": invitationRows})
+            sharing["ownershipTransfer"] = sentOwnershipTransfer(connection)
+        return jsonify(sharing)
 
     @app.patch("/api/sharing/<int:userId>")
     def sharingMember(userId):
@@ -841,6 +915,60 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         decideSharingInvitation(getDatabase(), invitationId, g.user["id"], "cancel")
         return jsonify({"status": "ok"})
 
+    @app.post("/api/sharing/ownership-transfer")
+    def offerOwnershipTransfer():
+        submitted = jsonObject()
+        if set(submitted) != {"recipientUserId", "currentPassword"}:
+            raise ValidationError("Choose a Member and confirm your current password")
+        with authenticationLock:
+            if sessions.get(sessionKey(request.cookies.get("npfSession"))) is not g.browserSession:
+                return jsonify({"error": "Sign In required"}), 401
+            username = g.user["usernameKey"]
+            now = time.time()
+            failures, until = usernameAttempts.get(username, (0, now + 300))
+            if now >= until:
+                failures, until = 0, now + 300
+            if failures >= 5:
+                response = jsonify({"error": "Too many password attempts. Try again later."})
+                response.headers["Retry-After"] = str(max(1, int(until - now)))
+                return response, 429
+            try:
+                transferId = startOwnershipTransfer(
+                    getDatabase(), submitted["recipientUserId"], submitted["currentPassword"], g.browserSession["authVersion"],
+                )
+            except ValidationError as error:
+                if getattr(error, "code", None) == "incorrect_current_password":
+                    failures += 1
+                    usernameAttempts[username] = (failures, now + 300 if failures == 5 else until)
+                raise
+            usernameAttempts.pop(username, None)
+        return jsonify({"id": transferId}), 201
+
+    @app.post("/api/sharing/ownership-transfer/<int:transferId>/cancel")
+    def cancelOwnershipTransfer(transferId):
+        with authenticationLock:
+            if sessions.get(sessionKey(request.cookies.get("npfSession"))) is not g.browserSession:
+                return jsonify({"error": "Sign In required"}), 401
+            decideOwnershipTransfer(getDatabase(), transferId, g.user["id"], "cancel",
+                                    expectedAuthVersion=g.browserSession["authVersion"])
+        return jsonify({"status": "ok"})
+
+    @app.get("/api/ownership-transfers")
+    def ownershipTransfers():
+        return jsonify(receivedOwnershipTransfers(getDatabase(), g.user["id"]))
+
+    @app.post("/api/ownership-transfers/<int:transferId>/decision")
+    def ownershipTransferDecision(transferId):
+        submitted = jsonObject()
+        if set(submitted) != {"decision"} or submitted["decision"] not in ("accept", "decline"):
+            raise ValidationError("Choose Accept or Decline")
+        with authenticationLock:
+            if sessions.get(sessionKey(request.cookies.get("npfSession"))) is not g.browserSession:
+                return jsonify({"error": "Sign In required"}), 401
+            ledgerId = decideOwnershipTransfer(getDatabase(), transferId, g.user["id"], submitted["decision"],
+                                               expectedAuthVersion=g.browserSession["authVersion"])
+        return jsonify({"ledgerId": ledgerId})
+
     @app.route("/api/ledger", methods=["GET", "PUT"])
     def saveLedgerName():
         connection = getDatabase()
@@ -850,6 +978,10 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                 raise ValidationError("Submit the ledger name")
             renameLedger(connection, submitted.get("name"))
         return dict(connection.execute("SELECT id, name FROM ledgers WHERE id = currentLedgerId()").fetchone())
+
+    @app.put("/api/ledger/preferences")
+    def updateLedgerPreferences():
+        return jsonify(saveLedgerPreferences(getDatabase(), jsonObject()))
 
     @app.after_request
     def disallowIndexing(response):
@@ -873,7 +1005,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     def getDatabase():
         if "database" not in g:
-            g.database = connectDatabase(app.config["DATABASE_PATH"])
+            g.database = connectDatabase(app.config["DATABASE_PATH"], dailyBackups=True)
             g.database.configuration = configuration
             g.database.operationalLogs = operationalLogs
         return g.database
@@ -913,7 +1045,8 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.route("/")
     @app.route("/transactions")
-    @app.route("/new")
+    @app.route("/new-transaction")
+    @app.route("/new-transfer")
     @app.route("/settings")
     @app.route("/budget")
     @app.route("/simulator")
@@ -923,7 +1056,12 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.route("/styles.css")
     def styles():
-        return send_from_directory(projectDirectory, "styles.css")
+        stylesheetPath = projectDirectory / "styles.css"
+        stylesheet = stylesheetPath.read_bytes() + b"\n" + printStylesPath.read_bytes()
+        return send_file(
+            BytesIO(stylesheet), download_name="styles.css", etag=hashlib.sha256(stylesheet).hexdigest(),
+            last_modified=max(stylesheetPath.stat().st_mtime, printStylesPath.stat().st_mtime),
+        )
 
     @app.route("/pwa.webmanifest", methods=["GET", "HEAD"])
     def webAppManifest():
@@ -1043,7 +1181,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         inputValue = f"{absoluteCents // 100:,}.{absoluteCents % 100:02d}"
         if amountCents < 0:
             inputValue = "-" + inputValue
-        displayValue = f"-${inputValue[1:]}" if amountCents < 0 else f"${inputValue}"
+        displayValue = formatLedgerMoney(amountCents, ledgerPreferences(getDatabase()))
         return {"amountCents": amountCents, "inputValue": inputValue, "displayValue": displayValue}
 
     @app.get("/api/accounts")
@@ -1053,18 +1191,56 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         selectorOrder = {row["id"]: index for index, row in enumerate(sorted(rows, key=lambda account: (account["name"].lower(), account["id"])))}
         return jsonify([{**dict(row), "pinnedForSelection": bool(row["pinnedForSelection"]), "selectorOrder": selectorOrder[row["id"]], "defaultTransferDescription": defaultTransferDescription(row)} for row in rows])
 
+    def transactionEventRows(connection):
+        return connection.execute(
+            """
+            SELECT t.*, a.name AS accountName, a.accountClass, a.active AS accountActive,
+                   c.name AS categoryName, c.reportingRole AS categoryRole, c.active AS categoryActive,
+                   EXISTS(SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id) AS hasChildren
+            FROM scopedtransactions AS t
+            JOIN scopedaccounts AS a ON a.id = t.accountId
+            LEFT JOIN scopedcategories AS c ON c.id = t.categoryId
+            ORDER BY t.date DESC, t.id DESC
+            """
+        ).fetchall()
+
+    def addSimulatorEligibility(events, rows):
+        rowsById = {row["id"]: row for row in rows}
+        transferRows = {}
+        for row in rows:
+            if row["transferId"]:
+                transferRows.setdefault(row["transferId"], []).append(row)
+        for event in events:
+            try:
+                if event["transferId"]:
+                    simulatorTransferMapping(transferRows[event["transferId"]])
+                else:
+                    simulatorTransactionMapping(rowsById[event["id"]])
+                event["simulatorEligible"] = True
+            except ValidationError:
+                event["simulatorEligible"] = False
+            for field in ("accountActive", "categoryActive", "hasChildren"):
+                event.pop(field, None)
+
     @app.get("/api/dashboard")
     def getDashboard():
         connection = getDatabase()
         period = request.args.get("period", "thisMonth")
+        preferences = ledgerPreferences(connection)
         today = date.today()
         report = dashboardReport(
             connection, period, request.args.get("startDate"), request.args.get("endDate"), today=today
         )
-        accountRows = [
-            row for row in accountBalances(connection, activeOnly=True)
-            if row["accountClass"] in ("cash", "credit")
-        ]
+        with connection:
+            connection.execute("BEGIN")
+            accountRows = [
+                row for row in accountBalances(connection, activeOnly=True)
+                if row["accountClass"] in ("cash", "credit")
+            ]
+            if connection.actorKind != "integration" and (
+                request.args.get("includeSavingsGoals") == "true" or request.endpoint == "browserPrintReport"
+            ):
+                report["savingsGoals"] = savingsGoalsSummary(connection, accounts=accountRows, today=today)
         report["totalCreditBalanceCents"] = -sum(
             row["balanceCents"] for row in accountRows if row["accountClass"] == "credit"
         )
@@ -1072,39 +1248,20 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         report["totalCreditLimitCents"] = sum(row["creditLimitCents"] for row in eligibleCards)
         report["totalRevolvingOwedCents"] = sum(max(0, -row["balanceCents"]) for row in eligibleCards)
         report["totalUtilization"] = utilizationStatus(
-            report["totalRevolvingOwedCents"], report["totalCreditLimitCents"], "Total revolving utilization"
+            report["totalRevolvingOwedCents"], report["totalCreditLimitCents"], "Total revolving utilization", preferences
         )
-        recentRows = connection.execute(
-            """
-            SELECT t.*, a.name AS accountName, c.name AS categoryName, c.reportingRole AS categoryRole
-            FROM scopedtransactions AS t
-            JOIN scopedaccounts AS a ON a.id = t.accountId
-            LEFT JOIN scopedcategories AS c ON c.id = t.categoryId
-            WHERE t.pinned = 0 OR t.transferId IS NOT NULL
-            ORDER BY t.date DESC, t.id DESC
-            """
-        ).fetchall()
-        quickUpdateRows = connection.execute(
-            """
-            SELECT t.*, a.name AS accountName, c.name AS categoryName, c.reportingRole AS categoryRole
-            FROM scopedtransactions AS t
-            JOIN scopedaccounts AS a ON a.id = t.accountId
-            LEFT JOIN scopedcategories AS c ON c.id = t.categoryId
-            WHERE t.pinned = 1 AND t.transferId IS NULL
-            ORDER BY t.date DESC, t.id DESC
-            """
-        ).fetchall()
+        eventRows = transactionEventRows(connection)
         report["currentDate"] = today.isoformat()
         report["accounts"] = [dict(row) for row in accountRows]
         for account in report["accounts"]:
             account.update(accountEligibility(account))
             account["utilization"] = (
-                utilizationStatus(max(0, -account["balanceCents"]), account["creditLimitCents"], f"{account['name']} utilization")
+                utilizationStatus(max(0, -account["balanceCents"]), account["creditLimitCents"], f"{account['name']} utilization", preferences)
                 if account["accountClass"] == "credit" and account["accountSubtype"] == "Credit Card"
                 else None
             )
             account["minimumStatus"] = minimumStatus(
-                account["minimumBalanceCents"], account["minimumCautionPercent"], account["balanceCents"]
+                account["minimumBalanceCents"], account["minimumCautionPercent"], account["balanceCents"], preferences
             )
         report["minimumBalanceAlerts"] = [
             {"accountName": account["name"], **account["minimumStatus"]}
@@ -1118,22 +1275,29 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             if (account["accountClass"] == "credit" and account["accountSubtype"] == "Credit Card"
                     and limit and warning and owed > 0 and owed * 10000 >= limit * warning):
                 displayedBasisPoints = (owed * 10000 + limit // 2) // limit
-                warningLabel = f"{warning // 100}.{warning % 100:02d}".rstrip("0").rstrip(".")
+                warningLabel = formatLedgerNumber(warning, preferences, grouped=False).rstrip("0").rstrip(".,")
                 report["creditUtilizationAlerts"].append({
                     "accountName": account["name"], "balanceCents": owed,
-                    "utilizationLabel": f"{displayedBasisPoints // 100}.{displayedBasisPoints % 100:02d}%",
+                    "utilizationLabel": f"{formatLedgerNumber(displayedBasisPoints, preferences, grouped=False)}%",
                     "warningLabel": f"{warningLabel}%",
                 })
+        recentRows, pinnedRows = [], []
+        for row in eventRows:
+            group = pinnedRows if row["pinned"] and row["transferId"] is None else recentRows
+            group.append(row)
         report["recentTransactions"] = combinedRecentEvents(recentRows)
-        report["quickUpdates"] = combinedRecentEvents(quickUpdateRows, limit=len(quickUpdateRows))
+        report["quickUpdates"] = combinedRecentEvents(pinnedRows, limit=len(pinnedRows))
+        addSimulatorEligibility(report["recentTransactions"] + report["quickUpdates"], eventRows)
         return jsonify(report)
 
     @app.get("/api/report-periods")
     def reportPeriods():
-        currentMonth = date.today().replace(day=1)
+        today = date.today()
+        currentMonth = today.replace(day=1)
         previousMonth = addCalendarMonths(currentMonth, -1).isoformat()
         oldestMonth = addCalendarMonths(currentMonth, -11).isoformat() if request.args.get("view") == "dashboard" else ""
-        monthRows = getDatabase().execute(
+        connection = getDatabase()
+        monthRows = connection.execute(
             """
             SELECT DISTINCT substr(date, 1, 7) AS month
             FROM scopedtransactions
@@ -1142,7 +1306,13 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             """,
             (oldestMonth, previousMonth),
         ).fetchall()
-        return jsonify([row["month"] for row in monthRows])
+        months = [row["month"] for row in monthRows]
+        if request.args.get("includeMetadata") == "true":
+            return jsonify({
+                "months": months, "currentDate": today.isoformat(),
+                "lastYearAvailable": lastYearHasTransactions(connection, today),
+            })
+        return jsonify(months)
 
     @app.post("/api/accounts")
     def addAccount():
@@ -1184,12 +1354,13 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         if minimumBalanceCents is None:
             return jsonify({"minimumBalanceCents": None, "minimumCautionPercent": None, "lines": []})
-        status = minimumStatus(minimumBalanceCents, cautionPercent, minimumBalanceCents)
+        preferences = ledgerPreferences(getDatabase())
+        status = minimumStatus(minimumBalanceCents, cautionPercent, minimumBalanceCents, preferences)
         green = status["greenThresholdCents"]
         if cautionPercent == 0:
-            lines = [f"Green: ${green // 100:,}.{green % 100:02d} and above", "Exact minimum: At minimum", f"Red: ${(minimumBalanceCents - 1) // 100:,}.{(minimumBalanceCents - 1) % 100:02d} and below"]
+            lines = [f"Green: {formatLedgerMoney(green, preferences)} and above", "Exact minimum: At minimum", f"Red: {formatLedgerMoney(minimumBalanceCents - 1, preferences)} and below"]
         else:
-            lines = [f"Green: ${green // 100:,}.{green % 100:02d} and above", f"Yellow: ${minimumBalanceCents // 100:,}.{minimumBalanceCents % 100:02d} through ${(green - 1) // 100:,}.{(green - 1) % 100:02d}", f"Red: ${(minimumBalanceCents - 1) // 100:,}.{(minimumBalanceCents - 1) % 100:02d} and below"]
+            lines = [f"Green: {formatLedgerMoney(green, preferences)} and above", f"Yellow: {formatLedgerMoney(minimumBalanceCents, preferences)} through {formatLedgerMoney(green - 1, preferences)}", f"Red: {formatLedgerMoney(minimumBalanceCents - 1, preferences)} and below"]
         return jsonify({"minimumBalanceCents": minimumBalanceCents, "minimumCautionPercent": cautionPercent, "lines": lines})
 
     @app.post("/api/accounts/utilization-warning-helper")
@@ -1201,7 +1372,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         return jsonify({
             "warningBalanceCents": warningBalanceCents,
             "text": "" if warningBalanceCents is None else
-                f"Warning begins at a ${warningBalanceCents // 100:,}.{warningBalanceCents % 100:02d} balance.",
+                f"Warning begins at a {formatLedgerMoney(warningBalanceCents, ledgerPreferences(getDatabase()))} balance.",
         })
 
     @app.post("/api/accounts/<int:accountId>/reconciliation")
@@ -1262,8 +1433,12 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.get("/api/settings")
     def listSettings():
-        rows = getDatabase().execute("SELECT key, value FROM scopedapplicationSettings").fetchall()
+        connection = getDatabase()
+        rows = connection.execute("SELECT key, value FROM scopedapplicationSettings").fetchall()
         settings = {row["key"]: row["value"] for row in rows}
+        preferences = ledgerPreferences(connection)
+        for key in ("displayCurrency", "locale", "fiscalYearStartMonth"):
+            settings[key] = str(preferences[key])
         settings.setdefault("integrationTransferDefaultDescription", "0")
         settings.setdefault("monthlySuggestionWindowDays", "3")
         settings.setdefault("quarterlySuggestionWindowMonths", "1")
@@ -1281,13 +1456,15 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         return jsonify({"useDefaultDescription": settingsRequest["useDefaultDescription"]})
 
     @app.get("/api/simulator")
-    def getSimulator():
+    def getSimulator(repairMissingLinks=None):
         rawPlanId = request.args.get("plan")
         try:
             planId = int(rawPlanId) if rawPlanId else None
         except ValueError:
             planId = None
-        return jsonify(simulatorWorkspace(getDatabase(), planId, repairMissingLinks=bool(g.user and g.user["role"] in {"owner", "member"})))
+        if repairMissingLinks is None:
+            repairMissingLinks = bool(g.user and g.user["role"] in {"owner", "member"})
+        return jsonify(simulatorWorkspace(getDatabase(), planId, repairMissingLinks=repairMissingLinks))
 
     @app.get("/api/simulator/send-preview")
     def simulatorSendPreview():
@@ -1433,13 +1610,13 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             )
         return jsonify({"status": "ok"})
 
-    @app.get("/api/transactions")
-    def listTransactions():
+    def transactionHistoryEvents(today=None):
         period = request.args.get("period", "last30Days")
-        today = date.today()
+        today = today or date.today()
         if period != "all":
             periodStart, periodEnd, _ = reportingPeriod(
-                period, request.args.get("startDate"), request.args.get("endDate"), today
+                period, request.args.get("startDate"), request.args.get("endDate"), today,
+                ledgerPreferences(getDatabase())["fiscalYearStartMonth"],
             )
         accountId = request.args.get("accountId")
         categoryId = request.args.get("categoryId")
@@ -1451,22 +1628,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         direction = request.args.get("direction", "desc")
         if sort not in {"date", "account", "description", "category", "amount"} or direction not in {"asc", "desc"}:
             raise ValidationError("Transaction sort is invalid")
-        rows = getDatabase().execute(
-            """
-            SELECT t.*, a.name AS accountName, a.accountClass, a.active AS accountActive,
-                   c.name AS categoryName, c.reportingRole AS categoryRole, c.active AS categoryActive,
-                   EXISTS(SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id) AS hasChildren
-            FROM scopedtransactions AS t
-            JOIN scopedaccounts AS a ON a.id = t.accountId
-            LEFT JOIN scopedcategories AS c ON c.id = t.categoryId
-            ORDER BY t.date DESC, t.id DESC
-            """
-        ).fetchall()
-        rowsById = {row["id"]: row for row in rows}
-        transferRows = {}
-        for row in rows:
-            if row["transferId"]:
-                transferRows.setdefault(row["transferId"], []).append(row)
+        rows = transactionEventRows(getDatabase())
         # Group the full ledger before any filter so either Account side retains
         # the complete transfer and malformed linked history cannot be disguised.
         events = combinedRecentEvents(rows, limit=len(rows))
@@ -1528,33 +1690,54 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                     "withinDollar": lambda value: amountCents <= value <= amountCents + 99,
                 }
                 events = [event for event in events if comparisons[amountMode](abs(event["amountCents"]))]
-        for event in events:
-            try:
-                if event["transferId"]:
-                    simulatorTransferMapping(transferRows[event["transferId"]])
-                else:
-                    simulatorTransactionMapping(rowsById[event["id"]])
-                event["simulatorEligible"] = True
-            except ValidationError:
-                event["simulatorEligible"] = False
-            for field in ("accountActive", "categoryActive", "hasChildren"):
-                event.pop(field, None)
+        addSimulatorEligibility(events, rows)
+        return events
+
+    def transactionHistorySummary(events):
+        return {
+            "expenseCents": sum(
+                event["displayAmountCents"] for event in events
+                if not event["transferId"] and event["categoryRole"] == "expense"
+            ),
+            "incomeCents": sum(
+                event["displayAmountCents"] for event in events
+                if not event["transferId"] and event["categoryRole"] == "income"
+            ),
+            "transferPaymentCents": sum(
+                event["displayAmountCents"] for event in events if event["combinedTransfer"]
+            ),
+        }
+
+    @app.get("/api/description-suggestions")
+    def descriptionSuggestions():
+        typed = request.args.get("q", "")
+        query = descriptionSearchKey(typed)
+        if len(query) < 2:
+            return jsonify([])
+
+        suggestions = []
+        seen = set()
+        descriptions = getDatabase().execute("SELECT description FROM scopedtransactions ORDER BY date DESC, id DESC")
+        for row in descriptions:
+            description = row["description"]
+            if description == typed:
+                continue
+            key = descriptionSearchKey(description)
+            if not key.startswith(query) or key in seen:
+                continue
+            seen.add(key)
+            suggestions.append(description)
+            if len(suggestions) == 4:
+                break
+        return jsonify(suggestions)
+
+    @app.get("/api/transactions")
+    def listTransactions():
+        events = transactionHistoryEvents()
         if request.args.get("includeSummary") == "true":
             return jsonify({
                 "transactions": events,
-                "summary": {
-                    "expenseCents": sum(
-                        event["displayAmountCents"] for event in events
-                        if not event["transferId"] and event["categoryRole"] == "expense"
-                    ),
-                    "incomeCents": sum(
-                        event["displayAmountCents"] for event in events
-                        if not event["transferId"] and event["categoryRole"] == "income"
-                    ),
-                    "transferPaymentCents": sum(
-                        event["displayAmountCents"] for event in events if event["combinedTransfer"]
-                    ),
-                },
+                "summary": transactionHistorySummary(events),
             })
         return jsonify(events)
 
@@ -1629,12 +1812,12 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             amountCents = max(0, -destination["balanceCents"])
             if amountCents and source["balanceCents"] >= amountCents:
                 return jsonify({"eligible": True, "amountCents": amountCents,
-                                "label": f"Use ${amountCents // 100:,}.{amountCents % 100:02d} (Payoff)", "kind": "payoff"})
+                                "label": f"Use {formatLedgerMoney(amountCents, ledgerPreferences(connection))} (Payoff)", "kind": "payoff"})
         if destination["accountClass"] == "cash":
             amountCents = sinkingFundSummary(connection)["totalPerPaycheckContributionCents"]
             if amountCents and amountCents > 0:
                 return jsonify({"eligible": True, "amountCents": amountCents,
-                                "label": f"Use ${amountCents // 100:,}.{amountCents % 100:02d} (Sinking Fund per paycheck)", "kind": "sinkingFund"})
+                                "label": f"Use {formatLedgerMoney(amountCents, ledgerPreferences(connection))} (Sinking Fund per paycheck)", "kind": "sinkingFund"})
         return jsonify({"eligible": False})
 
     @app.get("/api/transfers/<transferId>")
@@ -1676,6 +1859,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.get("/api/templates")
     def listTemplates(includeEligibility=False):
+        forBudgetEditor = request.endpoint == "listTemplates" and request.args.get("forBudgetEditor") == "true"
         rows = getDatabase().execute(
             """
             SELECT tt.*, a.name AS accountName, c.name AS categoryName,
@@ -1685,13 +1869,16 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             FROM scopedtransactionTemplates AS tt
             LEFT JOIN scopedaccounts AS a ON a.id = tt.accountId
             LEFT JOIN scopedcategories AS c ON c.id = tt.categoryId
-            ORDER BY tt.displayOrder, tt.name
             """
         ).fetchall()
         templates = []
-        for row in rows:
+        for row in sorted(rows, key=lambda row: (row["name"].casefold(), row["id"])):
             template = {key: row[key] for key in row.keys()
                         if key not in ("accountActive", "accountClass", "categoryActive", "categoryRole", "hasChildren")}
+            if forBudgetEditor:
+                template["budgetEditVersion"] = budgetTemplateEditVersion(row)
+                cents = row["enteredAmountCents"]
+                template["amountValue"] = "" if cents is None else moneyInputValue(cents)
             if includeEligibility:
                 accountEligible = not row["accountId"] or bool(row["accountActive"] and row["accountClass"] != "system")
                 categoryEligible = not row["categoryId"] or bool(row["categoryActive"] and not row["hasChildren"])
@@ -1707,8 +1894,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         templateId = createTemplate(
             getDatabase(), templateRequest.get("name"), templateRequest.get("accountId"),
             templateRequest.get("description"), templateRequest.get("categoryId"),
-            templateRequest.get("amount"), templateRequest.get("displayOrder", 0),
-            templateRequest.get("prefillAmount", True),
+            templateRequest.get("amount"), prefillAmount=templateRequest.get("prefillAmount", True),
         )
         return jsonify({"id": templateId}), 201
 
@@ -1719,8 +1905,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             getDatabase(), templateId, templateRequest.get("name"),
             templateRequest.get("accountId"), templateRequest.get("description"),
             templateRequest.get("categoryId"), templateRequest.get("amount"),
-            templateRequest.get("displayOrder", 0), templateRequest.get("active", True),
-            templateRequest.get("prefillAmount", True),
+            active=templateRequest.get("active", True), prefillAmount=templateRequest.get("prefillAmount", True),
         )
         return jsonify({"status": "ok"})
 
@@ -1732,21 +1917,52 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     @app.get("/api/budget")
     def getBudget():
         connection = getDatabase()
-        budgetSummary = sinkingFundSummary(connection)
-        selectedDate = request.args.get("date")
-        if selectedDate:
-            from database import validateDate
-            validateDate(selectedDate)
-            selectedDate = datetime.strptime(selectedDate, "%Y-%m-%d").date()
-            selectedDateSummary = sinkingFundSummary(connection, selectedDate)
-            selectedPlans = {plan["id"]: plan for plan in selectedDateSummary["plans"]}
-            for plan in budgetSummary["plans"]:
-                if plan["frequency"] != "monthly":
-                    selectedPlan = selectedPlans[plan["id"]]
-                    plan["reserveTargetCents"] = selectedPlan["reserveTargetCents"]
-                    plan["upcomingExpectedDate"] = selectedPlan["upcomingExpectedDate"]
-            budgetSummary["totalReserveTargetCents"] = selectedDateSummary["totalReserveTargetCents"]
+        with connection:
+            connection.execute("BEGIN")
+            budgetSummary = sinkingFundSummary(connection)
+            selectedDate = request.args.get("date")
+            if selectedDate:
+                from database import validateDate
+                validateDate(selectedDate)
+                selectedDate = datetime.strptime(selectedDate, "%Y-%m-%d").date()
+                selectedDateSummary = sinkingFundSummary(connection, selectedDate)
+                selectedPlans = {plan["id"]: plan for plan in selectedDateSummary["plans"]}
+                for plan in budgetSummary["plans"]:
+                    if plan["frequency"] != "monthly":
+                        selectedPlan = selectedPlans[plan["id"]]
+                        plan["reserveTargetCents"] = selectedPlan["reserveTargetCents"]
+                        plan["upcomingExpectedDate"] = selectedPlan["upcomingExpectedDate"]
+                budgetSummary["totalReserveTargetCents"] = selectedDateSummary["totalReserveTargetCents"]
+            if connection.actorKind != "integration" and (
+                request.args.get("includeSavingsGoals") == "true" or request.endpoint == "browserPrintReport"
+            ):
+                budgetSummary["savingsGoals"] = savingsGoalsSummary(connection, budget=budgetSummary, includeBudgetItems=request.endpoint == "getBudget")
         return jsonify(budgetSummary)
+
+    @app.post("/api/savings-goals/target-preview")
+    def previewSavingsGoalTarget():
+        return jsonify(savingsGoalTargetPreview(getDatabase(), jsonObject()))
+
+    @app.post("/api/savings-goals")
+    def addSavingsGoal():
+        return jsonify({"id": saveSavingsGoal(getDatabase(), jsonObject())}), 201
+
+    @app.put("/api/savings-goals/<int:goalId>")
+    def editSavingsGoal(goalId):
+        return jsonify({"id": saveSavingsGoal(getDatabase(), jsonObject(), goalId)})
+
+    @app.delete("/api/savings-goals/<int:goalId>")
+    def removeSavingsGoal(goalId):
+        deleteSavingsGoal(getDatabase(), goalId, jsonObject().get("revision"))
+        return jsonify({"status": "ok"})
+
+    @app.post("/api/savings-goals/<int:goalId>/allocation-preview")
+    def previewSavingsGoalAllocation(goalId):
+        return jsonify(savingsGoalAllocation(getDatabase(), goalId, jsonObject()))
+
+    @app.put("/api/savings-goals/<int:goalId>/allocation")
+    def allocateSavingsGoal(goalId):
+        return jsonify(savingsGoalAllocation(getDatabase(), goalId, jsonObject(), save=True))
 
     @app.get("/api/budget/template-suggestions")
     def getBudgetTemplateSuggestions():
@@ -1811,7 +2027,8 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def addExpectedIncome():
         planRequest = jsonObject()
         planId = createExpectedIncomePlan(
-            getDatabase(), planRequest.get("templateId"), planRequest.get("expectedDate")
+            getDatabase(), planRequest.get("templateId"), planRequest.get("expectedDate"),
+            templateDraft=planRequest.get("templateDraft"),
         )
         return jsonify({"id": planId}), 201
 
@@ -1821,6 +2038,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         updateExpectedIncomePlan(
             getDatabase(), planId, planRequest.get("templateId"), planRequest.get("expectedDate"),
             planRequest.get("active", True),
+            templateDraft=planRequest.get("templateDraft"),
         )
         return jsonify({"status": "ok"})
 
@@ -1858,6 +2076,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         planId = createSinkingFundPlan(
             getDatabase(), planRequest.get("templateId"), planRequest.get("frequency"),
             planRequest.get("expectedDate"),
+            templateDraft=planRequest.get("templateDraft"),
         )
         return jsonify({"id": planId}), 201
 
@@ -1867,6 +2086,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         updateSinkingFundPlan(
             getDatabase(), planId, planRequest.get("templateId"), planRequest.get("frequency"),
             planRequest.get("expectedDate"), planRequest.get("active", True),
+            templateDraft=planRequest.get("templateDraft"),
         )
         return jsonify({"status": "ok"})
 
@@ -1997,13 +2217,10 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         if not isinstance(submitted, dict) or set(submitted) != {"rows"}:
             raise ValidationError("Submit summary rows only")
         summary = pendingReviewSummary(submitted["rows"])
+        preferences = ledgerPreferences(getDatabase())
         for kind in ("transaction", "transfer"):
             amountCents = summary[f"{kind}Cents"]
-            # Format integer cents here so even large sums display without float rounding.
-            summary[f"{kind}Display"] = None if amountCents is None else (
-                ("-" if amountCents < 0 else "")
-                + f"${abs(amountCents) // 100:,}.{abs(amountCents) % 100:02d}"
-            )
+            summary[f"{kind}Display"] = None if amountCents is None else formatLedgerMoney(amountCents, preferences)
         return jsonify(summary)
 
     @app.post("/api/pending/preview")
@@ -2114,14 +2331,147 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         rows = connection.execute("SELECT * FROM scopedpendingSubmissions WHERE " + where + " ORDER BY id LIMIT ? OFFSET ?", [*queryValues, limit, offset]).fetchall()
         return jsonify({"submissions": [statusResult(row) for row in rows], "total": total, "offset": offset, "limit": limit, "nextOffset": offset + limit if offset + limit < total else None})
 
+    integrationTransactionFilters = {
+        "period", "startDate", "endDate", "type", "accountId", "categoryId", "description",
+        "sort", "direction", "amountMode", "amount", "amountMin", "amountMax", "limit", "offset",
+    }
+
+    def validateIntegrationTransactionIds():
+        for filterName, label in (("accountId", "Account"), ("categoryId", "Category")):
+            if filterName in request.args:
+                try:
+                    selectedId = int(request.args[filterName])
+                except ValueError as error:
+                    raise ValidationError(f"{label} ID must be a positive integer") from error
+                if selectedId < 1:
+                    raise ValidationError(f"{label} ID must be a positive integer")
+
+    def transactionExportHistory():
+        validateIntegrationTransactionIds()
+        limit, offset = pageBounds() if "limit" in request.args or "offset" in request.args else (None, 0)
+        today = date.today()
+        events = transactionHistoryEvents(today)
+        page = events if limit is None else events[offset:offset + limit]
+        return events, page, today
+
+    @app.get("/api/integration/read/transactions.csv")
+    def integrationTransactionsCsv():
+        if set(request.args) - integrationTransactionFilters:
+            raise ValidationError("Unsupported read filter")
+        _, page, _ = transactionExportHistory()
+
+        def csvText(value):
+            text = value or ""
+            # Keep spreadsheet formula-like descriptions and names literal after CSV parsing.
+            return "'" + text if re.match(r"^(?:[\t\r\n]|[\s\uFEFF]*[=+\-@＝＋－＠])", text) else text
+
+        output = StringIO(newline="")
+        writer = csv.writer(output)
+        writer.writerow(("Date", "Account", "Description", "Category", "Amount"))
+        for event in page:
+            writer.writerow((
+                event["date"], csvText(event["accountName"]), csvText(event["description"]),
+                csvText(event["categoryName"]), moneyInputValue(event["displayAmountCents"]),
+            ))
+        return Response(output.getvalue(), content_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="transactions.csv"'})
+
+    def integrationSavingsGoals():
+        connection = getDatabase()
+        with connection:
+            connection.execute("BEGIN")
+            summary = savingsGoalsSummary(connection)
+        for goal in summary["goals"]:
+            for field in ("savedValue", "fixedTargetValue", "roundingValue"):
+                goal.pop(field)
+        return jsonify(summary)
+
     integrationReads = {
         "accounts": (listAccounts, set()), "categories": (listCategories, set()),
         "templates": (listTemplates, set()), "settings": (listSettings, set()),
         "report-periods": (reportPeriods, set()),
         "dashboard": (getDashboard, {"period", "startDate", "endDate"}),
         "budget": (getBudget, {"date"}), "simulator": (getSimulator, {"plan"}),
-        "transactions": (listTransactions, {"period", "startDate", "endDate", "type", "accountId", "categoryId", "description", "sort", "direction", "amountMode", "amount", "amountMin", "amountMax", "includeSummary", "limit", "offset"}),
+        "savings-goals": (integrationSavingsGoals, set()),
+        "transactions": (listTransactions, integrationTransactionFilters | {"includeSummary"}),
     }
+
+    printScreens = {
+        "dashboard": ("Dashboard", {"breakdown", "hideZeros"}),
+        "transactions": ("Transactions", set()),
+        "budget": ("Budget", set()),
+        "simulator": ("Simulator", set()),
+        "settings": ("Settings", set()),
+    }
+    dashboardBreakdowns = {
+        "expenseCategory": "Expense by Category",
+        "expenseCategoryAccount": "Expense Details by Category",
+        "expenseAccount": "Expense by Account",
+        "expenseAccountCategory": "Expense Details by Account",
+        "incomeAccount": "Income by Account",
+        "netChangeAccount": "Net Transactions by Account",
+        "balanceChangeAccount": "Balance Change by Account",
+    }
+
+    def renderPrintReport(screen, browser=False):
+        if screen not in printScreens:
+            return jsonify({"error": "Print report does not exist"}), 404
+        screenTitle, printFilters = printScreens[screen]
+        readView, readFilters = integrationReads[screen]
+        supportedFilters = integrationTransactionFilters if screen == "transactions" else readFilters | printFilters
+        if set(request.args) - supportedFilters - ({"ledger"} if browser else set()):
+            raise ValidationError("Unsupported print filter")
+        preferences = ledgerPreferences(getDatabase())
+        context = {}
+        if screen == "transactions":
+            events, page, today = transactionExportHistory()
+            if request.args.get("period", "last30Days") != "all":
+                context["periodStart"], context["periodEnd"], _ = reportingPeriod(
+                    request.args.get("period", "last30Days"), request.args.get("startDate"),
+                    request.args.get("endDate"), today, preferences["fiscalYearStartMonth"],
+                )
+            report = {"transactions": page, "summary": transactionHistorySummary(events), "total": len(events)}
+        elif screen == "simulator":
+            # Printable views are read-only, including when opened by an Owner.
+            report = getSimulator(repairMissingLinks=False).get_json()
+            context["accountNames"] = dict(getDatabase().execute("SELECT id, name FROM scopedaccounts").fetchall())
+        else:
+            if screen == "dashboard":
+                breakdown = request.args.get("breakdown", "expenseCategory")
+                hideZeros = request.args.get("hideZeros", "true")
+                if breakdown not in dashboardBreakdowns:
+                    raise ValidationError("Dashboard breakdown is invalid")
+                if hideZeros not in {"true", "false"}:
+                    raise ValidationError("hideZeros must be true or false")
+                context.update(breakdown=breakdown, breakdownTitle=dashboardBreakdowns[breakdown],
+                               hideZeros=hideZeros == "true")
+            report = readView().get_json()
+            if screen == "budget":
+                context["asOfDate"] = request.args.get("date") or date.today().isoformat()
+            if screen == "settings":
+                category = getDatabase().execute("SELECT name FROM scopedcategories WHERE id = ?",
+                                                 (report.get("reimbursementCategoryId"),)).fetchone()
+                context["reimbursementCategory"] = category["name"] if category else None
+        response = app.make_response(render_template_string(
+            (projectDirectory / "reportPrint.html").read_text(encoding="utf-8"),
+            screen=screen, screenTitle=screenTitle, report=report,
+            money=lambda cents, signed=False: formatLedgerMoney(cents, preferences, signed),
+            percent=lambda value: "Unavailable" if value is None else f"{formatLedgerNumber(value, preferences)}%",
+            calendarDate=lambda value: formatLedgerDate(value, preferences),
+            printStyles=printStylesPath.read_text(encoding="utf-8"), **context,
+        ))
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        )
+        return response
+
+    @app.get("/api/integration/read/<screen>.html")
+    def integrationPrintReport(screen):
+        return renderPrintReport(screen)
+
+    @app.get("/<screen>/print")
+    def browserPrintReport(screen):
+        return renderPrintReport(screen, browser=True)
 
     @app.get("/api/integration/read/<resource>")
     def integrationRead(resource):
@@ -2133,14 +2483,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         if "includeSummary" in request.args and request.args["includeSummary"] not in {"true", "false"}:
             raise ValidationError("includeSummary must be true or false")
         if resource == "transactions":
-            for filterName, label in (("accountId", "Account"), ("categoryId", "Category")):
-                if filterName in request.args:
-                    try:
-                        selectedId = int(request.args[filterName])
-                    except ValueError as error:
-                        raise ValidationError(f"{label} ID must be a positive integer") from error
-                    if selectedId < 1:
-                        raise ValidationError(f"{label} ID must be a positive integer")
+            validateIntegrationTransactionIds()
         result = app.make_response(readView(includeEligibility=True) if resource == "templates" else readView()).get_json()
         if resource == "accounts":
             for account in result:
@@ -2204,7 +2547,7 @@ def runApplication(app):
     logging.info("Schema version: %s", schemaVersion)
     logging.info("Waitress server host: %s; port: %s", listenAddress, serverPort)
     try:
-        connection = connectDatabase(app.config["DATABASE_PATH"])
+        connection = connectDatabase(app.config["DATABASE_PATH"], dailyBackups=True)
         connection.configuration = app.config["PLATFORM_CONFIGURATION"]
         connection.operationalLogs = app.config["OPERATIONAL_LOGS"]
         try:
@@ -2229,6 +2572,15 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--version"]:
         print(applicationVersion)
         sys.exit(0)
+    if sys.argv[1:] == ["--normalize-26.12-schema"]:
+        if not databasePath.is_file():
+            sys.exit("The configured database file does not exist.")
+        try:
+            initializeDatabase(databasePath, allowUnpublishedVersion33=True)
+        except (RuntimeError, sqlite3.Error, OSError) as error:
+            sys.exit(str(error))
+        print(f"Database verified at schema {schemaVersion}.")
+        sys.exit(0)
     try:
         app = createApp(clearSavedSessions=not sys.argv[1:])
     except ConfigurationError as error:
@@ -2237,5 +2589,5 @@ if __name__ == "__main__":
         manageUsers(app.config["DATABASE_PATH"], app.config["PLATFORM_CONFIGURATION"], app.config["OPERATIONAL_LOGS"])
         sys.exit(0)
     if sys.argv[1:]:
-        sys.exit("Usage: app.py [manage-users | --version]")
+        sys.exit("Usage: app.py [manage-users | --version | --normalize-26.12-schema]")
     runApplication(app)

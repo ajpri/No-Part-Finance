@@ -121,7 +121,7 @@ const body=new Element("tbody");
 const document={createElement:tag=>new Element(tag),querySelector:selector=>{assert.equal(selector,"#simulatorRows");return body;}};
 function select(rows,placeholder,value){const control=new Element("select");control.value=String(value??"");return control;}
 let previews=0;
-const context={accounts,document,simulatorDirtyRows:new Set(),simulatorSelect:select,simulatorAccountSelect:select,dollars:()=>"$5.00",pendingDecisionBusy:false,previewPendingRow:()=>previews++};
+const context={accounts,document,attachDescriptionTypeAhead:()=>{},simulatorDirtyRows:new Set(),simulatorSelect:select,simulatorAccountSelect:select,dollars:()=>"$5.00",pendingDecisionBusy:false,previewPendingRow:()=>previews++};
 vm.createContext(context);
 vm.runInContext(source.slice(source.indexOf("function appendSimulatorRow("),source.indexOf("function recordSimulatorRow(")),context);
 const cash=accounts.find(account=>account.accountClass==="cash"),card=accounts.find(account=>account.accountClass==="credit");

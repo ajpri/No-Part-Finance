@@ -53,7 +53,7 @@ def targetSummary(connection, kind, targetId):
         raise ValidationError("Ledger does not exist")
     owner = connection.execute("SELECT u.username FROM users u JOIN ledgerAccess a ON a.userId = u.id WHERE a.ledgerId = ? AND a.role = 'owner'", (targetId,)).fetchone()
     counts = []
-    for table in ("transactions", "accounts", "pendingSubmissions", "simulatorPlans", "auditEvents", "ledgerAccess"):
+    for table in ("transactions", "accounts", "pendingSubmissions", "simulatorPlans", "savingsGoals", "auditEvents", "ledgerAccess"):
         counts.append(f"{table}: {connection.execute(f'SELECT COUNT(*) FROM {table} WHERE ledgerId = ?', (targetId,)).fetchone()[0]}")
     return f"Ledger {ledger[0]} (ID {targetId}), Owner: {owner[0] if owner else 'None'}. Permanently delete ALL ledger contents and audit history. " + ", ".join(counts) + ". Users and other ledgers remain."
 
@@ -65,7 +65,7 @@ def deleteLedger(connection, ledgerId):
     guards = connection.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('auditEventsNoDELETE', 'preserveOwnerMembership')").fetchall()
     for guard in guards:
         connection.execute(f'DROP TRIGGER "{guard["name"]}"')
-    for table in ("pushSubscriptions", "sharingInvitations", "simulatorRows", "simulatorPlans", "pendingSubmissions", "sinkingFundPlans", "flexibleCategoryBudgets", "expectedIncomePlans", "plannedCreditPayments", "transactionTemplates", "transactions", "applicationSettings", "integrationSecrets"):
+    for table in ("pushSubscriptions", "sharingInvitations", "savingsGoals", "simulatorRows", "simulatorPlans", "pendingSubmissions", "sinkingFundPlans", "flexibleCategoryBudgets", "expectedIncomePlans", "plannedCreditPayments", "transactionTemplates", "transactions", "applicationSettings", "integrationSecrets"):
         connection.execute(f"DELETE FROM {table} WHERE ledgerId = ?", (ledgerId,))
     connection.execute("DELETE FROM categories WHERE ledgerId = ? AND parentCategoryId IS NOT NULL", (ledgerId,))
     connection.execute("DELETE FROM categories WHERE ledgerId = ?", (ledgerId,))
@@ -83,11 +83,13 @@ def deleteUser(connection, userId):
     recordUserChange(connection, userId, "delete", before, {"id": userId, "username": "Deleted user", "loginEnabled": False})
     connection.execute("DELETE FROM ledgerAccess WHERE userId = ?", (userId,))
     connection.execute("DELETE FROM pushSubscriptions WHERE userId = ?", (userId,))
+    connection.execute("DELETE FROM deviceLabels WHERE userId = ?", (userId,))
     connection.execute("DELETE FROM recoveryEligibility WHERE userId = ?", (userId,))
     connection.execute("DELETE FROM passwordRecoveryLinks WHERE userId = ?", (userId,))
     for table in ("verificationChallenges", "verificationState", "verificationSendAttempts"):
         connection.execute(f"DELETE FROM {table} WHERE userId = ?", (userId,))
     connection.execute("UPDATE sharingInvitations SET status = 'Cancelled' WHERE recipientUserId = ? AND status = 'Pending'", (userId,))
+    connection.execute("UPDATE ownershipTransfers SET status = 'Cancelled' WHERE recipientUserId = ? AND status = 'Pending'", (userId,))
     connection.execute("""UPDATE users SET deleted = 1, username = 'Deleted user', usernameKey = ?, passwordHash = '',
         firstName = '', lastName = '', enabled = 0, passwordSetupRequired = 1, authVersion = authVersion + 1,
         lastLoginAt = NULL, registrationCreatedAt = NULL, registrationExpiresAt = NULL,
@@ -98,7 +100,7 @@ def deleteUser(connection, userId):
 def deleteTarget(databasePath, kind, targetId, confirmation, backupsDirectory=None):
     if confirmation != str(targetId):
         raise ValidationError("Deletion cancelled: target ID did not match")
-    connection = connectDatabase(databasePath)
+    connection = connectDatabase(databasePath, dailyBackups=True)
     previousContext = connection.ledgerId
     try:
         with connection:

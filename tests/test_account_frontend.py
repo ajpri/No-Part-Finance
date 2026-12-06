@@ -124,7 +124,7 @@ class SessionsFrontendTests(unittest.TestCase):
 
     def testSessionTableAndRevocation(self):
         source = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        functions = "function accountSessionTime" + source.split("function accountSessionTime", 1)[1].split("let accountNotificationsRequestSequence", 1)[0]
+        functions = "const deviceLabelStatusTimers" + source.split("const deviceLabelStatusTimers", 1)[1].split("let accountNotificationsRequestSequence", 1)[0]
         self.javascript(functions, r'''
 const assert=require("node:assert/strict");
 let confirmationAccepted=true;const confirmations=[];function confirm(message){confirmations.push(message);return confirmationAccepted;}
@@ -171,7 +171,7 @@ async function check(){
 
     def testBackgroundOptionIsExplicitAndDoesNotLeak(self):
         source = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        function = "async function api" + source.split("async function api", 1)[1].split("function ", 1)[0]
+        function = "async function api" + source.split("async function api", 1)[1].split("\n}\n", 1)[0] + "\n}"
         self.javascript(function, r'''
 const assert=require("node:assert/strict");
 let confirmationAccepted=true;const confirmations=[];function confirm(message){confirmations.push(message);return confirmationAccepted;}
@@ -195,7 +195,8 @@ class NotificationFrontendTests(unittest.TestCase):
         if not nodePath:
             self.skipTest("Set NODE_BINARY for browser-handler tests")
         source = Path("app.js").read_text()
-        functions = "let accountNotificationsRequestSequence" + source.split("let accountNotificationsRequestSequence", 1)[1].split("async function loadMyAccount", 1)[0]
+        functions = "const deviceLabelStatusTimers" + source.split("const deviceLabelStatusTimers", 1)[1].split("function accountSessionTime", 1)[0]
+        functions += "let accountNotificationsRequestSequence" + source.split("let accountNotificationsRequestSequence", 1)[1].split("async function loadMyAccount", 1)[0]
         harness = r'''
 const assert=require("node:assert/strict");
 let confirmationAccepted=true;const confirmations=[];function confirm(message){confirmations.push(message);return confirmationAccepted;}
@@ -204,6 +205,7 @@ const timers=new Map();let timerId=0;
 function setTimeout(callback,delay){timers.set(++timerId,{callback,delay});return timerId;}
 function clearTimeout(id){timers.delete(id);}
 async function refreshPushSettings(){pushRefreshes++;}
+async function loadAccountSessions(){}
 const rows=[];
 function element(){return {textContent:"",disabled:false,isConnected:true,children:[],dataset:{},append(...children){this.children.push(...children);},reset(){this.resetCount=(this.resetCount||0)+1;},close(){this.closed=true;},addEventListener(name,callback){this[name]=callback;}};}
 const controls={"#accountNotificationRows":{replaceChildren(){rows.length=0;},insertRow(){const row={cells:[],insertCell(){const cell=element();this.cells.push(cell);return cell;}};rows.push(row);return row;}}};
@@ -235,25 +237,25 @@ async function check(){
  nextError=new Error("Removal failed");await disableAccountNotifications({id:"safe-id"},button);
  assert.equal(controls["#accountNotificationsError"].textContent,"Removal failed");assert.equal(button.disabled,false);
  nextError=null;
- const form=controls["#notificationLabelForm"]=element();form.error=element();form.button=element();form.querySelector=(selector)=>selector===".formError"?form.error:form.button;
+ const form=controls["#deviceLabelForm"]=element();form.error=element();form.button=element();form.querySelector=(selector)=>selector===".formError"?form.error:form.button;
  openDialog=(dialog,selected)=>{selected.error.textContent="";dialog.closed=false;};
  showFormError=(selected,error)=>{selected.error.textContent=error.message;};
- openNotificationLabelDialog({id:7,label:"My tablet"});
- assert.equal(controls["#notificationDeviceLabel"].value,"My tablet");
- nextError=new Error("Label rejected");await saveNotificationLabel({preventDefault(){},currentTarget:form});
- assert.equal(form.error.textContent,"Label rejected");assert.equal(controls["#notificationLabelDialog"].closed,false);
- assert.equal(controls["#notificationDeviceLabel"].value,"My tablet");
- nextError=null;await saveNotificationLabel({preventDefault(){},currentTarget:form});
- assert.equal(controls["#notificationLabelDialog"].closed,true);assert.equal(form.button.disabled,false);
+ openDeviceLabelDialog({id:7,label:"My tablet"},"notifications");
+ assert.equal(controls["#deviceLabel"].value,"My tablet");
+ nextError=new Error("Label rejected");await saveAccountDeviceLabel({preventDefault(){},currentTarget:form});
+ assert.equal(form.error.textContent,"Label rejected");assert.equal(controls["#deviceLabelDialog"].closed,false);
+ assert.equal(controls["#deviceLabel"].value,"My tablet");
+ nextError=null;await saveAccountDeviceLabel({preventDefault(){},currentTarget:form});
+ assert.equal(controls["#deviceLabelDialog"].closed,true);assert.equal(form.button.disabled,false);
  assert.equal(controls["#accountNotificationsStatus"].textContent,"Device label saved.");
- const firstTimer=notificationLabelStatusTimer;assert.equal(timers.get(firstTimer).delay,5000);
- await saveNotificationLabel({preventDefault(){},currentTarget:form});
+ const firstTimer=deviceLabelStatusTimers.notifications;assert.equal(timers.get(firstTimer).delay,5000);
+ await saveAccountDeviceLabel({preventDefault(){},currentTarget:form});
  assert.equal(timers.has(firstTimer),false);assert.equal(timers.size,1);
- timers.get(notificationLabelStatusTimer).callback();assert.equal(controls["#accountNotificationsStatus"].textContent,"");
- await saveNotificationLabel({preventDefault(){},currentTarget:form});
+ timers.get(deviceLabelStatusTimers.notifications).callback();assert.equal(controls["#accountNotificationsStatus"].textContent,"");
+ await saveAccountDeviceLabel({preventDefault(){},currentTarget:form});
  controls["#accountNotificationsStatus"].textContent="Notifications disabled.";
  controls["#accountNotificationsError"].textContent="Keep this error";
- timers.get(notificationLabelStatusTimer).callback();
+ timers.get(deviceLabelStatusTimers.notifications).callback();
  assert.equal(controls["#accountNotificationsStatus"].textContent,"Notifications disabled.");
  assert.equal(controls["#accountNotificationsError"].textContent,"Keep this error");
  enrollments=[{client:"Old browser",sessionStatus:"no-active-session"},{client:"Legacy browser",sessionStatus:"unknown"},{client:"Invalid status",sessionStatus:"<script>"},{client:"Current browser",sessionStatus:"no-active-session",current:true}];
@@ -354,8 +356,8 @@ async function check(){
 class RecoveryFrontendTests(unittest.TestCase):
     def render(self, mode, recoveryEnabled=True, fields=None, message=""):
         application = Flask(__name__)
-        with application.app_context():
-            return render_template_string(Path("index.html").read_text(), mode=mode, title="Recovery test", csrfToken="synthetic-csrf", registrationEnabled=False, recoveryEnabled=recoveryEnabled, version="26.11.30", fields=fields or {}, message=message)
+        with application.test_request_context("/sign-in"):
+            return render_template_string(Path("index.html").read_text(), mode=mode, title="Recovery test", csrfToken="synthetic-csrf", registrationEnabled=False, recoveryEnabled=recoveryEnabled, version="26.12", fields=fields or {}, message=message)
 
     def testAllAuthenticationModesExcludeApplicationContent(self):
         for mode in ("signIn", "register", "profile", "verify", "welcome", "forgotPassword", "resetPassword", "recoveryComplete", "unconfigured"):
@@ -363,7 +365,7 @@ class RecoveryFrontendTests(unittest.TestCase):
                 html = self.render(mode, message="<script>unsafe message</script>")
                 self.assertIn('src="/authentication.js"', html)
                 self.assertIn('class="signIn"', html)
-                self.assertIn("No Part Finance 26.11.30", html)
+                self.assertIn("No Part Finance 26.12", html)
                 self.assertNotIn('src="/app.js', html)
                 self.assertNotIn('id="dashboardPage"', html)
                 self.assertNotIn("<script>unsafe message</script>", html)

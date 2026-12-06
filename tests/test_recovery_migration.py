@@ -76,10 +76,10 @@ class RecoveryMigrationTests(unittest.TestCase):
         connection = ledger.connectDatabase(self.path)
         try:
             self.assertEqual([(self.owner, "verified@example.test", "email-code")], [tuple(row) for row in connection.execute("SELECT * FROM recoveryEligibility")])
-            self.assertIntegrity(connection, 31)
+            self.assertIntegrity(connection, 32)
         finally:
             connection.close()
-        backups = list((self.root / "backups").glob("pre-migration-v30-to-v31-*.db"))
+        backups = list((self.root / "backups").glob("pre-migration-v30-to-v32-*.db"))
         self.assertEqual(1, len(backups))
         self.assertEqual(before, self.snapshot(backups[0]))
         with sqlite3.connect(backups[0]) as backup:
@@ -104,7 +104,7 @@ class RecoveryMigrationTests(unittest.TestCase):
             self.assertIntegrity(connection, 30)
             for table in (*recoveryTables, "incompleteRecoveryMigration"):
                 self.assertIsNone(connection.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone())
-        backups = list((self.root / "backups").glob("pre-migration-v30-to-v31-*.db"))
+        backups = list((self.root / "backups").glob("pre-migration-v30-to-v32-*.db"))
         self.assertEqual(1, len(backups))
         self.assertEqual(before, self.snapshot(backups[0]))
 
@@ -141,7 +141,7 @@ class RecoveryMigrationTests(unittest.TestCase):
             self.assertEqual(sourceHash, hashlib.sha256(self.path.read_bytes()).digest())
             self.assertEqual(before, self.snapshot())
             with sqlite3.connect(destination) as exported:
-                self.assertIntegrity(exported, 31)
+                self.assertIntegrity(exported, 32)
                 for table in recoveryTables:
                     self.assertEqual(0, exported.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
                 self.assertEqual(before["transactions"], exported.execute("SELECT * FROM transactions ORDER BY rowid").fetchall())
@@ -168,7 +168,7 @@ class RecoveryMigrationTests(unittest.TestCase):
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM passwordRecoveryLinks WHERE userId = ?", (self.owner,)).fetchone()[0])
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM pushSubscriptions WHERE userId = ?", (self.owner,)).fetchone()[0])
             self.assertEqual((1, "Deleted user"), tuple(connection.execute("SELECT deleted, username FROM users WHERE id = ?", (target,)).fetchone()))
-            self.assertIntegrity(connection, 31)
+            self.assertIntegrity(connection, 32)
         finally:
             connection.close()
         after = self.snapshot()
@@ -177,4 +177,4 @@ class RecoveryMigrationTests(unittest.TestCase):
         self.assertTrue(all(row in after["auditEvents"] for row in before["auditEvents"]))
         self.assertEqual(before, self.snapshot(backupPath))
         with sqlite3.connect(backupPath) as backup:
-            self.assertIntegrity(backup, 31)
+            self.assertIntegrity(backup, 32)

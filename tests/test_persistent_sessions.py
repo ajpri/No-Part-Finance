@@ -57,6 +57,21 @@ class PersistentSessionTests(SessionFixture, unittest.TestCase):
             self.assertEqual(401, restored.get("/api/session").status_code)
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
 
+    def testDeviceLabelSurvivesRestartWithSavedLoginAndKeepsSessionExpiry(self):
+        current = self.login()
+        row = self.sessions(current)[0]
+        expiresAt = current.get("/api/session").get_json()["expiresAt"]
+        endpoint = "/api/account/sessions/label"
+        self.assertEqual(200, current.post(endpoint, json={"id": row["id"], "label": "Office browser"}).status_code)
+        resumed = self.restoredClient(current)
+        saved = self.sessions(resumed)[0]
+        self.assertEqual((row["id"], "Office browser"), (saved["id"], saved["label"]))
+        self.assertEqual(expiresAt, resumed.get("/api/session").get_json()["expiresAt"])
+        remote = self.login()
+        remoteId = self.sessions(remote)[0]["id"]
+        self.assertEqual(200, resumed.post("/api/account/sessions/logout", json={"id": remoteId}).status_code)
+        self.assertEqual(400, resumed.post(endpoint, json={"id": remoteId, "label": "Inactive"}).status_code)
+
     def testDisablingAndReenablingDoesNotResurrectSavedSessions(self):
         current = self.login()
         self.assertEqual(1, self.connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
@@ -291,7 +306,7 @@ class PersistentSessionTests(SessionFixture, unittest.TestCase):
                 ledger.initializeDatabase(path)
             with sqlite3.connect(path) as connection:
                 before = "\n".join(connection.iterdump())
-            previousBackups = set((path.parent / "backups").glob("pre-migration-v30-to-v31-*.db"))
+            previousBackups = set((path.parent / "backups").glob("pre-migration-v30-to-v32-*.db"))
             originalMigration = ledger.migrateBrowserSessions
 
             def partialUpgrade(connection):
@@ -306,11 +321,11 @@ class PersistentSessionTests(SessionFixture, unittest.TestCase):
             else:
                 ledger.initializeDatabase(path)
                 with sqlite3.connect(path) as connection:
-                    self.assertEqual(31, connection.execute("PRAGMA user_version").fetchone()[0])
+                    self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
                     self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
                     self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
                     self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
-            backups = set((path.parent / "backups").glob("pre-migration-v30-to-v31-*.db")) - previousBackups
+            backups = set((path.parent / "backups").glob("pre-migration-v30-to-v32-*.db")) - previousBackups
             self.assertEqual(1, len(backups))
             with sqlite3.connect(backups.pop()) as connection:
                 self.assertEqual(before, "\n".join(connection.iterdump()))
@@ -318,12 +333,13 @@ class PersistentSessionTests(SessionFixture, unittest.TestCase):
     def testEarlierRecoveryBackupGainsSessionsWithVerifiedRollback(self):
         for fail in (False, True):
             path = self.path.parent / ("earlier31-failure.db" if fail else "earlier31-success.db")
-            ledger.initializeDatabase(path)
+            with patch.object(ledger, "schemaVersion", 31):
+                ledger.initializeDatabase(path)
             with sqlite3.connect(path) as connection:
                 connection.execute("DROP TRIGGER invalidateBrowserSessions")
                 connection.execute("DROP TABLE browserSessions")
                 before = "\n".join(connection.iterdump())
-            previousBackups = set((path.parent / "backups").glob("pre-migration-v31-to-v31-*.db"))
+            previousBackups = set((path.parent / "backups").glob("pre-migration-v31-to-v32-*.db"))
             originalMigration = ledger.migrateBrowserSessions
 
             def partialUpgrade(connection):
@@ -339,11 +355,11 @@ class PersistentSessionTests(SessionFixture, unittest.TestCase):
             else:
                 ledger.initializeDatabase(path)
                 with sqlite3.connect(path) as connection:
-                    self.assertEqual(31, connection.execute("PRAGMA user_version").fetchone()[0])
+                    self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
                     self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
                     self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
                 ledger.initializeDatabase(path)
-            backups = set((path.parent / "backups").glob("pre-migration-v31-to-v31-*.db")) - previousBackups
+            backups = set((path.parent / "backups").glob("pre-migration-v31-to-v32-*.db")) - previousBackups
             self.assertEqual(1, len(backups))
             with sqlite3.connect(backups.pop()) as connection:
                 self.assertEqual(before, "\n".join(connection.iterdump()))

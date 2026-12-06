@@ -130,7 +130,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
     def testDocumentedRequestsVersionAndOwnerOnlyContract(self):
         from packageApplication import applicationVersion
         contract = self.owner.get("/openapi.json").get_json()
-        self.assertEqual("26.11.30", applicationVersion)
+        self.assertEqual("26.12", applicationVersion)
         self.assertEqual(applicationVersion, contract["info"]["version"])
         body = contract["paths"]["/api/integration/submissions"]["post"]["requestBody"]["content"]["application/json"]
         shapes = body["schema"]["oneOf"]
@@ -439,12 +439,12 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
                 self.assertEqual(0, connection.execute("SELECT SUM(pinnedForSelection) FROM accounts").fetchone()[0])
                 self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-                self.assertEqual(31, connection.execute("PRAGMA user_version").fetchone()[0])
+                self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
                 created = ledger.createTransaction(connection, cashId, "2026-10-02", "New event", categoryId, "1.00")
                 self.assertGreater(created, 42)
             finally:
                 connection.close()
-            backups = list((Path(directory) / "backups").glob("pre-migration-v20-to-v31-*.db"))
+            backups = list((Path(directory) / "backups").glob("pre-migration-v20-to-v32-*.db"))
             self.assertEqual(1, len(backups))
             backup = sqlite3.connect(backups[0])
             try:
@@ -810,7 +810,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
     def testIntegrationPendingPublishedContractAndExamples(self):
         from packageApplication import applicationVersion
         contract = self.owner.get("/openapi.json").get_json()
-        self.assertEqual("26.11.30", applicationVersion)
+        self.assertEqual("26.12", applicationVersion)
         self.assertEqual(applicationVersion, contract["info"]["version"])
         pending = contract["paths"]["/api/integration/pending"]["get"]
         update = contract["paths"]["/api/integration/submissions/{proposalId}"]["put"]
@@ -890,7 +890,7 @@ class PendingArrivalTests(PwaFixture, unittest.TestCase):
 const assert = require("node:assert/strict");
 let dashboardRequestId=0, dashboardCurrentDate=null, lastDashboard=null, lastDashboardQuery=null, cachedBalanceSnapshot=null, offlineMode=false;
 let browserSession={ledgerId:"one"};
-const controls={"#dashboardPeriod":{value:"thisMonth"},"#dashboardStartDate":{value:""},"#dashboardEndDate":{value:""},"#dashboardRefreshMessage":{},"#dashboardRefreshRetry":{}};
+const controls={"#dashboardPeriod":{value:"thisMonth"},"#dashboardStartDate":{value:""},"#dashboardEndDate":{value:""},"#dashboardRefreshMessage":{classList:{toggle(){}}},"#dashboardRefreshRetry":{}};
 const document={body:{dataset:{}},querySelector:(key)=>controls[key]};
 const requests=[]; function api(){return new Promise((resolve,reject)=>requests.push({resolve,reject}));}
 async function cacheDashboard(){}
@@ -924,6 +924,7 @@ const OfflineFinance={policy:{pwaOfflineEnabled:true,pushNotificationsEnabled:tr
 const controls={"#dashboardRefreshMessage":{},"#dashboardRefreshRetry":{}};
 const document={visibilityState:"hidden",querySelector:(key)=>controls[key]};
 async function api(path, options){backgroundRequests.push(options.background);return {currentDate:"2026-11-01"};}
+async function checkOwnershipTransfers(){}
 async function refreshPendingCount(){counts++;}
 async function loadDashboard(background){backgroundRequests.push(background);refreshes++;dashboardCurrentDate="2026-11-01";}
 async function initializeDashboardPeriods(background){backgroundRequests.push(background);periods++;}

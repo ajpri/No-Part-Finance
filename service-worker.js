@@ -49,7 +49,7 @@ self.addEventListener("fetch", (event) => {
   if (!offlineEnabled) return;
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== self.location.origin || url.pathname.startsWith("/api/")) return;
-  const navigation = event.request.mode === "navigate" && ["/", "/new", "/transactions", "/settings", "/pending", "/budget", "/simulator"].includes(url.pathname);
+  const navigation = event.request.mode === "navigate" && ["/", "/new-transaction", "/new-transfer", "/transactions", "/settings", "/pending", "/budget", "/simulator"].includes(url.pathname);
   const shellAsset = shellFiles.includes(url.pathname + url.search);
   if (!navigation && !shellAsset) return;
   event.respondWith((async () => {

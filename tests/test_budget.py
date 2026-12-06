@@ -11,6 +11,101 @@ from tests.test_support import createScenarioCategories
 import database
 from tests.test_support import connectFixtureDatabase as connectDatabase
 
+
+class BudgetInlineTemplateTests(unittest.TestCase):
+    def setUp(self):
+        initializeTestDatabase(self, "inline-budget.db")
+        self.cash = createAccount(self.connection, "Checking", "cash")
+        self.expense = createCategory(self.connection, "Bills")
+        self.income = createCategory(self.connection, "Refund", reportingRole="income")
+
+    def draft(self, **changes):
+        return {"name": "Insurance preset", "description": "Insurance bill", "categoryId": self.expense,
+                "accountId": self.cash, "amount": "120.00", **changes}
+
+    def template(self, templateId):
+        return self.connection.execute("SELECT * FROM scopedtransactionTemplates WHERE id = ?", (templateId,)).fetchone()
+
+    def testNewTemplateAndItsPlanShareOneSaveAndAuditOperation(self):
+        planId = createSinkingFundPlan(self.connection, "", "monthly", "2026-12-20", templateDraft=self.draft())
+        plan, = sinkingFundSummary(self.connection, today=date(2026, 12, 6))["plans"]
+        template = self.template(plan["templateId"])
+        self.assertEqual((planId, "Insurance preset", self.cash, 12000), (
+            plan["id"], template["name"], template["accountId"], plan["enteredAmountCents"]))
+        actions = self.connection.execute("""SELECT recordType, operationId FROM auditEvents
+            WHERE recordType IN ('transactionTemplates', 'sinkingFundPlans') ORDER BY id""").fetchall()
+        self.assertEqual(["transactionTemplates", "sinkingFundPlans"], [row["recordType"] for row in actions])
+        self.assertTrue(actions[0]["operationId"])
+        self.assertEqual(actions[0]["operationId"], actions[1]["operationId"])
+        self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+
+        updateTemplate(self.connection, template["id"], template["name"], self.cash, template["description"],
+                       self.expense, "120", prefillAmount=False)
+        draft = self.draft(amount="135.01", linkedTemplateId=template["id"],
+                           editVersion=database.budgetTemplateEditVersion(self.template(template["id"])))
+        database.updateSinkingFundPlan(self.connection, planId, template["id"], "monthly", "2026-12-31", templateDraft=draft)
+        plan, = sinkingFundSummary(self.connection, today=date(2026, 12, 6))["plans"]
+        self.assertEqual(("2026-12-31", 13501), (plan["expectedDate"], plan["enteredAmountCents"]))
+        template = self.template(template["id"])
+        self.assertEqual((0, 1), (template["prefillAmount"], template["active"]))
+        with self.assertRaisesRegex(database.SubmissionConflict, "template changed"):
+            database.updateSinkingFundPlan(self.connection, planId, template["id"], "monthly", "2027-01-01",
+                                          templateDraft=draft)
+
+    def testInlinePrefillSettingIsSharedAndKeepsTheBudgetAmount(self):
+        planId = createSinkingFundPlan(self.connection, "", "monthly", "2026-12-20",
+                                       templateDraft=self.draft(prefillAmount=False))
+        templateId = self.connection.execute("SELECT templateId FROM sinkingFundPlans WHERE id = ?", (planId,)).fetchone()[0]
+        self.assertEqual(0, self.template(templateId)["prefillAmount"])
+        details = self.draft(prefillAmount=True, linkedTemplateId=templateId,
+                             editVersion=database.budgetTemplateEditVersion(self.template(templateId)))
+        database.updateSinkingFundPlan(self.connection, planId, templateId, "monthly", "2026-12-20", templateDraft=details)
+        self.assertEqual(1, self.template(templateId)["prefillAmount"])
+        self.assertEqual(12000, sinkingFundSummary(self.connection)["totalMonthlyRecurringCents"])
+        details.update(prefillAmount="false", editVersion=database.budgetTemplateEditVersion(self.template(templateId)))
+        with self.assertRaisesRegex(ValidationError, "must be Boolean"):
+            database.updateSinkingFundPlan(self.connection, planId, templateId, "monthly", "2026-12-20", templateDraft=details)
+        self.assertEqual(1, self.template(templateId)["prefillAmount"])
+
+    def testInvalidPlanRollsBackTemplateAndAudit(self):
+        import sqlite3
+
+        with self.connection:
+            self.connection.execute("""CREATE TRIGGER rejectInlinePlan BEFORE INSERT ON sinkingFundPlans
+                BEGIN SELECT RAISE(ABORT, 'synthetic plan failure'); END""")
+        before = list(self.connection.iterdump())
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "synthetic plan failure"):
+            createSinkingFundPlan(self.connection, "", "monthly", "2026-12-20", templateDraft=self.draft())
+        self.assertEqual(before, list(self.connection.iterdump()))
+
+        templateId = createTemplate(self.connection, "Existing", self.cash, "Existing bill", self.expense, "75")
+        draft = self.draft(editVersion=database.budgetTemplateEditVersion(self.template(templateId)))
+        before = list(self.connection.iterdump())
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "synthetic plan failure"):
+            createSinkingFundPlan(self.connection, templateId, "monthly", "2026-12-20", templateDraft=draft)
+        self.assertEqual(before, list(self.connection.iterdump()))
+
+    def testInlineIncomeValidationAndChangedPlanLink(self):
+        before = list(self.connection.iterdump())
+        with self.assertRaisesRegex(ValidationError, "complete active Income template"):
+            createExpectedIncomePlan(self.connection, "", "2026-12-20", templateDraft=self.draft())
+        self.assertEqual(before, list(self.connection.iterdump()))
+
+        draft = self.draft(name="Expense reimbursement", amount="85.55", categoryId=self.income, accountId="")
+        planId = createExpectedIncomePlan(self.connection, "", "2026-12-20", templateDraft=draft)
+        summary = sinkingFundSummary(self.connection, today=date(2026, 12, 6))
+        plan, = summary["expectedIncomePlans"]
+        self.assertEqual((planId, None, 8555, -8555), (
+            plan["id"], plan["accountId"], summary["totalExpectedIncomeCents"], summary["monthlyRequirementCents"]))
+        original = plan["templateId"]
+        replacement = createTemplate(self.connection, "New source", self.cash, "Other reimbursement", self.income, "105")
+        database.updateExpectedIncomePlan(self.connection, planId, replacement, "2026-12-21")
+        draft.update(editVersion=database.budgetTemplateEditVersion(self.template(original)), linkedTemplateId=original)
+        before = list(self.connection.iterdump())
+        with self.assertRaisesRegex(database.SubmissionConflict, "Budget item changed"):
+            database.updateExpectedIncomePlan(self.connection, planId, original, "2026-12-22", templateDraft=draft)
+        self.assertEqual(before, list(self.connection.iterdump()))
+
 class BudgetPhaseOneTests(unittest.TestCase):
     def setUp(self):
         initializeTestDatabase(self, "budget.db")
@@ -18,7 +113,7 @@ class BudgetPhaseOneTests(unittest.TestCase):
         self.accountId = createAccount(self.connection, "Checking", "cash")
         self.templateId = createTemplate(
             self.connection, "Insurance", self.accountId, "Insurance bill",
-            self.categoryIds["Wants"], "1200.00", 1,
+            self.categoryIds["Wants"], "1200.00",
         )
 
     def testPlanningTemplateCompletenessRetainsRoleRulesAndErrors(self):
@@ -69,7 +164,7 @@ class BudgetPhaseOneTests(unittest.TestCase):
         createSinkingFundPlan(self.connection, self.templateId, "quarterly", "2026-10-01")
         yearlyTemplateId = createTemplate(
             self.connection, "Registration", self.accountId, "Registration",
-            self.categoryIds["Wants"], "100.01", 2,
+            self.categoryIds["Wants"], "100.01",
         )
         createSinkingFundPlan(self.connection, yearlyTemplateId, "yearly", "2027-02-28")
         summary = sinkingFundSummary(self.connection, today=date(2026, 8, 23))
@@ -112,20 +207,20 @@ class BudgetPhaseOneTests(unittest.TestCase):
         earlierAccountId = createAccount(self.connection, "Earlier", "cash", displayOrder=-1)
         earlierTemplateId = createTemplate(
             self.connection, "Child expense", earlierAccountId, "Child expense",
-            self.categoryIds["Recurring Needs"], "25.00", 2,
+            self.categoryIds["Recurring Needs"], "25.00",
         )
         unassignedTemplateId = createTemplate(
             self.connection, "Unassigned expense", None, "Unassigned expense",
-            self.categoryIds["Wants"], "10.00", 3,
+            self.categoryIds["Wants"], "10.00",
         )
         creditAccountId = createAccount(self.connection, "Card", "credit", "Credit Card", displayOrder=5)
         creditTemplateId = createTemplate(
             self.connection, "Card expense", creditAccountId, "Card expense",
-            self.categoryIds["Wants"], "5.00", 4,
+            self.categoryIds["Wants"], "5.00",
         )
         inactiveTemplateId = createTemplate(
             self.connection, "Inactive expense", self.accountId, "Inactive expense",
-            self.categoryIds["Wants"], "99.00", 4,
+            self.categoryIds["Wants"], "99.00",
         )
         createSinkingFundPlan(self.connection, self.templateId, "monthly", "2026-08-01")
         createSinkingFundPlan(self.connection, earlierTemplateId, "monthly", "2026-08-02")
@@ -163,13 +258,13 @@ class BudgetPhaseOneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "active Sinking Fund plan"):
             deleteTemplate(self.connection, self.templateId)
         with self.assertRaisesRegex(ValidationError, "active Sinking Fund plan"):
-            updateTemplate(self.connection, self.templateId, "Insurance", None, None, None, None, 1, True)
+            updateTemplate(self.connection, self.templateId, "Insurance", None, None, None, None)
 
     def testEligibleTemplateMayOmitPaymentAccount(self):
         setPaychecksPerYear(self.connection, "26")
         templateId = createTemplate(
             self.connection, "Account chosen later", None, "Annual fee",
-            self.categoryIds["Wants"], "75.00", 2,
+            self.categoryIds["Wants"], "75.00",
         )
         createSinkingFundPlan(self.connection, templateId, "yearly", "2027-08-01")
         plan = sinkingFundSummary(self.connection, today=date(2026, 8, 23))["plans"][0]

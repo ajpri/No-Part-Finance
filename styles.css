@@ -27,6 +27,7 @@ body { background: var(--background); color: var(--text); margin: 0; } header { 
 .rowSummary div { display: grid; grid-template-columns: minmax(7rem, auto) 1fr; gap: .5rem; }
 .rowSummary dt { font-weight: 700; }
 .rowSummary dd { margin: 0; }
+#transactionFiltersBar { display: none; }
 .descriptionFilter { flex: 1 1 14rem; }
 .moneyInput { align-items: stretch; display: flex; }
 .moneyInputPrefix { align-items: center; background: var(--surface); border: 1px solid var(--input-border); border-right: 0; box-sizing: border-box; display: flex; min-height: 2rem; padding: .25rem .4rem; }
@@ -56,6 +57,7 @@ button, input, select { font: inherit; } button { appearance: none; background: 
 .summaryTable dl div:last-child { border-right: 1px solid var(--border); }
 .summaryTable dt { color: var(--muted); font-size: .85rem; }
 .summaryTable dd { font-weight: 600; margin: .2rem 0 0; }
+#dashboardSpendingToggle { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
 .transactionSummary dl { grid-template-columns: repeat(3, minmax(8rem, 1fr)); }
 .pendingSummary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .pendingSummary dd { overflow-wrap: anywhere; }
@@ -97,12 +99,36 @@ button, input, select { font: inherit; } button { appearance: none; background: 
 #bulkEntryTable input, #bulkEntryTable select { width: 100%; }
 #bulkEntryTable tr.bulkHangingRow td { background: var(--surface); border-bottom-style: dashed; }
 dialog { background: var(--background); border: 1px solid var(--input-border); color: var(--text); border-radius: 3px; max-width: 30rem; width: calc(100% - 2rem); } dialog::backdrop { background: rgb(0 0 0 / 35%); } dialog form, dialog > div { display: grid; gap: .75rem; } dialog h2, dialog h3, dialog blockquote, dialog p { margin: 0; } fieldset { border: 1px solid var(--border); display: grid; gap: .75rem; } .dialogActions { display: flex; gap: .5rem; justify-content: flex-end; } .formError { color: #b3261e; min-height: 1.2em; margin: 0; } .formHint { color: var(--muted); font-size: .9rem; margin: 0; }
+.transactionActionToggle { min-width: 2.4rem; font-size: 1.15em; line-height: 1.2; }
+.transactionActionsPanel { position: fixed; z-index: 21; box-sizing: border-box; width: max-content; max-width: calc(100vw - 16px); overflow: auto; background: var(--background); border: 1px solid var(--input-border); }
+.transactionActionsPanel button { display: block; width: 100%; margin: 0; border: 0; border-radius: 0; padding: .45rem .65rem; text-align: left; }
+.transactionActionsPanel button:not(.destructiveButton) { background: transparent; }
+.transactionActionsPanel button:not(.destructiveButton):is(:hover, :focus-visible) { background: var(--surface); }
+.transactionActionsPanel button.destructiveButton:is(:hover, :focus-visible) { background: #8c1d18; }
+.transactionActionsPanel hr { border: 0; border-top: 1px solid var(--border); margin: .2rem .45rem; }
+@media (pointer: coarse) {
+  .transactionActionsPanel button { min-height: 44px; }
+}
+.descriptionTypeAhead { position: relative; min-width: 0; }
+.descriptionSuggestions { background: var(--background); border: 1px solid var(--input-border); inset-inline: 0; list-style: none; margin: 0; max-height: 12rem; overflow: auto; padding: 0; position: absolute; top: 100%; z-index: 1; }
+.floatingDescriptionSuggestions { box-sizing: border-box; inset: auto; position: fixed; }
+.descriptionSuggestions [role="option"] { cursor: pointer; overflow-wrap: anywhere; padding: .45rem .55rem; }
+.descriptionSuggestions [role="option"]:hover, .descriptionSuggestions [aria-selected="true"] { background: var(--surface); }
+.descriptionSuggestions [aria-selected="true"] { outline: 2px solid var(--link); outline-offset: -2px; }
+@media (max-width: 40rem), (pointer: coarse) {
+  .descriptionSuggestions { max-height: 15rem; }
+  .descriptionSuggestions [role="option"] { align-items: center; box-sizing: border-box; display: flex; min-height: 44px; padding: .55rem .65rem; }
+}
 .fieldError:empty { display: none; }
 .fieldError:not(:empty) { color: #b3261e; color: light-dark(#b3261e, #f28b82); margin: .25rem 0 0; }
 [data-server-invalid] { outline: 1px solid currentColor; }
 #transactionCategoryError:not(:empty) { color: #b3261e; color: light-dark(#b3261e, #f28b82); margin-top: .25rem; }
 @media (max-width: 40rem) {
   .temporaryNotification { left: 0; transform: none; width: 100%; }
+  #transactionFiltersBar { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem; }
+  #transactionFiltersBar + #filterForm { margin-top: .5rem; }
+  #transactionFiltersBar:has([aria-expanded="false"]) + #filterForm [data-extra-transaction-filter] { display: none; }
+  #transactionFiltersToggle[aria-expanded="true"] + #transactionFiltersSummary { display: none; }
   .filterForm .descriptionFilter { flex: 0 1 auto; }
   header { gap: .75rem; grid-template-columns: 1fr auto; }
   #mainNavigation { flex-wrap: wrap; grid-column: 1 / -1; grid-row: 2; row-gap: .5rem; }
@@ -128,6 +154,16 @@ dialog { background: var(--background); border: 1px solid var(--input-border); c
 .simulatorPlanToolbar { align-items: end; display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 1rem; }
 .simulatorPlanToolbar label { min-width: min(24rem, 100%); }
 .simulatorPlanToolbar select { width: 100%; }
+#printSimulatorButton { margin-inline-start: auto; }
+.simulatorWorksheetSection { width: fit-content; max-width: 100%; }
+.simulatorWorksheetSection > .headingRow {
+  align-items: center;
+  flex-flow: row wrap;
+  gap: .5rem;
+  margin: 1.5rem 0 .5rem;
+}
+.simulatorWorksheetSection h2 { margin: 0; }
+#deleteExecutedSimulatorRowsButton { margin: 0; margin-inline-start: auto; }
 .simulatorWorksheet tr.unsavedRow td, .pendingTable tr.unsavedRow td { background: var(--unsaved-row); }
 .simulatorWorksheet tr.hangingRow td { background: var(--surface); border-bottom-style: dashed; }
 .simulatorWorksheet tr.simulatorGroupStart td { border-top: .45rem solid var(--simulator-separator); }
@@ -154,6 +190,80 @@ dialog { background: var(--background); border: 1px solid var(--input-border); c
 .simulatorResults tr.creditResultRow td { background: var(--credit-result-row); }
 @media (max-width: 75rem) { .simulatorResultsLayout { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 40rem) { .simulatorSummary dl { grid-template-columns: 1fr 1fr; } }
+#transactionOutputActions { display: flex; flex-wrap: wrap; gap: .5rem; margin-inline-start: auto; }
+#budgetPage > .headingRow { gap: .5rem; margin-bottom: 1rem; }
+#budgetPage > .headingRow p { margin: 0; }
+.printToolbarControls { display: contents; }
+.printOnly { display: none; }
+@media print {
+  :root:has(.printPage:not([hidden])) { background: #fff; color-scheme: light; }
+  body:has(.printPage:not([hidden])) {
+    --background: #fff;
+    --border: #bbb;
+    --muted: #444;
+    --offline-background: #fff;
+    --surface: #fff;
+    --text: #111;
+    --unsaved-row: #fff;
+    --credit-result-row: #fff;
+    --simulator-separator: #777;
+    font-size: 10pt;
+    min-height: 0;
+  }
+  body:has(.printPage:not([hidden])) > :not(main),
+  body:has(:is(#settingsPage, #offlineSettings):not([hidden])) > header,
+  main:has(> .printPage:not([hidden])) > :not(.printPage),
+  .printPage :is(.pageActions, .periodControls, .descriptionSuggestions, button, input, select),
+  .printPage :is(.simulatorWorksheet, .transactionTable) :is(th, td):nth-child(6),
+  #transactionsPage :is(#transactionFiltersBar, #filterForm),
+  #dashboardPage :is(.headingRow > a, #setupEmptyState, #recentEntryGuidance),
+  #budgetPage :is(.budgetNavigation, .monthlyRecurringControls label, #budgetSinkingFunds .compactControl),
+  #budgetPage :is(th, td):last-child,
+  #simulatorPage :is(.simulatorPlanToolbar, .hangingRow, .simulatorBufferProjectionOption, .moneyInputPrefix),
+  #simulatorWorkspace:not(:has(#excludeBufferFromProjectedBalances:checked)) #simulatorPrintBufferNote { display: none !important; }
+  main:has(> .printPage:not([hidden])) { max-width: none; padding: 0; }
+  .printOnly { display: revert; }
+  .printPage .tableWrap { overflow: visible; }
+  .printPage .headingRow { display: block; }
+  .printPage :is(th, td) { overflow-wrap: anywhere; padding: .2rem .35rem; }
+  .printPage :is(.statusBanner, .utilizationBadge) { background: none; color: inherit; }
+  .printPage .summaryTable dl { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  #transactionsPage .transactionSummary dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #dashboardPage .dashboardGrid .amount { overflow-wrap: normal; }
+  #creditAccountRows .utilizationBadge,
+  #totalCreditUtilizationRow { color: var(--muted); font-size: 9pt; }
+  #creditAccountRows .utilizationBadge,
+  #totalCreditUtilizationRow .utilizationBadge { font-weight: 400; padding: 0; }
+  #creditAccountRows .utilizationBadge::before { content: "("; }
+  #creditAccountRows .utilizationBadge::after { content: ")"; }
+  #totalCreditUtilizationRow { padding: .25rem .35rem 0; }
+  #totalCreditUtilizationRow .utilizationBadge { font-size: inherit; }
+  #dashboardPage #expenseCategoryTable { min-width: 0; }
+  #budgetPage > .budgetDetail[hidden] { display: block !important; }
+  #budgetPage .paymentsIncomeLayout { display: block; }
+  #budgetPage :is(.monthlyRecurringAggregate, .paymentsIncomeTable) { min-width: 0; table-layout: auto; }
+  #budgetPage .amount { white-space: normal; }
+  #budgetSinkingFunds .summaryTable dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .printPage .transactionTable { table-layout: fixed; }
+  .printPage .transactionTable th:nth-child(1) { width: 12%; }
+  .printPage .transactionTable th:nth-child(2) { width: 23%; }
+  .printPage .transactionTable th:nth-child(3) { width: 29%; }
+  .printPage .transactionTable th:nth-child(4) { width: 22%; }
+  .printPage .transactionTable th:nth-child(5) { width: 14%; }
+  .printPage .transactionTable .amount { white-space: normal; }
+  #simulatorPage :is(.simulatorWorksheetSection, .simulatorWorksheet) { width: 100%; }
+  #simulatorPage .simulatorWorksheet :is(th, td) { white-space: normal; width: auto; }
+  #simulatorPage .simulatorWorksheet th:nth-child(1) { width: 17%; }
+  #simulatorPage .simulatorWorksheet th:nth-child(2) { width: 15%; }
+  #simulatorPage .simulatorWorksheet th:nth-child(3) { width: 27%; }
+  #simulatorPage .simulatorWorksheet th:nth-child(4) { width: 27%; }
+  #simulatorPage .simulatorWorksheet th:nth-child(5) { width: 14%; }
+  #simulatorPage .simulatorWorksheet :is(th, td):nth-child(5) { text-align: right; }
+  #simulatorPage .simulatorWorksheet tr.simulatorGroupStart td { border-top-width: 1.5pt; }
+  #simulatorPage :is(.simulatorAccountPair, .moneyInput) { display: inline; }
+  #simulatorPage .simulatorAccountPair > [aria-hidden] { margin-inline: .2em; }
+  #simulatorPage .simulatorResultsLayout { display: block; }
+}
 /* Authorization is authoritative in Python; these rules also keep write controls
    out of the Auditor's normal interface, including dynamically rendered rows. */
 .ownerOnly { display: none; }
@@ -173,7 +283,8 @@ body[data-role="auditor"] a[href="/api/backup"], body[data-role="auditor"] a[hre
 .pendingTable td:last-child button { white-space: nowrap; }
 .pendingTable [data-pending-default-description]:disabled, #reviewPendingButton:disabled { background: var(--background); border-color: var(--border); color: var(--muted); cursor: default; opacity: 1; }
 .pendingSaveActions { display: inline-flex; gap: .25rem; }
-.pendingTable label { display: block; }
+.pendingTable :is(th, td):first-child { text-align: center; vertical-align: middle; width: 1%; }
+.pendingTable input[type="checkbox"] { display: block; margin: 0 auto; min-height: 0; padding: 0; }
 .integrationSecretValue { overflow-wrap: anywhere; white-space: normal; }
 .integrationSecretCreateRow td { background: var(--surface); border-bottom-style: dashed; }
 #integrationSecretLabel { width: 24ch; max-width: 100%; min-width: 0; }
@@ -206,9 +317,25 @@ body[data-role="auditor"] a[href^="/api/backup"], body[data-role="auditor"] a[hr
 #sharingInviteForm input, #sharingInviteForm select { max-width: 100%; }
 .ownerAccessRow { color: var(--muted, #666); }
 
-.dashboardSecondaryActions { align-items: center; display: flex; flex: 1 1 18rem; gap: .5rem; min-width: 0; }
-.dashboardSecondaryActions .secondaryControl { flex-shrink: 0; }
+.dashboardSecondaryActions { align-items: center; display: flex; flex: 1 1 12rem; gap: .5rem; min-width: 0; }
+#dashboardPage .secondaryControl { flex-shrink: 0; }
+#printDashboardButton { flex: none; }
 .refreshStatus { display: inline-flex; align-items: center; justify-content: flex-end; gap: .4rem; flex: 1 1 0; min-width: 0; min-height: 2.1rem; flex-wrap: wrap; font-size: .85rem; }
+@media screen and (max-width: 40rem) {
+  .printToolbar { align-items: start; display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .printToolbar > :first-child { grid-area: 1 / 1; justify-self: start; }
+  .printToolbar > :last-child { grid-area: 1 / 2; }
+  .printToolbarControls { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem .375rem; grid-column: 1 / -1; }
+  .printToolbarControls button { padding-inline: .375rem; }
+  .simulatorPlanToolbar > label { justify-self: stretch; min-width: 0; }
+  .dashboardSecondaryActions { align-items: start; }
+  #dashboardRefreshStatus { flex: none; inline-size: 5.75em; overflow-wrap: anywhere; }
+  #dashboardRefreshMessage.dashboardRefreshing { white-space: nowrap; }
+  .dashboardRefreshing .dashboardRefreshTimestamp { display: none; }
+  #transactionOutputActions { align-items: start; flex-wrap: nowrap; max-width: min(11.5rem, 50vw); }
+  #exportTransactionsCsvButton { padding-inline: .5rem; }
+  #printTransactionsButton { flex: none; }
+}
 #dashboardReviewPendingButton:disabled { background: var(--surface); color: var(--muted); border-color: var(--border); }
 #offlineNavigation { align-items: center; display: flex; flex-wrap: wrap; gap: .15rem; font-size: .85rem; min-height: 1.5rem; min-width: 0; }
 #offlineNavigation time { white-space: nowrap; }
@@ -243,3 +370,48 @@ body:is([data-offline="true"], [data-cached-balances="true"]) .expenseDetailGrou
 @media (prefers-color-scheme: dark) { :root:not([data-theme]) { --current-account-row: #141516; } }
 .accountClientColumn { width: 40%; min-width: 15rem; }
 .currentAccountRow > td { background: var(--current-account-row); }
+
+.savingsGoalTotals { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; }
+.savingsGoalTotals dd { margin: 0; font-weight: 600; }
+@media screen and (min-width: 56rem) {
+  #savingsGoalsList th.amount { width: 24%; }
+  #savingsGoalsList .goalActionsHeading { width: 1%; }
+}
+.savingsGoalProgressWrap { position: relative; margin-block-start: .35rem; }
+.savingsGoalProgress { appearance: none; display: block; inline-size: 100%; block-size: .75rem; border: 0; border-radius: 2px; background: var(--border); overflow: hidden; }
+.savingsGoalProgress::-webkit-progress-bar { background: var(--border); }
+.savingsGoalProgress::-webkit-progress-value { background: var(--link); }
+.savingsGoalProgress::-moz-progress-bar { background: var(--link); }
+.savingsGoalProgressLabel { color: var(--text); display: grid; font-size: .75rem; font-weight: 700; inset: 0; line-height: 1; place-items: center; pointer-events: none; position: absolute; }
+/* Draw the contrasting text color only over the filled portion. */
+.savingsGoalProgressLabel::after { clip-path: inset(0 calc(100% - var(--savings-goal-progress)) 0 0); color: var(--background); content: attr(data-percentage); display: grid; inset: 0; place-items: center; position: absolute; }
+@media screen {
+  html:has(#dashboardPage:not([hidden]) .savingsGoalDisclosure) { scrollbar-gutter: stable; }
+}
+.savingsGoalDisclosure[aria-expanded="false"] { text-decoration: none; }
+.savingsGoalAccountDetail > td { padding: 0; }
+/* The full-width detail content must not size the Cash Accounts columns. */
+.savingsGoalDetailLines { contain: inline-size; }
+.savingsGoalDetailLine, .savingsGoalDetailLink { padding: .45rem .55rem .45rem 1.2rem; overflow-wrap: anywhere; }
+.savingsGoalDetailLine { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, max-content); gap: .55rem; }
+.savingsGoalDetailLine:not(:last-child) { border-bottom: 1px solid var(--border); }
+.savingsGoalDetailLine .amount { white-space: normal; }
+.savingsGoalDetailLink { display: block; }
+.savingsGoalFundedLine { display: block; padding: .15rem .25rem; }
+tr.savingsGoalShortfall > td { background: #b3261e; color: #fff; }
+tr.savingsGoalShortfall .linkButton { color: inherit; }
+body[data-role="auditor"] .goalActionsHeading, body[data-role="auditor"] .goalActionsCell { display: none; }
+.savingsGoalFundedLine .linkButton { color: inherit; }
+
+.savingsGoalRoundingOptions { margin-block: .75rem; min-inline-size: 0; }
+.savingsGoalRoundingChoices { display: flex; flex-wrap: wrap; gap: .35rem .85rem; }
+.savingsGoalRoundingChoices label { min-block-size: 2rem; }
+
+.savingsGoalBudgetItems { margin-block: .75rem; min-inline-size: 0; }
+.savingsGoalBudgetItemChoices { display: grid; gap: .5rem; max-block-size: 15rem; overflow-y: auto; }
+.savingsGoalBudgetItemChoices fieldset { border: 0; gap: .25rem; margin: 0; min-inline-size: 0; padding: 0; }
+.savingsGoalBudgetItemChoices legend { font-weight: 600; padding: 0; }
+.savingsGoalBudgetItemChoices legend label { display: flex; }
+.savingsGoalBudgetItemChoices fieldset > label { padding-inline-start: .65rem; }
+.savingsGoalBudgetItemChoices label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .4rem; min-block-size: 2rem; overflow-wrap: anywhere; }
+.savingsGoalBudgetItemChoices input { min-height: auto; }

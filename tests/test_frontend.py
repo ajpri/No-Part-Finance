@@ -171,6 +171,7 @@ async function check() {
         auditDate = "function friendlyAuditTimestamp" + javascript.split("function friendlyAuditTimestamp", 1)[1].split("function renderAuditValues", 1)[0]
         harness = r'''
 const assert = require("node:assert/strict");
+const browserSession = null;
 const year = new Date().getFullYear();
 assert.equal(friendlyAuditTimestamp(`${year}-01-02 00:03:04 CST`), "Jan 2 00:03:04 CST");
 assert.equal(friendlyAuditTimestamp(`${year - 1}-12-31 23:59:59 CST`), `Dec 31, ${year - 1} 23:59:59 CST`);
@@ -190,7 +191,13 @@ assert.equal(friendlyAuditTimestamp("Not recorded"), "Not recorded");
 const assert = require("node:assert/strict");
 let browserSession={userId:7,ledgerId:"one"},currentPath="/",offlineMode=false,lastDashboard=null,lastDashboardQuery=null,cachedBalanceSnapshot=null,dashboardRequestId=0,dashboardCurrentDate=null;
 const controls=new Map();
-const document={body:{dataset:{}},querySelector(selector){return this.getElementById(selector.slice(1));},getElementById(id){if(!controls.has(id))controls.set(id,{textContent:"",hidden:false,hasAttribute(){return false;},replaceChildren(){this.textContent="";}});return controls.get(id);}};
+const document={body:{dataset:{}},createElement(){return {};},querySelector(selector){return this.getElementById(selector.slice(1));},
+ getElementById(id){
+  if(!controls.has(id))controls.set(id,{textContent:"",hidden:false,hasAttribute(){return false;},replaceChildren(){this.textContent="";},
+   classes:new Set(),get classList(){return {toggle:(name,enabled)=>enabled?this.classes.add(name):this.classes.delete(name)};},
+   append(child){this.textContent+=child.textContent;}});
+  return controls.get(id);
+ }};
 let snapshots=[],readError=false,renderedBalances=null,renderedDashboard=null,saved=0,resolveRead;
 const OfflineFinance={async available(userId){assert.equal(userId,7);if(readError)throw Error("storage denied");return {snapshots};}};
 function offlineUpdatedLabel(){return "Updated 2:35 PM";}
@@ -206,11 +213,15 @@ async function check(){
  readError=true;await showCachedDashboardBalances();assert.equal(renderedBalances,null);readError=false;
  snapshots=[own];await showCachedDashboardBalances();assert.equal(renderedBalances,own.dashboard);assert.equal(renderedDashboard,null,"Do not render saved reporting totals or restore reporting controls");
  assert.equal(document.body.dataset.cachedBalances,"true");assert.equal(document.body.dataset.offline,undefined);
- assert.equal(document.querySelector("#dashboardRefreshMessage").textContent,"Updating… · Last updated 2:35 PM");assert.equal(controls.has("mainNavigation"),false);
+ assert.equal(document.querySelector("#dashboardRefreshMessage").textContent,"Updating… · Last updated 2:35 PM");
+ assert.equal(document.querySelector("#dashboardRefreshMessage").classes.has("dashboardRefreshing"),true);
+ assert.equal(controls.has("mainNavigation"),false);
  let loading=loadDashboard();assert.match(document.querySelector("#dashboardRefreshMessage").textContent,/Last updated/);
  requests.at(-1).reject(Error("server error"));await loading;assert.equal(document.body.dataset.cachedBalances,"true");assert.match(document.querySelector("#dashboardRefreshMessage").textContent,/Couldn't refresh.*Last updated/);assert.equal(document.querySelector("#dashboardRefreshRetry").hidden,false);
+ assert.equal(document.querySelector("#dashboardRefreshMessage").classes.has("dashboardRefreshing"),false);
  loading=loadDashboard();const fresh={accounts:[{balanceCents:999}],currentDate:"2026-11-02"};requests.at(-1).resolve(fresh);await loading;
  assert.equal(renderedDashboard,fresh);assert.equal(lastDashboard,fresh);assert.equal(cachedBalanceSnapshot,null);assert.equal(document.body.dataset.cachedBalances,"false");assert.equal(document.querySelector("#dashboardRefreshMessage").textContent,"");assert.equal(saved,1);
+ assert.equal(document.querySelector("#dashboardRefreshMessage").classes.has("dashboardRefreshing"),false);
  // A slow cache read may not overwrite a completed fresh request or a different ledger.
  lastDashboard=null;OfflineFinance.available=()=>new Promise(resolve=>{resolveRead=resolve;});const delayed=showCachedDashboardBalances();browserSession={userId:7,ledgerId:"other"};resolveRead({snapshots:[own]});await delayed;assert.equal(document.getElementById("cashTotal").textContent,"fresh");
  browserSession.ledgerId="one";const delayedFresh=showCachedDashboardBalances();lastDashboard=fresh;resolveRead({snapshots:[own]});await delayedFresh;assert.equal(cachedBalanceSnapshot,null);
@@ -243,6 +254,30 @@ async function check(){for(const code of [403,401]){status=code;await assert.rej
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
 class ApplicationFrontendTests(unittest.TestCase):
+    def testTransactionCsvPreservesRowOrderAndEscapesSpreadsheetText(self):
+        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
+        if not nodePath:
+            self.skipTest("Node.js is unavailable; CSV formatting requires a JavaScript runtime")
+        javascript = (projectRoot / "app.js").read_text()
+        dollarsFunction = javascript[javascript.index("function dollars("):javascript.index("function friendlyCalendarDate(")]
+        csvFunction = javascript[javascript.index("function transactionCsv("):javascript.index("function exportTransactionsCsv(")]
+        harness = r"""
+const assert = require("node:assert/strict");
+const rows = [
+  {date: "2026-12-03", accountName: "Cash, Checking → Card", description: "Payment", categoryName: "Transfer", displayAmountCents: 123456},
+  {date: "2026-12-01", accountName: "Cash, Checking", description: 'Refund of "goods"\nSecond line', categoryName: "Expense", displayAmountCents: -1234, amountCents: 1234},
+  {date: "2026-12-02", accountName: "@Ledger", description: " =1+1", categoryName: null, amountCents: -5},
+];
+const header = "Date,Account,Description,Category,Amount\r\n";
+assert.equal(transactionCsv([]), header);
+assert.equal(transactionCsv(rows), header +
+  '"2026-12-03","Cash, Checking → Card","Payment","Transfer",1234.56\r\n' +
+  '"2026-12-01","Cash, Checking","Refund of ""goods""\nSecond line","Expense",-12.34\r\n' +
+  "\"2026-12-02\",\"'@Ledger\",\"' =1+1\",\"\",-0.05\r\n");
+"""
+        result = subprocess.run([nodePath, "-e", dollarsFunction + csvFunction + harness], capture_output=True, text=True, timeout=15)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
     def testAccountBalanceDisplaysStayConsistentAcrossCallers(self):
         nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
         if not nodePath:
@@ -258,6 +293,7 @@ class ApplicationFrontendTests(unittest.TestCase):
         ))
         harness = r'''
 const assert = require("node:assert/strict");
+const browserSession = null;
 function element(){return {children:[],textContent:"",checked:false,value:"",selectedOptions:[],classList:{add(){}},replaceChildren(){this.children=[];},append(...children){this.children.push(...children);},insertRow(){const row=element();row.insertCell=()=>{const cell=element();row.children.push(cell);return cell;};this.children.push(row);return row;}};}
 const controls={};
 const document={querySelector:selector=>controls[selector]??=element(),createElement:()=>element()};
@@ -331,7 +367,7 @@ async function check(){
             ("function dollars(", "function friendlyCalendarDate("),
             ("function showTransactionCategoryError(", "async function newTransaction("),
             ("function editOrdinaryTransaction(", "async function removeEditedTransaction("),
-            ("function renderRecentTransactions(", "function dashboardQuery("),
+            ("let openTransactionActions = null;", "function dashboardQuery("),
         ))
         ordinaryCases = [
             ("Expense", "expense", -1173, "11.73"),
@@ -356,14 +392,36 @@ async function check(){
         events = combinedRecentEvents(rows, limit=len(rows))
         harness = r'''
 const assert = require("node:assert/strict");
-function element(){return {children:[],dataset:{},value:"",checked:false,hidden:false,removeAttribute(){},append(...children){this.children.push(...children);},replaceChildren(){this.children=[];},insertCell(){const cell=element();this.children.push(cell);return cell;},insertRow(){return this.insertCell();},addEventListener(event,callback){this[event]=callback;},reset(){this.dataset={};},close(){this.open=false;}};}
+function element() {
+ return {
+  children:[], dataset:{}, attributes:{}, value:"", checked:false, hidden:false, isConnected:true,
+  setAttribute(name,value){this.attributes[name]=value;}, getAttribute(name){return this.attributes[name];},
+  removeAttribute(name){delete this.attributes[name];}, focus(){}, remove(){},
+  contains(target){return this===target || this.children.some((child)=>child.contains?.(target));},
+  get firstElementChild(){return this.children[0];},
+  append(...children){this.children.push(...children);}, replaceChildren(){this.children=[];},
+  insertCell(){const cell=element();this.children.push(cell);return cell;}, insertRow(){return this.insertCell();},
+  addEventListener(event,callback){this[event]=callback;}, reset(){this.dataset={};}, close(){this.open=false;},
+ };
+}
 const controls={};
-const document={querySelector:selector=>controls[selector]??=element(),createElement:()=>element()};
-let browserSession={role:"owner"},simulatorRecordingRowId=null,currentPath="/",refreshes=0;
+const document={body:element(),querySelector:selector=>controls[selector]??=element(),createElement:()=>element()};
+let browserSession={role:"owner"},simulatorRecordingRowId=null,currentPath="/",refreshes=0,offlineMode=false;
 const requests=[],transferEdits=[];
 function friendlyCalendarDate(value){return value;}
-function activeAccountsWith(id){return [id];}
-function selectableCategoriesWith(id){return [id];}
+function positionFloatingPanel(){return true;}
+function clickEdit(row, expectedActions){
+ const toggle=row.children[5].children[0];
+ toggle.click();
+ assert.equal(toggle.getAttribute("aria-expanded"),"true");
+ const actionButtons=openTransactionActions.panel.children.filter((item)=>item.textContent);
+ assert.deepEqual(actionButtons.map((button)=>button.textContent),expectedActions);
+ actionButtons.at(-1).click();
+ assert.equal(toggle.getAttribute("aria-expanded"),"false");
+}
+const accounts=[{id:11,active:true},{id:13,active:true}];
+function activeAccountsWith(id){return id ? [id] : accounts;}
+function selectableCategoriesWith(id){return id ? [id] : [{id:12}];}
 function activeTemplates(){return [];}
 function setAccountOptions(control,options,placeholder,id){control.value=String(id);}
 function setMixedCategoryOptions(control,options,placeholder,id){control.value=String(id||"");}
@@ -385,7 +443,7 @@ async function check(){
   const rendered=controls[bodySelector].children;
   assert.equal(rendered.length,events.length);
   for(const [index,event] of events.entries()){
-   rendered[index].children[5].children[0].click();
+   clickEdit(rendered[index],["Save as Template","Edit"]);
    const form=controls["#transactionForm"],amount=expectedAmounts[event.id];
    assert.equal(controls["#transactionDialog"].open,true);
    assert.equal(controls["#transactionAmount"].value,amount);
@@ -401,10 +459,14 @@ async function check(){
   }
  }
  assert.equal(refreshes,events.length*2);
- const transfer={...events[0],transferId:"valid-pair",combinedTransfer:true};
- const invalid={...events[0],transferId:"broken-pair",combinedTransfer:false};
+ const purchase={...events[0],accountId:11,categoryId:12,simulatorEligible:true};
+ const transfer={...events[0],transferId:"valid-pair",combinedTransfer:true,fromAccountId:11,toAccountId:13,simulatorEligible:true};
+ const invalid={...events[0],transferId:"broken-pair",combinedTransfer:false,simulatorEligible:false};
+ renderQuickUpdates([purchase]);
+ clickEdit(controls["#quickUpdateRows"].children[0],["Send to Simulator","Save as Template","Duplicate","Edit"]);
  renderRecentTransactions([transfer,invalid]);
- for(const row of controls["#recentTransactionRows"].children)row.children[5].children[0].click();
+ clickEdit(controls["#recentTransactionRows"].children[0],["Send to Simulator","Duplicate","Edit"]);
+ clickEdit(controls["#recentTransactionRows"].children[1],["Edit"]);
  assert.deepEqual(transferEdits,["valid-pair","broken-pair"],"Linked rows must keep their transfer editor routing");
  assert.equal(JSON.stringify(events),original,"Editing must not mutate the response or reconstruct its amounts");
 }
@@ -509,7 +571,7 @@ for (const transferCents of [0, -5000, 5000]) {
         javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
         renderFunction = "function renderDashboardCategories(dashboard)" + javascript.split(
             "function renderDashboardCategories(dashboard)", 1
-        )[1].split("function renderDashboardExpenseAccounts", 1)[0]
+        )[1].split("function renderDashboardAccountTotals", 1)[0]
         harness = r'''
 const assert = require("node:assert/strict");
 const controls = {
@@ -530,6 +592,39 @@ assert.equal(controls["#categoryReportingError"].textContent,"");
 assert.equal(controls["#categoryReportingError"].hidden,true);
 assert.equal(controls["#expenseCategoryTable"].hidden,false);
 assert.deepEqual(controls["#expenseCategoryRows"].children,["Child"]);
+'''
+        result = subprocess.run([nodePath, "-e", renderFunction + harness], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def testDashboardGroupedBreakdownsPreserveLabelsSignsAndZeros(self):
+        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
+        if not nodePath:
+            self.skipTest("JavaScript runtime unavailable")
+        javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
+        renderFunction = javascript[javascript.index("function renderDashboardAmountGroups("):javascript.index("function showDashboardBreakdown(")]
+        harness = r'''
+const assert = require("node:assert/strict");
+const rows = [];
+function element(tag) {
+  return {tag, cells:[], append(cell){this.cells.push(cell)}, insertCell(){
+    const cell = element("td"); this.append(cell); return cell;
+  }};
+}
+const body = {replaceChildren(){rows.length=0}, insertRow(){const row=element("tr"); rows.push(row); return row}};
+const document = {querySelector(){return body}, createElement:element};
+function dollars(cents,signed) {return (signed && cents > 0 ? "+" : "") + cents}
+const items = [{displayName:"Expense",amountCents:100}, {displayName:"Active net zero",amountCents:0,isZero:false},
+  {displayName:"Unused",amountCents:0,isZero:true}];
+const groups = [{name:"Checking",amountCents:100,categories:items}, {name:"Hidden",amountCents:0,categories:[items[2]]}];
+const options = {members:"categories",groupLabel:"name",memberLabel:"displayName",signed:true};
+renderDashboardAmountGroups("#rows",groups,true,options);
+const labels = () => rows.map((row) => row.cells.map((cell) => cell.textContent));
+assert.deepEqual(labels(),[["Checking","+100"],["Expense","+100"],["Active net zero","0"]]);
+assert.deepEqual(rows.map((row) => row.className),["expenseDetailGroup","expenseDetailChild","expenseDetailChild"]);
+assert.equal(rows[0].cells[0].tag,"th");
+assert.equal(rows[0].cells[0].scope,"row");
+renderDashboardAmountGroups("#rows",groups,false,{...options,signed:false});
+assert.deepEqual(labels(),[["Checking","100"],["Expense","100"],["Active net zero","0"],["Unused","0"],["Hidden","0"],["Unused","0"]]);
 '''
         result = subprocess.run([nodePath, "-e", renderFunction + harness], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -395,8 +395,35 @@ def manageSelectedUser(connection, userId):
             print("Choose a listed option.")
 
 
+def confirmOwnershipRecovery(connection):
+    from database import ownershipRecoveryDetails, recoverLedgerOwnership
+    ledgerId = selectRecord(connection, "ledgers")
+    if ledgerId is None:
+        return
+    recipientUserId = selectRecord(connection, "users")
+    if recipientUserId is None:
+        return
+    transfer = ownershipRecoveryDetails(connection, ledgerId, recipientUserId)
+    print(f"Ledger: {transfer['ledgerName']} (ID {transfer['ledgerId']})")
+    print(f"Current Owner: {transfer['ownerUsername']}")
+    print(f"Incoming Owner: {transfer['recipientUsername']}")
+    disposition = input("Former Owner's ledger access [K] Keep as Member (default), [R] Revoke access, [0] Cancel: ").strip().lower()
+    if disposition not in {"", "k", "r"}:
+        print("Ownership recovery cancelled.")
+        return
+    keepFormerMember = disposition != "r"
+    resultingAccess = "Member" if keepFormerMember else "Access revoked"
+    print(f"Former Owner after recovery: {transfer['ownerUsername']} — {resultingAccess}")
+    confirmation = f"TRANSFER {transfer['ledgerId']}"
+    if input(f"Type {confirmation} to transfer ownership now (anything else cancels): ").strip() != confirmation:
+        print("Ownership recovery cancelled.")
+        return
+    recoverLedgerOwnership(connection, transfer["ledgerId"], transfer["ownerId"], transfer["recipientId"], keepFormerMember)
+    print(f"Ledger ownership transferred to {transfer['recipientUsername']}.")
+
+
 def manageUsers(databasePath, configuration=None, operationalLogs=None):
-    connection = connectDatabase(databasePath)
+    connection = connectDatabase(databasePath, dailyBackups=True)
     if configuration is None:
         from platformConfiguration import loadConfiguration
         configuration = loadConfiguration(Path(databasePath).resolve().parent)
@@ -406,7 +433,7 @@ def manageUsers(databasePath, configuration=None, operationalLogs=None):
         print("Exactly one Owner per ledger; multiple read-only Auditors are supported. User management does not start the server.")
         print("After exiting, run startWindows.bat (Windows) or ./startLinux.sh (Linux) without manage-users if the server is not running.")
         while True:
-            print("\n1. List / manage users\n2. Create Owner and ledger\n3. Create Auditor for a ledger\n4. Delete User\n5. Delete Ledger\n0. Exit")
+            print("\n1. List / manage users\n2. Create Owner and ledger\n3. Create Auditor for a ledger\n4. Delete User\n5. Delete Ledger\n6. Recover Ledger Ownership\n0. Exit")
             try:
                 choice = input("Choose: ").strip()
                 if choice == "0":
@@ -433,6 +460,8 @@ def manageUsers(databasePath, configuration=None, operationalLogs=None):
                     targetId = selectRecord(connection, "users" if kind == "user" else "ledgers")
                     if targetId is not None:
                         confirmDeletion(connection, kind, targetId)
+                elif choice == "6":
+                    confirmOwnershipRecovery(connection)
                 else:
                     print("Choose a listed option.")
             except (ValidationError, sqlite3.Error, OSError) as error:

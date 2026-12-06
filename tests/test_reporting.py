@@ -15,11 +15,19 @@ from app import createApp
 from database import ValidationError, createAccount, createCategory, createSinkingFundPlan, createTemplate, minimumStatus, sinkingFundSummary, updateAccount
 import database as ledger
 from users import createUser
-from tests.test_support import signIn
+from tests.test_support import resolveOpenApiReference, signIn
 import database
 from tests.test_support import connectFixtureDatabase as connectDatabase
 
 class PeriodTests(unittest.TestCase):
+    def testFiscalYearPeriodsKeepCalendarPresetsAndHandleLeapYears(self):
+        today = date(2024, 2, 29)
+        self.assertEqual(("2023-07-01", "2024-02-29", 244), reportingPeriod("fiscalYearToDate", today=today, fiscalYearStartMonth=7))
+        self.assertEqual(("2022-07-01", "2023-06-30", 365), reportingPeriod("lastFiscalYear", today=today, fiscalYearStartMonth=7))
+        self.assertEqual(("2023-07-01", "2024-06-30", 366), reportingPeriod("lastFiscalYear", today=date(2024, 7, 1), fiscalYearStartMonth=7))
+        self.assertEqual(("2024-01-01", "2024-02-29", 60), reportingPeriod("yearToDate", today=today, fiscalYearStartMonth=7))
+        self.assertEqual(("2024-07-01", "2024-07-01", 1), reportingPeriod("fiscalYearToDate", today=date(2024, 7, 1), fiscalYearStartMonth=7))
+
     def testRequiredPeriodBoundariesAndDayCounts(self):
         today = date(2026, 8, 19)
         self.assertEqual(("2026-08-01", "2026-08-31", 19), reportingPeriod("thisMonth", today=today))
@@ -87,10 +95,18 @@ class ReportingCalculationTests(unittest.TestCase):
         with patch("app.date") as applicationDate:
             applicationDate.today.return_value = date(2026, 1, 1)
             self.assertIs(False, client.get("/api/dashboard").get_json()["lastYearAvailable"])
+            self.assertEqual(
+                {"months": ["2024-12"], "currentDate": "2026-01-01", "lastYearAvailable": False},
+                client.get("/api/report-periods?includeMetadata=true").get_json(),
+            )
 
             savingsId = createAccount(self.connection, "Savings", "cash")
             ledger.createTransfer(self.connection, "2025-12-31", self.accountId, savingsId, "5.00")
             self.assertIs(True, client.get("/api/dashboard").get_json()["lastYearAvailable"])
+            self.assertEqual(
+                {"months": ["2024-12"], "currentDate": "2026-01-01", "lastYearAvailable": True},
+                client.get("/api/report-periods?includeMetadata=true").get_json(),
+            )
             report = client.get("/api/dashboard?period=lastYear").get_json()
             self.assertEqual(("2025-01-01", "2025-12-31", 365, 0), tuple(
                 report[key] for key in ("periodStart", "periodEnd", "dayCount", "expensesCents")
@@ -109,6 +125,10 @@ class ReportingCalculationTests(unittest.TestCase):
         with patch("app.date") as applicationDate:
             applicationDate.today.return_value = date(2025, 1, 31)
             self.assertEqual(["2024-11", "2024-02"], client.get("/api/report-periods?view=dashboard").get_json())
+            self.assertEqual(
+                {"months": ["2024-11", "2024-02"], "currentDate": "2025-01-31", "lastYearAvailable": True},
+                client.get("/api/report-periods?view=dashboard&includeMetadata=true").get_json(),
+            )
             self.assertEqual(["2024-11", "2024-02", "2024-01"], client.get("/api/report-periods").get_json())
 
             applicationDate.today.return_value = date(2025, 2, 1)
@@ -592,6 +612,11 @@ class HistoryReportingTests(unittest.TestCase):
                 self.assertEqual(5, len(recentEvents))
                 self.assertEqual(expectedDescriptions, [event["description"] for event in recentEvents])
                 self.assertEqual(["Purchase"], [event["description"] for event in dashboard["quickUpdates"]])
+                dashboardEvents = recentEvents + dashboard["quickUpdates"]
+                self.assertEqual([False, True, True, False, False, True],
+                                 [event["simulatorEligible"] for event in dashboardEvents])
+                historyEligibility = {event["id"]: event["simulatorEligible"] for event in self.history()["transactions"]}
+                self.assertTrue(all(event["simulatorEligible"] == historyEligibility[event["id"]] for event in dashboardEvents))
                 self.assertEqual([False, True, False, False, False], [event["combinedTransfer"] for event in recentEvents])
                 self.assertEqual((self.cashId, self.creditId, 700), tuple(recentEvents[1][key] for key in ("fromAccountId", "toAccountId", "displayAmountCents")))
                 eventOrder = [(event["date"], event["id"]) for event in recentEvents]
@@ -608,7 +633,7 @@ class TemplateTests(unittest.TestCase):
     def testTemplateStoresEntryConventionAndNeverCreatesTransaction(self):
         beforeCount = self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
         templateId = createTemplate(
-            self.connection, "Lunch", self.accountId, "Cafe", self.categoryId, "12.34", 2
+            self.connection, "Lunch", self.accountId, "Cafe", self.categoryId, "12.34"
         )
         template = self.connection.execute(
             "SELECT * FROM transactionTemplates WHERE id = ?", (templateId,)
@@ -617,7 +642,7 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(beforeCount, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
         updateTemplate(
             self.connection, templateId, "Lunch", self.accountId, "Cafe Updated",
-            self.categoryId, "-2.00", 3, False,
+            self.categoryId, "-2.00", active=False,
         )
         updated = self.connection.execute(
             "SELECT enteredAmountCents, active FROM transactionTemplates WHERE id = ?", (templateId,)
@@ -625,9 +650,9 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual((-200, 0), tuple(updated))
 
     def testPartialTemplateCanBeCreatedUpdatedAndDeletedWithoutTransactions(self):
-        templateId = createTemplate(self.connection, "Amount later", None, None, None, None, 7)
+        templateId = createTemplate(self.connection, "Amount later", None, None, None, None)
         template = self.connection.execute("SELECT * FROM transactionTemplates WHERE id = ?", (templateId,)).fetchone()
-        self.assertEqual((None, None, None, None, 7), (template["accountId"], template["description"], template["categoryId"], template["enteredAmountCents"], template["displayOrder"]))
+        self.assertEqual((None, None, None, None), (template["accountId"], template["description"], template["categoryId"], template["enteredAmountCents"]))
         from database import deleteTemplate
         deleteTemplate(self.connection, templateId)
         self.assertIsNone(self.connection.execute("SELECT id FROM transactionTemplates WHERE id = ?", (templateId,)).fetchone())
@@ -636,7 +661,7 @@ class TemplateTests(unittest.TestCase):
     def testTemplateAmountWhenPresentMustBeNonzero(self):
         from database import ValidationError
         with self.assertRaisesRegex(ValidationError, "nonzero"):
-            createTemplate(self.connection, "Zero", None, None, None, "0.00", 0)
+            createTemplate(self.connection, "Zero", None, None, None, "0.00")
 
 class ImportedReportingIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -735,8 +760,6 @@ class DashboardUiTests(unittest.TestCase):
         self.assertLess(dashboardPeriods.index('value="lastMonth"'), dashboardPeriods.index('value="custom"'))
         self.assertLess(html.index('id="dashboardStartDate"'), html.index('id="dashboardEndDate"'))
         self.assertNotIn('data-breakdown-view=', html)
-        self.assertNotIn("<h3>26.10</h3>", html)
-        self.assertIn("<h3>Earlier versions</h3>", html)
         self.assertIn('data-breakdown-panel="expenseCategory"', html)
         self.assertIn('data-breakdown-panel="expenseAccount" hidden', html)
         self.assertIn('data-breakdown-panel="expenseAccountCategory" hidden', html)
@@ -765,26 +788,6 @@ class DashboardUiTests(unittest.TestCase):
         javascript = javascriptResponse.get_data(as_text=True)
         javascriptResponse.close()
         self.assertIn('document.querySelector("#dashboardBreakdown").addEventListener("change"', javascript)
-        self.assertIn("function renderDashboardExpenseAccountsAndCategories", javascript)
-        self.assertIn("function renderDashboardExpenseCategoriesAndAccounts", javascript)
-        self.assertIn("function renderDashboardNetChangeAccounts", javascript)
-        self.assertIn("for (const group of dashboard.netChangeGroups)", javascript)
-        self.assertIn("function renderDashboardBalanceChangeAccounts", javascript)
-        self.assertGreaterEqual(javascript.count("!account.isZero"), 2)
-        self.assertIn("dollars(account.amountCents, true)", javascript)
-        self.assertIn("for (const group of dashboard.balanceChangeGroups)", javascript)
-        self.assertIn("const visibleAccounts = group.accounts.filter", javascript)
-        self.assertIn("if (!visibleAccounts.length) continue", javascript)
-        self.assertIn("groupHeading.textContent = group.label", javascript)
-        self.assertIn("groupAmount.textContent = dollars(group.amountCents, true)", javascript)
-        self.assertIn("const visibleCategories = account.categories.filter", javascript)
-        self.assertIn("const visibleAccounts = category.accounts.filter", javascript)
-        self.assertIn("!category.isZero", javascript)
-        self.assertIn("!account.isZero", javascript)
-        self.assertIn("if (!visibleCategories.length) continue", javascript)
-        self.assertIn("if (!visibleAccounts.length) continue", javascript)
-        self.assertGreaterEqual(javascript.count('className = "expenseDetailGroup"'), 2)
-        self.assertGreaterEqual(javascript.count('className = "expenseDetailChild"'), 2)
         self.assertIn(".expenseDetailGroup th, .expenseDetailGroup td { background: var(--background); font-weight: 600; }", css)
         self.assertIn(".expenseDetailChild td:first-child { padding-left: 1.5rem; }", css)
         self.assertIn('window.history.pushState({}, "", ledgerUrl(transactionFilterUrlFromForm()))', javascript)
@@ -813,8 +816,6 @@ class DashboardUiTests(unittest.TestCase):
         self.assertIn('document.querySelector("#dashboardCustomDates").hidden = !custom', javascript)
         self.assertIn("pointerStartedOnBackdrop", javascript)
         self.assertIn("data-sort", html)
-        self.assertIn("Release History", html)
-        self.assertIn("About the Name", html)
         self.assertNotIn("gradient", css.lower())
 
 class MinimumAndPlanningReportTests(unittest.TestCase):
@@ -1035,7 +1036,7 @@ class DashboardUtilizationTests(unittest.TestCase):
             self.assertEqual(200, response.status_code)
             report = response.get_json()
             for collection in ("accounts", "recentTransactions", "quickUpdates"):
-                shape = dashboardShape["properties"][collection]["items"]
+                shape = resolveOpenApiReference(contract, dashboardShape["properties"][collection]["items"])
                 for item in report[collection]:
                     self.assertTrue(set(shape["required"]) <= item.keys())
                     for field in shape["required"]:

@@ -2,7 +2,6 @@
 import base64
 import json
 import time
-import unicodedata
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
@@ -11,7 +10,7 @@ from py_vapid import Vapid
 from pywebpush import webpush, WebPushException
 from requests import Session
 
-from database import ValidationError
+from database import ValidationError, promoteNotificationDeviceLabel, saveDeviceLabel, validateDeviceLabel
 
 
 def migratePush(connection):
@@ -98,17 +97,19 @@ def enroll(connection, userId, ledgerId, submitted, subject=None, installationId
         # enrollment, even when removal races its preceding GET.
         if refreshOnly and not connection.execute("SELECT 1 FROM pushSubscriptions WHERE endpoint = ? AND ledgerId = ? AND userId = ?", (subscription["endpoint"], ledgerId, userId)).fetchone():
             return
-        existing = connection.execute("SELECT subscription FROM pushSubscriptions WHERE endpoint = ? AND userId = ?", (subscription["endpoint"], userId)).fetchall()
-        subscription["lastInvitationId"] = max((json.loads(row[0]).get("lastInvitationId", 0) for row in existing), default=0)
-        labelRows = connection.execute("SELECT subscription FROM pushSubscriptions WHERE userId = ? AND (installationId = ? OR endpoint = ?) ORDER BY id", (userId, installationId, subscription["endpoint"])).fetchall()
-        deviceLabel = ""
-        for row in labelRows:
-            savedLabel = json.loads(row[0]).get("deviceLabel")
-            if isinstance(savedLabel, str) and savedLabel:
-                deviceLabel = savedLabel
-                break
-        if deviceLabel:
-            subscription["deviceLabel"] = deviceLabel
+        existing = connection.execute("""SELECT installationId, subscription FROM pushSubscriptions
+            WHERE endpoint = ? AND userId = ? ORDER BY id""", (subscription["endpoint"], userId)).fetchall()
+        subscriptions = [(row["installationId"], json.loads(row["subscription"])) for row in existing]
+        subscription["lastInvitationId"] = max((saved.get("lastInvitationId", 0) for _, saved in subscriptions), default=0)
+        for existingInstallation, saved in subscriptions:
+            legacyLabel = saved.get("deviceLabel")
+            if existingInstallation or not isinstance(legacyLabel, str) or not legacyLabel:
+                continue
+            if installationId:
+                promoteNotificationDeviceLabel(connection, userId, installationId, legacyLabel)
+            else:
+                subscription["deviceLabel"] = legacyLabel
+            break
         baseline = connection.execute("SELECT COALESCE(MAX(id), 0) FROM pendingSubmissions WHERE ledgerId = ?", (ledgerId,)).fetchone()[0]
         connection.execute("""INSERT INTO pushSubscriptions (userId, ledgerId, endpoint, subscription, lastProposalId, installationId, client) VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(endpoint, ledgerId) DO UPDATE SET subscription = excluded.subscription,
@@ -232,23 +233,20 @@ def removeInstallations(connection, userId, installationIds):
 
 
 def renameNotificationDevice(connection, userId, enrollmentId, label):
-    if not isinstance(label, str):
-        raise ValidationError("Device label must be text")
-    label = label.strip()
-    if len(label) > 60 or any(unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in label):
-        raise ValidationError("Device label allows up to 60 characters without control characters")
+    label = validateDeviceLabel(label)
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        selected = connection.execute("SELECT id, installationId FROM pushSubscriptions WHERE id = ? AND userId = ?", (enrollmentId, userId)).fetchone()
+        selected = connection.execute("""SELECT installationId, subscription
+            FROM pushSubscriptions WHERE id = ? AND userId = ?""", (enrollmentId, userId)).fetchone()
         if not selected:
             raise ValidationError("Notification enrollment is no longer available")
-        # A device label follows this User's explicit browser installation across
-        # ledgers. Legacy unassociated rows are edited individually, never guessed.
-        rows = connection.execute("SELECT id, subscription FROM pushSubscriptions WHERE userId = ? AND installationId = ?" if selected["installationId"] else "SELECT id, subscription FROM pushSubscriptions WHERE userId = ? AND id = ?", (userId, selected["installationId"] or enrollmentId)).fetchall()
-        for row in rows:
-            subscription = json.loads(row["subscription"])
+        if selected["installationId"]:
+            saveDeviceLabel(connection, userId, selected["installationId"], label)
+        else:
+            subscription = json.loads(selected["subscription"])
             if label:
                 subscription["deviceLabel"] = label
             else:
                 subscription.pop("deviceLabel", None)
-            connection.execute("UPDATE pushSubscriptions SET subscription = ? WHERE userId = ? AND id = ?", (json.dumps(subscription), userId, row["id"]))
+            connection.execute("UPDATE pushSubscriptions SET subscription = ? WHERE userId = ? AND id = ?",
+                               (json.dumps(subscription), userId, enrollmentId))

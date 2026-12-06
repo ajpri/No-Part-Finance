@@ -1,0 +1,34 @@
+:root {
+  --print-balance-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  --print-balance-gap: 1rem;
+}
+.printReport .balances { display: grid; grid-template-columns: var(--print-balance-columns); gap: var(--print-balance-gap); }
+@media screen and (max-width: 34rem) {
+  .printReport .balances { grid-template-columns: 1fr; gap: 0; }
+}
+@media print {
+  :is(.printPage, .printReport) :is(h1, h2, h3) { break-after: avoid; }
+  :is(.printPage, .printReport) :is(thead, tr),
+  .printPage :is(.summaryTable, .statusBanner),
+  .printReport dl { break-inside: avoid; }
+  #dashboardPage .dashboardGrid { grid-template-columns: var(--print-balance-columns); gap: var(--print-balance-gap); }
+
+  @supports (-webkit-nbsp-mode: space) {
+    /* WebKit can split table rows despite break-inside: avoid. Grid rows paginate as one block. */
+    :is(#budgetPage, .printReport.budget) :is(table, thead, tbody) { display: block; }
+    :is(#budgetPage, .printReport.budget) tr {
+      display: grid;
+      grid-template-columns: var(--budget-print-columns, minmax(0, 1fr) minmax(0, 3fr) minmax(0, 1fr));
+    }
+    :is(#budgetPage, .printReport.budget) :is(th, td) { white-space: normal; }
+    :is(#budgetPage table:has(#comingUpRows), .printReport .comingUp) {
+      --budget-print-columns: minmax(0, 1fr) minmax(0, 3fr) minmax(0, 1.5fr) minmax(0, 1fr);
+    }
+    :is(#budgetSinkingFunds, .printReport .sinkingFunds) {
+      --budget-print-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1.5fr);
+    }
+    #budgetPage :is(th, td) { min-width: 0; width: auto; }
+    #budgetFlexible { --budget-print-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); }
+    #budgetPage .monthlyRecurringAggregateRow td:first-child { grid-column: span 2; }
+  }
+}

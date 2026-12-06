@@ -205,7 +205,7 @@ class UserManagementAndMigrationTests(unittest.TestCase):
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
             finally:
                 connection.close()
-            backups = list((Path(directory) / "backups").glob("pre-migration-v19-to-v31-*.db"))
+            backups = list((Path(directory) / "backups").glob(f"pre-migration-v19-to-v{schemaVersion}-*.db"))
             self.assertEqual(1, len(backups))
 
     def testMigrationPreservesEveryExistingTableAndBackup(self):
@@ -220,7 +220,16 @@ class UserManagementAndMigrationTests(unittest.TestCase):
             createTransfer(connection, "2026-10-01", cashId, creditId, "5.00")
             createTemplate(connection, "Fixture Template", cashId, "Fixture", categoryId, "10.00")
             useHistoricalSchema21(connection)
-            before = {row[0]: [tuple(record) for record in connection.execute('SELECT * FROM "' + row[0] + '"')] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('users', 'integrationSecrets', 'pendingSubmissions', 'sqlite_sequence')")}
+            tables = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('users', 'integrationSecrets', 'pendingSubmissions', 'sqlite_sequence')"
+            ).fetchall()
+            before = {}
+            for (table,) in tables:
+                columns = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})")]
+                if table == "transactionTemplates":
+                    columns.remove("displayOrder")
+                columnNames = ", ".join(columns)
+                before[table] = (columnNames, [tuple(row) for row in connection.execute(f"SELECT {columnNames} FROM {table}")])
             with connection:
                 connection.execute("DROP TABLE pendingSubmissions")
                 connection.execute("DROP TABLE integrationSecrets")
@@ -232,14 +241,14 @@ class UserManagementAndMigrationTests(unittest.TestCase):
             connection = connectDatabase(path)
             try:
                 self.assertEqual(schemaVersion, connection.execute("PRAGMA user_version").fetchone()[0])
-                for table, records in before.items():
-                    self.assertEqual(records, [tuple(row)[1:] for row in connection.execute('SELECT * FROM "' + table + '"')])
+                for table, (columnNames, records) in before.items():
+                    self.assertEqual(records, [tuple(row) for row in connection.execute(f"SELECT {columnNames} FROM {table}")])
                 self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM users").fetchone()[0])
                 self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
             finally:
                 connection.close()
-            backups = list((Path(directory) / "backups").glob("pre-migration-v18-to-v31-*.db"))
+            backups = list((Path(directory) / "backups").glob(f"pre-migration-v18-to-v{schemaVersion}-*.db"))
             self.assertEqual(1, len(backups))
             backup = sqlite3.connect(backups[0])
             try:
@@ -247,7 +256,58 @@ class UserManagementAndMigrationTests(unittest.TestCase):
             finally:
                 backup.close()
 
+class CliOwnershipRecoveryTests(PwaFixture, unittest.TestCase):
+    def testRecoveryConfirmationAndFormerOwnerAccess(self):
+        incomingId = createOwner(self.connection, "Incoming", "incoming password", firstName="Incoming")
+        otherLedger = self.connection.execute(
+            "SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (incomingId,)
+        ).fetchone()[0]
+        confirmation = f"TRANSFER {self.ledgerId}"
+
+        def recover(recipientId, disposition, answer):
+            with patch("users.selectRecord", side_effect=[self.ledgerId, recipientId]), patch(
+                "users.input", side_effect=["6", disposition, answer, "0"]
+            ), patch("builtins.print") as output:
+                manageUsers(self.path)
+            return "\n".join(call.args[0] for call in output.call_args_list)
+
+        def roles(ledgerId):
+            return {row["userId"]: (row["role"], row["enabled"]) for row in self.connection.execute(
+                "SELECT userId, role, enabled FROM ledgerAccess WHERE ledgerId = ?", (ledgerId,)
+            )}
+
+        initial = roles(self.ledgerId)
+        cancelled = recover(incomingId, "", self.ledgerId)
+        self.assertEqual(initial, roles(self.ledgerId))
+        self.assertIn("Ownership recovery cancelled.", cancelled)
+        kept = recover(incomingId, "", confirmation)
+        self.assertIn(f"(ID {self.ledgerId})", kept)
+        self.assertIn("Current Owner: Owner", kept)
+        self.assertIn("Incoming Owner: Incoming", kept)
+        self.assertIn("Former Owner after recovery: Owner — Member", kept)
+        self.assertEqual(("member", 1), roles(self.ledgerId)[self.ownerId])
+        self.assertEqual(("owner", 1), roles(self.ledgerId)[incomingId])
+        revoked = recover(self.auditorId, "r", confirmation)
+        self.assertIn("Former Owner after recovery: Incoming — Access revoked", revoked)
+        finalRoles = roles(self.ledgerId)
+        self.assertEqual(("member", 0), finalRoles[incomingId])
+        self.assertEqual(("owner", 1), finalRoles[self.auditorId])
+        self.assertEqual({incomingId: ("owner", 1)}, roles(otherLedger))
+
+
 class CliDeletionTests(PwaFixture, unittest.TestCase):
+    def testDeletingRecipientCancelsPendingOwnershipTransfer(self):
+        from cliDeletion import deleteTarget
+        ledger.bindLedger(self.connection, self.ledgerId, "user", self.ownerId, "Owner")
+        ledger.changeSharingAccess(self.connection, self.auditorId, "member")
+        authVersion = self.connection.execute("SELECT authVersion FROM users WHERE id = ?", (self.ownerId,)).fetchone()[0]
+        transferId = ledger.startOwnershipTransfer(self.connection, self.auditorId, "owner password", authVersion)
+        deleteTarget(self.path, "user", self.auditorId, str(self.auditorId), Path(self.directory.name) / "backups")
+        self.assertEqual("Cancelled", self.connection.execute(
+            "SELECT status FROM ownershipTransfers WHERE id = ?", (transferId,)
+        ).fetchone()[0])
+        self.assertIsNone(self.connection.execute("PRAGMA foreign_key_check").fetchone())
+
     def testDeletionBackupAndUserHistory(self):
         from cliDeletion import deleteTarget
         transactionId = ledger.createTransaction(self.connection, self.accountId, "2026-10-27", "Keep history", self.categoryId, "3")
@@ -289,7 +349,7 @@ class CliDeletionTests(PwaFixture, unittest.TestCase):
 
     def testDeletionCancellationBackupFailureAndRollback(self):
         from cliDeletion import deleteTarget
-        backupDirectory = Path(self.directory.name) / "backups"
+        backupDirectory = Path(self.directory.name) / "deletion-backups"
         with self.assertRaises(ledger.ValidationError):
             deleteTarget(self.path, "ledger", self.ledgerId, "wrong", backupDirectory)
         self.assertFalse(backupDirectory.exists())

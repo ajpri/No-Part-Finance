@@ -23,6 +23,14 @@ testCategoryDefinitions = (
 )
 
 
+def resolveOpenApiReference(contract, item):
+    if "$ref" in item:
+        for key in item["$ref"][2:].split("/"):
+            contract = contract[key]
+        return contract
+    return item
+
+
 def createScenarioCategories(connection):
     """Create explicit category fixtures for tests that exercise the August behavior."""
     categoryIds = {}
@@ -144,10 +152,17 @@ def useHistoricalSchema21(connection):
         if table == "users":
             source = "SELECT u.id, a.role, u.username, u.usernameKey, u.passwordHash, u.authVersion FROM users u JOIN ledgerAccess a ON a.userId=u.id"
         else:
+            if table == "transactionTemplates" and not any(
+                column["name"] == "displayOrder" for column in connection.execute("PRAGMA table_info(transactionTemplates)")
+            ):
+                # The historical table supplies the retired field's original default.
+                columns.remove("displayOrder")
             source = "SELECT " + ", ".join(columns) + f" FROM {table}"
         records = connection.execute(source).fetchall()
         if records:
-            historical.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' for _ in columns)})", [tuple(record) for record in records])
+            columnNames = ", ".join(columns)
+            placeholders = ", ".join("?" for _ in columns)
+            historical.executemany(f"INSERT INTO {table} ({columnNames}) VALUES ({placeholders})", [tuple(record) for record in records])
     for statement in historicalTriggers:
         historical.execute(statement)
     historical.commit()
@@ -158,8 +173,9 @@ def useHistoricalSchema21(connection):
 
 
 def snapshotWithoutLoginTime(connection):
-    """Exclude only the recorded login timestamp, independent of schema column order."""
-    statements = list(connection.iterdump())
+    """Compare business state independently of sign-in and daily backup bookkeeping."""
+    statements = [statement for statement in connection.iterdump()
+                  if not statement.startswith('INSERT INTO "dailyBackupState"')]
     if any(row[1] == "lastLoginAt" for row in connection.execute("PRAGMA table_info(users)")):
         loginTimes = [row[0] for row in connection.execute("SELECT lastLoginAt FROM users WHERE lastLoginAt IS NOT NULL")]
         for index, statement in enumerate(statements):

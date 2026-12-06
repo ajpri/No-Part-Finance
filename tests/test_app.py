@@ -50,6 +50,61 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn("selectableCategoriesWith().length === 0", javascript)
         self.assertNotIn("accounts.length > 0 && categories.length > 0", javascript)
 
+    def testDescriptionSuggestionsRankAndLimitSavedOriginalDescriptions(self):
+        connection = connectDatabase(self.databasePath)
+        try:
+            accountId = createAccount(connection, "Suggestion Cash", "cash")
+            categoryId = ledger.createCategory(connection, "Suggestion Expenses")
+            descriptions = [
+                ("2026-01-01", "Local MCD kiosk"),
+                ("2026-07-03", "Local MCD snacks"),
+                ("2026-02-03", "Mc-DONALD'S"),
+                ("2026-04-01", "McDonald's"),
+                ("2026-04-01", "McDermott"),
+                ("2026-01-02", "M.C.D. Supply"),
+                ("2026-01-03", "McDeli"),
+                ("2026-01-01", "McDrive"),
+                ("2026-01-01", "7-Eleven"),
+                ("2026-02-02", "In-N-Out"),
+                ("2026-02-03", "Burger King"),
+            ]
+            for day, description in descriptions:
+                createTransaction(connection, accountId, day, description, categoryId, "1.00")
+        finally:
+            connection.close()
+
+        def search(typed):
+            response = self.client.get("/api/description-suggestions", query_string={"q": typed})
+            self.assertEqual(200, response.status_code)
+            return response.get_json()
+
+        self.assertEqual(["McDermott", "McDonald's", "McDeli", "M.C.D. Supply"], search("m.C-d"))
+        self.assertEqual(["In-N-Out"], search("in"))
+        self.assertEqual(["In-N-Out"], search("I-N"))
+        self.assertEqual([], search("king"))
+        self.assertEqual(["Mc-DONALD'S"], search("McDonald's"))
+        self.assertEqual(["7-Eleven"], search("7 e"))
+        self.assertEqual([], search("m!"))
+        self.assertEqual([], search("anything else"))
+
+    def testDescriptionSuggestionsRequireAuthenticationAndUseTheSelectedLedger(self):
+        from users import createOwner
+        connection = connectDatabase(self.databasePath)
+        try:
+            foreignOwner = createOwner(connection, "Another user", "another user password", firstName="Another")
+            foreignLedgerId = connection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (foreignOwner,)).fetchone()[0]
+            ledger.bindLedger(connection, foreignLedgerId)
+            accountId = createAccount(connection, "Private Cash", "cash")
+            categoryId = ledger.createCategory(connection, "Private expenses")
+            createTransaction(connection, accountId, "2026-04-01", "Private Store", categoryId, "1.00")
+        finally:
+            connection.close()
+
+        endpoint = "/api/description-suggestions"
+        self.assertEqual(401, self.app.test_client().get(endpoint, query_string={"q": "Private"}).status_code)
+        self.assertEqual([], self.client.get(endpoint, query_string={"q": "Private"}).get_json())
+        self.assertEqual(403, self.client.get(endpoint, query_string={"q": "Private", "ledger": foreignLedgerId}).status_code)
+
     def testMissingTransactionCategoryReturnsAnActionableErrorWithoutWrites(self):
         account = self.client.post("/api/accounts", json={"name": "Checking", "accountClass": "cash"})
         entry = {"accountId": account.get_json()["id"], "date": "2026-11-24", "description": "Purchase", "amount": "8.11"}
@@ -235,15 +290,22 @@ class ApplicationTests(unittest.TestCase):
         self.assertNotIn('id="dashboardPage"', signIn)
         self.assertNotIn('src="/app.js', signIn)
 
-        for path in ("/", "/new", "/transactions", "/budget", "/simulator", "/pending", "/settings"):
+        for path, screen in (
+            ("/", "Dashboard"), ("/new-transaction", "Dashboard"), ("/new-transfer", "Dashboard"),
+            ("/transactions", "Transactions"), ("/budget", "Budget"), ("/simulator", "Simulator"),
+            ("/pending", None), ("/settings", "Settings"),
+        ):
             with self.subTest(path=path):
                 response = self.client.get(path)
                 self.assertEqual(200, response.status_code)
                 html = response.get_data(as_text=True)
-                self.assertIn("<title>No Part Finance</title>", html)
+                pageTitle = f"No Part Finance - {screen}" if screen else "No Part Finance"
+                self.assertIn(f"<title>{pageTitle}</title>", html)
+                if screen:
+                    self.assertIn(f'<h1 class="printOnly">{pageTitle}</h1>', html)
                 self.assertIn('id="dashboardPage"', html)
-                self.assertIn('src="/app.js?v=26.11.30"', html)
-                self.assertIn("<h3>26.11.30</h3>", html)
+                self.assertIn('src="/app.js?v=26.12"', html)
+                self.assertNotIn("Release History", html)
                 self.assertNotIn('src="/authentication.js"', html)
                 self.assertNotIn('name="csrfToken"', html)
                 self.assertNotIn('action="/sign-in"', html)
@@ -263,17 +325,17 @@ class ApplicationTests(unittest.TestCase):
         response = self.client.get("/health")
         self.assertEqual(200, response.status_code)
         self.assertEqual(
-            {"applicationVersion": "26.11.30", "schemaVersion": 31, "status": "ok"},
+            {"applicationVersion": "26.12", "schemaVersion": 32, "status": "ok"},
             response.get_json(),
         )
 
     def testApplicationIdentityIsExposedFromOneVersionValue(self):
         details = self.client.get("/api/application").get_json()
-        self.assertEqual({"name": "No Part Finance", "version": "26.11.30"}, details)
+        self.assertEqual({"name": "No Part Finance", "version": "26.12"}, details)
         response = self.client.get("/")
         html = response.get_data(as_text=True)
         response.close()
-        self.assertIn("<title>No Part Finance</title>", html)
+        self.assertIn("<title>No Part Finance - Dashboard</title>", html)
         self.assertIn('id="applicationVersion"', html)
 
     def testBudgetUsesCompactSortableTableAndEditOnlyDeletion(self):
@@ -287,14 +349,16 @@ class ApplicationTests(unittest.TestCase):
         for removedColumn in ('data-label="Frequency"', 'data-label="Payment Account"', 'data-label="Category"'):
             self.assertNotIn(removedColumn, html)
         self.assertNotIn('id="sinkingFundDisplayOrder"', html)
-        self.assertIn('urlFilters.get("sort")) ? urlFilters.get("sort") : "nextDate"', javascript)
+        self.assertIn('const sortParam = table === "budget" ? "sort"', javascript)
+        self.assertIn('includes(selected) ? selected : "nextDate"', javascript)
         self.assertIn('frequency.className = "secondaryText"', javascript)
         self.assertIn('Monthly ${dollars(plan.monthlyContributionCents)}', javascript)
         self.assertIn('Per paycheck ${plan.perPaycheckContributionCents', javascript)
         self.assertIn("actions.append(create, edit);", javascript)
         self.assertNotIn("actions.append(create, edit, remove);", javascript)
         self.assertIn('id="deleteSinkingFundButton"', html)
-        self.assertIn('window.confirm(`Permanently delete Budget plan', javascript)
+        self.assertIn('`Permanently delete Budget plan "${plan?.name}"?`', javascript)
+        self.assertIn('window.confirm(confirmation)', javascript)
 
     def testMonthlyRecurringPlansHaveSeparateCompactSortableTable(self):
         repositoryPath = Path(__file__).resolve().parents[1]
@@ -507,6 +571,28 @@ class ApplicationTests(unittest.TestCase):
             connection.close()
         self.assertEqual(90, storedOrder)
 
+    def testTemplatesUseCaseInsensitiveAlphabeticalNames(self):
+        def create(name):
+            response = self.client.post("/api/templates", json={"name": name})
+            self.assertEqual(201, response.status_code)
+            return response.get_json()["id"]
+
+        zebra = create("zebra")
+        alpha = create("alpha")
+        uppercaseAlpha = create("Alpha")
+        beta = create("Beta")
+
+        def listOrder():
+            response = self.client.get("/api/templates")
+            self.assertEqual(200, response.status_code)
+            self.assertTrue(all("displayOrder" not in template for template in response.get_json()))
+            return [template["id"] for template in response.get_json()]
+
+        self.assertEqual([alpha, uppercaseAlpha, beta, zebra], listOrder())
+        response = self.client.patch(f"/api/templates/{zebra}", json={"name": "Aardvark"})
+        self.assertEqual(200, response.status_code)
+        self.assertEqual([zebra, alpha, uppercaseAlpha, beta], listOrder())
+
     def testAccountSelectorsUseNativeClassGroupsWithoutRedundantSingleClassGroup(self):
         repositoryPath = Path(__file__).resolve().parents[1]
         javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
@@ -599,20 +685,14 @@ class ApplicationTests(unittest.TestCase):
         modifiedAfter = self.databasePath.stat().st_mtime_ns
         self.assertEqual(3, status["transactionCount"])
         self.assertEqual(3, status["accountCount"])
-        self.assertEqual(31, status["schemaVersion"])
+        self.assertEqual(32, status["schemaVersion"])
         self.assertRegex(status["modifiedLocal"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
         self.assertEqual(modifiedBefore, modifiedAfter)
 
-    def testReleaseHistoryAndPlatformLaunchersAreIncluded(self):
+    def testBackupLinksAndPlatformLaunchersAreIncluded(self):
         repositoryPath = Path(__file__).resolve().parents[1]
         html = (repositoryPath / "index.html").read_text(encoding="utf-8")
         styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        self.assertIn("Release History", html)
-        self.assertNotIn("<h3>26.10</h3>", html)
-        self.assertIn("<h3>Earlier versions</h3>", html)
-        self.assertNotIn("<h3>26.09</h3>", html)
-        self.assertNotIn("<h3>26.08 — Initial Release</h3>", html)
-        self.assertNotIn("<h3>26.09.3</h3>", html)
         self.assertIn('href="/api/package-no-db" download>Download application only</a>', html)
         self.assertIn("Download with database includes this ledger's financial history and credential-free user records.", html)
         self.assertIn(".packageActions { align-items: flex-start; display: flex; flex-direction: column; font-weight: 400;", styles)
@@ -620,9 +700,6 @@ class ApplicationTests(unittest.TestCase):
         self.assertLess(backupSection.index("Create a consistent SQLite backup"), backupSection.index("Download Backup"))
         packageSection = html[html.index("<h3>Application Package</h3>"):html.index("</section>", html.index("<h3>Application Package</h3>"))]
         self.assertLess(packageSection.index("credential-free user records"), packageSection.index(">Download with database<"))
-        self.assertNotIn("26.08.24 —", html)
-        self.assertNotIn("The inspiration behind No Part Finance.", html)
-        self.assertIn("Waitress serving on Windows and Linux", html)
         windowsLauncher = (repositoryPath / "startWindows.bat").read_text(encoding="utf-8")
         linuxLauncher = (repositoryPath / "startLinux.sh").read_text(encoding="utf-8")
         for launcher in (windowsLauncher, linuxLauncher):
@@ -672,9 +749,15 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual([-200, -100], [row["amountCents"] for row in descending])
 
     def testNewRouteAndTransactionTypeFilter(self):
-        newResponse = self.client.get("/new")
-        self.assertEqual(200, newResponse.status_code)
-        newResponse.close()
+        visitor = self.app.test_client()
+        for path in ("/new-transaction", "/new-transfer"):
+            with self.subTest(path=path):
+                self.assertEqual("/sign-in", visitor.get(path).headers["Location"])
+                with self.client.get(path) as entry:
+                    self.assertEqual(200, entry.status_code)
+                    self.assertIn('id="dashboardPage"', entry.get_data(as_text=True))
+        for path in ("/new", "/new/transactions", "/new/offline-shell", "/new.css"):
+            self.assertEqual(404, self.client.get(path).status_code)
         connection = connectDatabase(self.databasePath)
         try:
             cash = createAccount(connection, "Cash", "cash")

@@ -424,6 +424,7 @@ class LedgerManagementTests(unittest.TestCase):
         row = ledger.saveSimulatorRow(self.connection, plan, None, "spend", fromAccountId=account, categoryId=category, label="Existing row", amount="20")
         self.connection.execute("DROP TRIGGER invalidateBrowserSessions")
         self.connection.execute("DROP TABLE browserSessions")
+        self.connection.execute("DROP TABLE ownershipTransfers")
         self.connection.execute("PRAGMA user_version = 25")
         self.connection.commit()
         beforeDump = list(self.connection.iterdump())
@@ -438,7 +439,7 @@ class LedgerManagementTests(unittest.TestCase):
         self.assertEqual(beforeDump, list(self.connection.iterdump()))
         with patch.object(ledger, "migrateToVersion27"), patch.object(ledger, "migrateToVersion28"):
             ledger.initializeDatabase(self.path)
-        self.assertEqual(31, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
         for table, recordedRows in beforeRows.items():
             self.assertEqual(recordedRows, [tuple(row) for row in self.connection.execute(f"SELECT * FROM {table}")], table)
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'auditsimulator*'").fetchone()[0])
@@ -597,6 +598,7 @@ class LedgerManagementTests(unittest.TestCase):
         self.connection.execute("DROP TABLE browserSessions")
         self.connection.execute("ALTER TABLE users DROP COLUMN enabled")
         self.connection.execute("ALTER TABLE ledgerAccess DROP COLUMN enabled")
+        self.connection.execute("DROP TABLE ownershipTransfers")
         self.connection.execute("PRAGMA user_version = 22")
         self.connection.commit()
         before = list(self.connection.iterdump())
@@ -1047,6 +1049,100 @@ class LedgerNameTests(LedgerNameFixture, unittest.TestCase):
             self.assertEqual("Portable name", exported.execute("SELECT name FROM ledgers").fetchone()[0])
 
 class SharingTests(SharingFixture, unittest.TestCase):
+    def testLedgerPreferencesAreOwnerManagedAndChangePresentationWithoutMoneyWrites(self):
+        owner = self.login()
+        member = self.accept(self.invite(client=owner))
+        selected = {"X-Ledger-ID": self.ledgerId}
+        other = {"X-Ledger-ID": self.otherLedger}
+        defaults = owner.get("/api/session", headers=selected).get_json()["ledgerPreferences"]
+        self.assertEqual(("USD", "en-US", 1), (defaults["displayCurrency"], defaults["locale"], defaults["fiscalYearStartMonth"]))
+        cash = ledger.createAccount(self.connection, "Fixture cash", "cash", openingBalance="1234.56")
+        category = ledger.createCategory(self.connection, "Fixture expenses")
+        transaction = ledger.createTransaction(self.connection, cash, "2026-07-04", "Fixture purchase", category, "125.35")
+        payload = {"displayCurrency": "EUR", "locale": "de-DE", "fiscalYearStartMonth": 7}
+        path = "/api/ledger/preferences"
+        self.assertEqual(403, member.put(path, headers=selected, json=payload).status_code)
+        for invalid in ({"displayCurrency": "JPY"}, {"fiscalYearStartMonth": 0}, {"fiscalYearStartMonth": True}, {"locale": "not-a-locale"}):
+            self.assertEqual(400, owner.put(path, headers=selected, json={**payload, **invalid}).status_code)
+        self.assertEqual(defaults, owner.get("/api/session", headers=selected).get_json()["ledgerPreferences"])
+        saved = owner.put(path, headers=selected, json=payload)
+        self.assertEqual(200, saved.status_code, saved.get_json())
+        self.assertEqual("€", saved.get_json()["currencySymbol"])
+        self.assertEqual(saved.get_json(), member.get("/api/session", headers=selected).get_json()["ledgerPreferences"])
+        self.assertEqual(defaults, member.get("/api/session", headers=other).get_json()["ledgerPreferences"])
+        self.assertEqual(-12535, self.connection.execute("SELECT amountCents FROM transactions WHERE id = ?", (transaction,)).fetchone()[0])
+        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        report = owner.get("/transactions/print?period=all", headers=selected)
+        self.assertEqual(200, report.status_code)
+        self.assertIn("125,35\u00a0€", report.text)
+        self.assertIn("04.07.2026", report.text)
+        keyId = ledger.createIntegrationSecret(self.connection, "Fixture agent")
+        secret = self.connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (keyId,)).fetchone()[0]
+        bearer = {"Authorization": "Bearer " + secret}
+        export = self.application.test_client().get("/api/integration/read/transactions.csv?period=all", headers=bearer)
+        self.assertIn("2026-07-04,Fixture cash,Fixture purchase,Fixture expenses,125.35", export.text)
+        settings = self.application.test_client().get("/api/integration/read/settings", headers=bearer).get_json()
+        self.assertEqual(("EUR", "de-DE", "7"), (settings["displayCurrency"], settings["locale"], settings["fiscalYearStartMonth"]))
+        from datetime import date
+        with patch("app.date") as requestedDate:
+            requestedDate.today.return_value = date(2027, 2, 1)
+            dashboard = owner.get("/api/dashboard?period=fiscalYearToDate", headers=selected).get_json()
+            self.assertEqual(("2026-07-01", "2027-02-01", 12535),
+                             (dashboard["periodStart"], dashboard["periodEnd"], dashboard["expensesCents"]))
+            history = self.application.test_client().get("/api/integration/read/transactions?period=fiscalYearToDate", headers=bearer).get_json()
+            self.assertEqual([transaction], [event["id"] for event in history["transactions"]])
+            previous = self.application.test_client().get("/api/integration/read/transactions.csv?period=lastFiscalYear", headers=bearer)
+            self.assertEqual("Date,Account,Description,Category,Amount", previous.text.strip())
+
+    def testOwnershipHandoffTransfersOwnerRightsOnlyAfterRecipientAcceptance(self):
+        owner = self.login()
+        recipient = self.accept(self.invite(client=owner))
+        invitationPath = "/api/sharing/ownership-transfer"
+        incomingPath = "/api/ownership-transfers"
+        payload = {"recipientUserId": self.otherOwner, "currentPassword": "owner password"}
+        self.assertEqual([], recipient.get(incomingPath).get_json())
+        self.assertTrue(next(entry for entry in owner.get("/api/sharing").get_json()["members"]
+                             if entry["id"] == self.otherOwner)["ownershipTransferEligible"])
+        badPassword = owner.post(invitationPath, json={**payload, "currentPassword": "wrong"})
+        self.assertEqual(400, badPassword.status_code)
+        self.assertNotIn("wrong", badPassword.text)
+        self.assertEqual(403, recipient.post(invitationPath, json=payload, headers={"X-Ledger-ID": self.ledgerId}).status_code)
+        response = owner.post(invitationPath, json=payload)
+        self.assertEqual(201, response.status_code, response.get_json())
+        transferId = response.get_json()["id"]
+        decisionPath = f"{incomingPath}/{transferId}/decision"
+        pending, = recipient.get(incomingPath).get_json()
+        self.assertEqual((transferId, self.ledgerId, "Owner", "Other"),
+                         (pending["id"], pending["ledgerId"], pending["ownerUsername"], pending["recipientUsername"]))
+        self.assertEqual([], owner.get(incomingPath).get_json())
+        self.assertEqual(400, owner.post(decisionPath, json={"decision": "accept"}).status_code)
+        self.assertEqual(403, recipient.get("/api/backup", headers={"X-Ledger-ID": self.ledgerId}).status_code)
+        response = recipient.post(decisionPath, json={"decision": "accept"})
+        self.assertEqual(200, response.status_code, response.get_json())
+        self.assertEqual(self.ledgerId, response.get_json()["ledgerId"])
+        for client, role in ((owner, "member"), (recipient, "owner")):
+            self.assertEqual(role, client.get("/api/session", headers={"X-Ledger-ID": self.ledgerId}).get_json()["role"])
+        self.assertEqual(403, owner.get("/api/backup").status_code)
+        self.assertEqual(403, owner.put("/api/ledger", json={"name": "Denied"}).status_code)
+        self.assertEqual(200, recipient.put("/api/ledger", json={"name": "Owned"},
+                                           headers={"X-Ledger-ID": self.ledgerId}).status_code)
+        self.assertEqual("owner", recipient.get("/api/session", headers={"X-Ledger-ID": self.otherLedger}).get_json()["role"])
+        self.assertEqual(409, recipient.post(decisionPath, json={"decision": "accept"}).status_code)
+        self.assertEqual([], recipient.get(incomingPath).get_json())
+
+    def testOwnershipHandoffPasswordAttemptsAreLimited(self):
+        owner = self.login()
+        self.accept(self.invite(client=owner))
+        path = "/api/sharing/ownership-transfer"
+        payload = {"recipientUserId": self.otherOwner, "currentPassword": "bad password"}
+        for _ in range(5):
+            response = owner.post(path, json=payload)
+            self.assertEqual(400, response.status_code)
+        response = owner.post(path, json={**payload, "currentPassword": "owner password"})
+        self.assertEqual(429, response.status_code)
+        self.assertGreater(int(response.headers["Retry-After"]), 0)
+        self.assertIsNone(owner.get("/api/sharing").get_json()["ownershipTransfer"])
+
     def testMemberParityIsolationRevocationAndReinvitation(self):
         ownerClient = self.login()
         cash = ledger.createAccount(self.connection, "Cash", "cash", openingBalance="100")

@@ -11,7 +11,7 @@ from pathlib import Path
 from platformConfiguration import configurationSample
 
 
-applicationVersion = "26.11.30"
+applicationVersion = "26.12"
 archiveRootName = "No-Part-Finance"
 includedFiles = (
     "app.py",
@@ -31,6 +31,8 @@ includedFiles = (
     "assets/README.md",
     "database.py",
     "index.html",
+    "reportPrint.html",
+    "print.css",
     "styles.css",
     "requirements.txt",
     "startWindows.bat",
@@ -55,6 +57,7 @@ includedFiles = (
     "tests/test_app.py",
     "tests/test_budget.py",
     "tests/test_configuration.py",
+    "tests/test_daily_backups.py",
     "tests/test_database.py",
     "tests/test_frontend.py",
     "tests/test_hardening.py",
@@ -65,6 +68,7 @@ includedFiles = (
     "tests/test_money_operations.py",
     "tests/test_notifications.py",
     "tests/test_offline.py",
+    "tests/test_ownership_database.py",
     "tests/test_packaging.py",
     "tests/test_password_recovery.py",
     "tests/test_pending.py",
@@ -73,6 +77,7 @@ includedFiles = (
     "tests/test_recovery_migration.py",
     "tests/test_recovery_routes.py",
     "tests/test_reporting.py",
+    "tests/test_savings_goals.py",
     "tests/test_sessions.py",
     "tests/test_startup_serving.py",
     "tests/test_support.py",

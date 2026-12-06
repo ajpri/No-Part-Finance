@@ -4,6 +4,7 @@ Balances are derived from an account offset plus its transaction amounts. Money 
 stored only as integer cents.
 """
 
+import hashlib
 import sqlite3
 import tempfile
 import logging
@@ -13,13 +14,34 @@ import secrets
 import time
 import unicodedata
 from calendar import monthrange
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from uuid import uuid4
 
 
-schemaVersion = 31
+schemaVersion = 32
+
+ledgerCurrencyOptions = {
+    "USD": ("US dollar", "$"),
+    "CAD": ("Canadian dollar", "CA$"),
+    "EUR": ("Euro", "€"),
+    "GBP": ("British pound", "£"),
+    "AUD": ("Australian dollar", "A$"),
+    "NZD": ("New Zealand dollar", "NZ$"),
+    "CHF": ("Swiss franc", "CHF "),
+    "MXN": ("Mexican peso", "MX$"),
+}
+ledgerLocaleOptions = {
+    "en-US": ("English (United States)", ",", ".", False, "%Y-%m-%d"),
+    "en-GB": ("English (United Kingdom)", ",", ".", False, "%d/%m/%Y"),
+    "en-CA": ("English (Canada)", ",", ".", False, "%Y-%m-%d"),
+    "en-AU": ("English (Australia)", ",", ".", False, "%d/%m/%Y"),
+    "de-DE": ("German (Germany)", ".", ",", True, "%d.%m.%Y"),
+    "fr-FR": ("French (France)", "\u202f", ",", True, "%d/%m/%Y"),
+}
+ledgerPreferenceDefaults = {"displayCurrency": "USD", "fiscalYearStartMonth": 1, "locale": "en-US"}
 
 
 class ValidationError(ValueError):
@@ -117,7 +139,6 @@ CREATE TABLE IF NOT EXISTS transactionTemplates (
     categoryId INTEGER REFERENCES categories(id) ON DELETE RESTRICT,
     enteredAmountCents INTEGER CHECK (enteredAmountCents IS NULL OR (typeof(enteredAmountCents) = 'integer' AND enteredAmountCents != 0)),
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-    displayOrder INTEGER NOT NULL DEFAULT 0,
     prefillAmount INTEGER NOT NULL DEFAULT 1 CHECK (prefillAmount IN (0, 1))
 );
 
@@ -207,7 +228,7 @@ def enableTestDatabaseGuard():
     testDatabaseGuardEnabled = True
 
 
-def connectDatabase(databasePath):
+def connectDatabase(databasePath, *, dailyBackups=False):
     """Open a connection with the integrity settings required by the ledger."""
     resolvedDatabasePath = Path(databasePath).resolve()
     productionDatabasePath = (Path(__file__).resolve().parent / "finance.db").resolve()
@@ -217,7 +238,76 @@ def connectDatabase(databasePath):
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     installLedgerContext(connection)
+    if dailyBackups:
+        connection.dailyBackupDatabase = resolvedDatabasePath
     return connection
+
+
+def ledgerPreferences(connection):
+    requireLedger(connection)
+    settings = dict(connection.execute("""SELECT key, value FROM scopedapplicationSettings
+        WHERE key IN ('displayCurrency', 'fiscalYearStartMonth', 'locale')""").fetchall())
+    currency = settings.get("displayCurrency", ledgerPreferenceDefaults["displayCurrency"])
+    locale = settings.get("locale", ledgerPreferenceDefaults["locale"])
+    fiscalMonth = settings.get("fiscalYearStartMonth", "1")
+    if currency not in ledgerCurrencyOptions:
+        currency = ledgerPreferenceDefaults["displayCurrency"]
+    if locale not in ledgerLocaleOptions:
+        locale = ledgerPreferenceDefaults["locale"]
+    return {
+        "displayCurrency": currency, "locale": locale,
+        "fiscalYearStartMonth": int(fiscalMonth) if isinstance(fiscalMonth, str) and re.fullmatch(r"[1-9]|1[0-2]", fiscalMonth) else 1,
+        "currencySymbol": ledgerCurrencyOptions[currency][1],
+        "currencyAfterAmount": ledgerLocaleOptions[locale][3],
+    }
+
+
+def saveLedgerPreferences(connection, preferences):
+    if not isinstance(preferences, dict) or set(preferences) != set(ledgerPreferenceDefaults):
+        raise ValidationError("Submit display currency, fiscal year start month, and locale")
+    if not isinstance(preferences["displayCurrency"], str) or preferences["displayCurrency"] not in ledgerCurrencyOptions:
+        raise ValidationError("Choose a supported currency", field="displayCurrency")
+    if type(preferences["fiscalYearStartMonth"]) is not int or not 1 <= preferences["fiscalYearStartMonth"] <= 12:
+        raise ValidationError("Choose a fiscal year start month", field="fiscalYearStartMonth")
+    if not isinstance(preferences["locale"], str) or preferences["locale"] not in ledgerLocaleOptions:
+        raise ValidationError("Choose a supported locale", field="locale")
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        requireOwnerActor(connection)
+        previous = ledgerPreferences(connection)
+        connection.executemany("""INSERT INTO applicationSettings (key, value) VALUES (?, ?)
+            ON CONFLICT(ledgerId, key) DO UPDATE SET value = excluded.value""",
+            [(key, str(value)) for key, value in preferences.items() if previous[key] != value])
+        return ledgerPreferences(connection)
+
+
+def formatLedgerNumber(hundredths, preferences=None, *, grouped=True):
+    locale = preferences["locale"] if preferences else "en-US"
+    _, separator, decimal, _, _ = ledgerLocaleOptions[locale]
+    whole, fraction = divmod(abs(hundredths), 100)
+    digits = f"{whole:,}".replace(",", separator) if grouped else str(whole)
+    return f"{'-' if hundredths < 0 else ''}{digits}{decimal}{fraction:02d}"
+
+
+def formatLedgerMoney(cents, preferences=None, signed=False):
+    if cents is None:
+        return "—"
+    number = formatLedgerNumber(abs(cents), preferences)
+    sign = "-" if cents < 0 else "+" if signed and cents > 0 else ""
+    symbol = preferences["currencySymbol"] if preferences else "$"
+    if preferences and preferences["currencyAfterAmount"]:
+        return f"{sign}{number}\u00a0{symbol.strip()}"
+    return f"{sign}{symbol}{number}"
+
+
+def formatLedgerDate(value, preferences):
+    if not value or preferences["locale"] == "en-US":
+        return value
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        return value
+    return day.strftime(ledgerLocaleOptions[preferences["locale"]][4])
 
 
 def localTimestamp(timestamp, includeOffset=False):
@@ -228,7 +318,15 @@ def localTimestamp(timestamp, includeOffset=False):
     return localTime.strftime(pattern)
 
 
-def initializeDatabase(databasePath):
+def hasTable(connection, table):
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone() is not None
+
+
+def isUnpublishedVersion33(connection, version):
+    return version == 33 and hasTable(connection, "dailyBackupState") and hasTable(connection, "deviceLabels")
+
+
+def initializeDatabase(databasePath, *, allowUnpublishedVersion33=False):
     """Create or upgrade the schema without changing user-owned configuration."""
     databasePath = Path(databasePath)
     databasePath.parent.mkdir(parents=True, exist_ok=True)
@@ -240,7 +338,8 @@ def initializeDatabase(databasePath):
         hasSchema = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts'"
         ).fetchone()
-        if currentVersion > schemaVersion:
+        normalizeDraft = allowUnpublishedVersion33 and hasSchema and isUnpublishedVersion33(connection, currentVersion)
+        if currentVersion > schemaVersion and not normalizeDraft:
             raise RuntimeError(
                 f"Database schema version {currentVersion} is newer than supported version {schemaVersion}"
             )
@@ -248,7 +347,11 @@ def initializeDatabase(databasePath):
         needsSessionSchema = hasSchema and currentVersion == 31 and not connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'browserSessions'"
         ).fetchone()
-        if hasSchema and (currentVersion < schemaVersion or needsSessionSchema):
+        # An early 26.12 draft used 32 for daily-backup tracking alone.
+        needsVersion32 = schemaVersion >= 32 and (
+            currentVersion < 32 or normalizeDraft or (currentVersion == 32 and version32SchemaNeedsCompletion(connection))
+        )
+        if hasSchema and (currentVersion < schemaVersion or needsSessionSchema or needsVersion32):
             integrityResult = connection.execute("PRAGMA integrity_check").fetchone()[0]
             if integrityResult != "ok":
                 raise RuntimeError(f"Pre-migration database integrity check failed: {integrityResult}")
@@ -358,7 +461,9 @@ def initializeDatabase(databasePath):
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 migrateBrowserSessions(connection)
-        connection.execute(f"PRAGMA user_version = {schemaVersion}")
+        if needsVersion32:
+            migrateToVersion32(connection)
+            installLedgerContext(connection)
         connection.commit()
         foreignKeyFailure = connection.execute("PRAGMA foreign_key_check").fetchone()
         integrityResult = connection.execute("PRAGMA integrity_check").fetchone()[0]
@@ -1287,12 +1392,12 @@ def cashMinimumValues(accountClass, minimumBalance, minimumCautionPercent):
     return minimumBalanceCents, cautionPercent
 
 
-def utilizationStatus(owedCents, limitCents, accessibleLabel):
+def utilizationStatus(owedCents, limitCents, accessibleLabel, preferences=None):
     if not limitCents:
         return None
     owedCents = max(0, owedCents)
     basisPoints = (owedCents * 10000 + limitCents // 2) // limitCents
-    percentageLabel = f"{basisPoints // 100}.{basisPoints % 100:02d}%"
+    percentageLabel = f"{formatLedgerNumber(basisPoints, preferences, grouped=False)}%"
     # Classify the exact ratio; display rounding must never change threshold state.
     state = "green" if owedCents * 100 < limitCents * 30 else "yellow" if owedCents * 100 < limitCents * 50 else "red"
     return {
@@ -1303,7 +1408,7 @@ def utilizationStatus(owedCents, limitCents, accessibleLabel):
     }
 
 
-def minimumStatus(minimumBalanceCents, cautionPercent, balanceCents):
+def minimumStatus(minimumBalanceCents, cautionPercent, balanceCents, preferences=None):
     if minimumBalanceCents is None:
         return None
     greenThresholdCents = (minimumBalanceCents * (100 + cautionPercent) + 99) // 100
@@ -1312,10 +1417,9 @@ def minimumStatus(minimumBalanceCents, cautionPercent, balanceCents):
     if differenceCents == 0:
         label = "At minimum"
     elif differenceCents > 0:
-        label = f"${differenceCents // 100:,}.{differenceCents % 100:02d} above minimum"
+        label = f"{formatLedgerMoney(differenceCents, preferences)} above minimum"
     else:
-        belowCents = -differenceCents
-        label = f"${belowCents // 100:,}.{belowCents % 100:02d} below minimum"
+        label = f"{formatLedgerMoney(-differenceCents, preferences)} below minimum"
     return {"state": state, "label": label, "greenThresholdCents": greenThresholdCents}
 
 
@@ -1412,6 +1516,8 @@ def updateAccount(connection, accountId, name, accountClass, accountSubtype=None
                  minimumBalanceCents, minimumCautionPercent, utilizationWarningBasisPoints, int(pinnedForSelection and active), accountId),
             )
     except sqlite3.IntegrityError as error:
+        if "savings goals first" in str(error):
+            raise ValidationError(str(error)) from error
         raise ValidationError("Account name must be unique") from error
 
 
@@ -1584,7 +1690,7 @@ def deleteCategory(connection, categoryId):
         connection.execute("DELETE FROM categories WHERE ledgerId = currentLedgerId() AND (id = ?)", (categoryId,))
 
 
-def reportingPeriod(period, startDate=None, endDate=None, today=None):
+def reportingPeriod(period, startDate=None, endDate=None, today=None, fiscalYearStartMonth=1):
     today = today or date.today()
     if period == "thisMonth":
         periodStart = today.replace(day=1)
@@ -1604,6 +1710,14 @@ def reportingPeriod(period, startDate=None, endDate=None, today=None):
         else:
             periodEnd = currentQuarterStart - timedelta(days=1)
             periodStart = periodEnd.replace(month=periodEnd.month - 2, day=1)
+    elif period in ("fiscalYearToDate", "lastFiscalYear"):
+        fiscalYear = today.year - int(today.month < fiscalYearStartMonth)
+        fiscalStart = date(fiscalYear, fiscalYearStartMonth, 1)
+        if period == "fiscalYearToDate":
+            periodStart, periodEnd = fiscalStart, today
+        else:
+            periodStart = fiscalStart.replace(year=fiscalYear - 1)
+            periodEnd = fiscalStart - timedelta(days=1)
     elif period == "yearToDate":
         periodStart = today.replace(month=1, day=1)
         periodEnd = today
@@ -1665,15 +1779,21 @@ def accountChangeGroups(accountResults):
     return groups
 
 
-def dashboardReport(connection, period="thisMonth", startDate=None, endDate=None, today=None):
-    requireLedger(connection)
-    today = today or date.today()
-    periodStart, periodEnd, dayCount = reportingPeriod(period, startDate, endDate, today)
+def lastYearHasTransactions(connection, today):
     lastYearStart, lastYearEnd, _ = reportingPeriod("lastYear", today=today)
-    lastYearAvailable = connection.execute(
+    return connection.execute(
         "SELECT 1 FROM scopedtransactions WHERE date BETWEEN ? AND ? LIMIT 1",
         (lastYearStart, lastYearEnd),
     ).fetchone() is not None
+
+
+def dashboardReport(connection, period="thisMonth", startDate=None, endDate=None, today=None):
+    requireLedger(connection)
+    today = today or date.today()
+    periodStart, periodEnd, dayCount = reportingPeriod(
+        period, startDate, endDate, today, ledgerPreferences(connection)["fiscalYearStartMonth"]
+    )
+    lastYearAvailable = lastYearHasTransactions(connection, today)
     invalidRollups = connection.execute(
         """SELECT c.name FROM scopedcategories c
            WHERE EXISTS (SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id)
@@ -1909,45 +2029,55 @@ def optionalTemplateValues(connection, accountId, description, categoryId, enter
     return account, description, category, amountCents
 
 
-def createTemplate(connection, name, accountId, description, categoryId, enteredAmount, displayOrder=0, prefillAmount=True):
+def prepareTemplateValues(connection, name, accountId, description, categoryId, enteredAmount):
     requireLedger(connection)
-    name = requireText(name, "Template name")
-    account, description, category, amountCents = optionalTemplateValues(
-        connection, accountId, description, categoryId, enteredAmount
-    )
+    name = requireText(name, "Template name", field="name")
+    return (name, *optionalTemplateValues(connection, accountId, description, categoryId, enteredAmount))
+
+
+def createTemplate(connection, name, accountId, description, categoryId, enteredAmount, prefillAmount=True):
+    values = prepareTemplateValues(connection, name, accountId, description, categoryId, enteredAmount)
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        return insertTemplate(connection, *values, prefillAmount)
+
+
+def insertTemplate(connection, name, account, description, category, amountCents, prefillAmount=True):
+    if account is not None:
+        getAccount(connection, account["id"], activeRequired=True)
+    if category is not None:
+        getSelectableCategory(connection, category["id"])
     try:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if category is not None:
-                getSelectableCategory(connection, category["id"])
-            cursor = connection.execute(
-                """
-                INSERT INTO transactionTemplates
-                    (name, accountId, description, categoryId, enteredAmountCents, displayOrder, prefillAmount)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (name, account["id"] if account else None, description,
-                 category["id"] if category else None, amountCents, integerFieldValue(displayOrder, "Display order must be an integer"), 1 if prefillAmount else 0),
-            )
+        cursor = connection.execute(
+            """
+            INSERT INTO transactionTemplates
+                (name, accountId, description, categoryId, enteredAmountCents, prefillAmount)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (name, account["id"] if account else None, description, category["id"] if category else None,
+             amountCents, 1 if prefillAmount else 0),
+        )
         return cursor.lastrowid
-    except ValidationError:
-        raise
     except sqlite3.IntegrityError as error:
         if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
             raise ValidationError("That template name is already in use.", field="name") from error
         raise
 
 
-def updateTemplate(connection, templateId, name, accountId, description, categoryId, enteredAmount, displayOrder=0, active=True, prefillAmount=True):
+def updateTemplate(connection, templateId, name, accountId, description, categoryId, enteredAmount, active=True, prefillAmount=True):
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        writeTemplate(connection, templateId, name, accountId, description, categoryId, enteredAmount,
+                      active, prefillAmount)
+
+
+def writeTemplate(connection, templateId, name, accountId, description, categoryId, enteredAmount,
+                  active, prefillAmount):
     requireLedger(connection)
-    existing = connection.execute(
-        "SELECT * FROM scopedtransactionTemplates WHERE id = ?", (templateId,)
-    ).fetchone()
-    if not existing:
+    if not connection.execute("SELECT 1 FROM scopedtransactionTemplates WHERE id = ?", (templateId,)).fetchone():
         raise ValidationError("Template does not exist")
-    name = requireText(name, "Template name")
-    account, description, category, amountCents = optionalTemplateValues(
-        connection, accountId, description, categoryId, enteredAmount
+    name, account, description, category, amountCents = prepareTemplateValues(
+        connection, name, accountId, description, categoryId, enteredAmount
     )
     if connection.execute(
         "SELECT 1 FROM scopedsinkingFundPlans WHERE templateId = ? AND active = 1", (templateId,)
@@ -1968,27 +2098,54 @@ def updateTemplate(connection, templateId, name, accountId, description, categor
         if not remainsComplete:
             raise ValidationError("Archive or remove the active expected income plan before making this template incomplete")
     try:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if category is not None:
-                getSelectableCategory(connection, category["id"])
-            connection.execute(
-                """
-                UPDATE transactionTemplates
-                SET name = ?, accountId = ?, description = ?, categoryId = ?,
-                    enteredAmountCents = ?, displayOrder = ?, active = ?, prefillAmount = ?
-                WHERE ledgerId = currentLedgerId() AND (id = ?
-                )""",
-                (name, account["id"] if account else None, description,
-                 category["id"] if category else None, amountCents,
-                 integerFieldValue(displayOrder, "Display order must be an integer"), 1 if active else 0, 1 if prefillAmount else 0, templateId),
-            )
-    except ValidationError:
-        raise
+        connection.execute(
+            """
+            UPDATE transactionTemplates SET name = ?, accountId = ?, description = ?, categoryId = ?,
+                enteredAmountCents = ?, active = ?, prefillAmount = ?
+            WHERE ledgerId = currentLedgerId() AND id = ?
+            """,
+            (name, account["id"] if account else None, description, category["id"] if category else None,
+             amountCents, 1 if active else 0, 1 if prefillAmount else 0, templateId),
+        )
     except sqlite3.IntegrityError as error:
         if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
             raise ValidationError("That template name is already in use.", field="name") from error
         raise
+
+
+def budgetTemplateEditVersion(template):
+    fields = ("id", "name", "accountId", "description", "categoryId", "enteredAmountCents", "active", "prefillAmount")
+    return hashlib.sha256(json.dumps([template[field] for field in fields]).encode()).hexdigest()
+
+
+def saveBudgetPlanTemplate(connection, templateId, draft, linkedTemplateId=None):
+    if draft is None:
+        return integerFieldValue(templateId, "Template ID must be an integer", optional=linkedTemplateId is None)
+    if not isinstance(draft, dict):
+        raise ValidationError("Enter valid template details.", field="templateId")
+    if linkedTemplateId is not None and draft.get("linkedTemplateId") != linkedTemplateId:
+        raise SubmissionConflict("This Budget item changed. Refresh Budget and reopen it.")
+    for field in ("name", "description"):
+        if not isinstance(draft.get(field), str) or not draft[field].strip():
+            raise ValidationError("Template name is required" if field == "name" else "Description is required", field=field)
+    if draft.get("categoryId") in (None, ""):
+        raise ValidationError("Choose a template category.", field="categoryId")
+    # A Budget amount must be positive even though an ordinary template may
+    # represent a refund or an income reversal.
+    parseMoneyCents(draft.get("amount"), positiveOnly=True, field="amount")
+    if "prefillAmount" in draft and type(draft["prefillAmount"]) is not bool:
+        raise ValidationError("Prefill Amount must be Boolean.", field="prefillAmount")
+    values = tuple(draft.get(field) for field in ("name", "accountId", "description", "categoryId", "amount"))
+    if templateId in (None, ""):
+        return insertTemplate(connection, *prepareTemplateValues(connection, *values),
+                              prefillAmount=draft.get("prefillAmount", True))
+    templateId = integerFieldValue(templateId, "Template ID must be an integer")
+    template = connection.execute("SELECT * FROM scopedtransactionTemplates WHERE id = ?", (templateId,)).fetchone()
+    if not template or draft.get("editVersion") != budgetTemplateEditVersion(template):
+        raise SubmissionConflict("This template changed. Refresh Budget and reopen it.")
+    writeTemplate(connection, templateId, *values, template["active"],
+                  draft.get("prefillAmount", template["prefillAmount"]))
+    return templateId
 
 
 def deleteTemplate(connection, templateId):
@@ -2186,29 +2343,33 @@ def validateCompleteIncomeTemplate(connection, templateId):
     return template
 
 
-def createExpectedIncomePlan(connection, templateId, expectedDate):
-    requireLedger(connection)
-    validateCompleteIncomeTemplate(connection, templateId)
-    validateDate(expectedDate)
+def createExpectedIncomePlan(connection, templateId, expectedDate, *, templateDraft=None):
     with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        requireLedger(connection)
+        validateDate(expectedDate, field="expectedDate")
+        templateId = saveBudgetPlanTemplate(connection, templateId, templateDraft)
+        validateCompleteIncomeTemplate(connection, templateId)
         cursor = connection.execute(
             "INSERT INTO expectedIncomePlans (templateId, expectedDate) VALUES (?, ?)",
             (templateId, expectedDate),
         )
-    return cursor.lastrowid
+        return cursor.lastrowid
 
 
-def updateExpectedIncomePlan(connection, planId, templateId, expectedDate, active=True):
-    requireLedger(connection)
-    if not connection.execute("SELECT 1 FROM scopedexpectedIncomePlans WHERE id = ?", (planId,)).fetchone():
-        raise ValidationError("Expected income plan does not exist")
-    templateId = integerFieldValue(templateId, "Template ID must be an integer")
-    if active:
-        validateCompleteIncomeTemplate(connection, templateId)
-    validateDate(expectedDate)
+def updateExpectedIncomePlan(connection, planId, templateId, expectedDate, active=True, *, templateDraft=None):
     with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        requireLedger(connection)
+        plan = connection.execute("SELECT templateId FROM scopedexpectedIncomePlans WHERE id = ?", (planId,)).fetchone()
+        if not plan:
+            raise ValidationError("Expected income plan does not exist")
+        validateDate(expectedDate, field="expectedDate")
+        templateId = saveBudgetPlanTemplate(connection, templateId, templateDraft, plan["templateId"])
+        if active or templateDraft is not None:
+            validateCompleteIncomeTemplate(connection, templateId)
         connection.execute(
-            "UPDATE expectedIncomePlans SET templateId = ?, expectedDate = ?, active = ? WHERE ledgerId = currentLedgerId() AND (id = ?)",
+            "UPDATE expectedIncomePlans SET templateId = ?, expectedDate = ?, active = ? WHERE ledgerId = currentLedgerId() AND id = ?",
             (templateId, expectedDate, 1 if active else 0, planId),
         )
 
@@ -2675,6 +2836,7 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
             accountId,
         ),
     )
+    preferences = ledgerPreferences(connection)
     for accountId in groupedAccountOrder:
         account = balances[accountId]; change = changes.get(accountId, 0)
         if account["accountClass"] == "system":
@@ -2687,11 +2849,11 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
             "projectedBalanceCents": projectedBalanceCents,
             "bufferCents": bufferCentsByAccount.get(accountId, 0),
         }
-        result["minimumStatus"] = minimumStatus(account["minimumBalanceCents"], account["minimumCautionPercent"], projectedBalanceCents)
+        result["minimumStatus"] = minimumStatus(account["minimumBalanceCents"], account["minimumCautionPercent"], projectedBalanceCents, preferences)
         if account["accountClass"] == "credit" and account["accountSubtype"] == "Credit Card" and account["creditLimitCents"]:
             owedCents = max(0, -projectedBalanceCents)
             result["projectedUtilization"] = utilizationStatus(
-                owedCents, account["creditLimitCents"], f"{account['name']} projected utilization"
+                owedCents, account["creditLimitCents"], f"{account['name']} projected utilization", preferences
             )
         else:
             result["projectedUtilization"] = None
@@ -2704,23 +2866,27 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
     return {"plans": plans, "plan": selected, "reimbursementCategoryId": reimbursementCategoryId}
 
 
-def createSinkingFundPlan(connection, templateId, frequency, expectedDate):
-    requireLedger(connection)
-    if frequency not in {"monthly", "quarterly", "yearly"}:
-        raise ValidationError("Frequency must be Monthly, Quarterly, or Yearly")
-    if frequency != "monthly" and not connection.execute("SELECT 1 FROM scopedapplicationSettings WHERE key = 'paychecksPerYear'").fetchone():
-        raise ValidationError("Set Paychecks Per Year before creating a Sinking Fund plan")
-    validateCompleteExpenseTemplate(connection, templateId)
-    validateDate(expectedDate)
+def createSinkingFundPlan(connection, templateId, frequency, expectedDate, *, templateDraft=None):
     try:
         with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            requireLedger(connection)
+            if not isinstance(frequency, str) or frequency not in {"monthly", "quarterly", "yearly"}:
+                raise ValidationError("Frequency must be Monthly, Quarterly, or Yearly", field="frequency")
+            if frequency != "monthly" and not connection.execute("SELECT 1 FROM scopedapplicationSettings WHERE key = 'paychecksPerYear'").fetchone():
+                raise ValidationError("Set Paychecks Per Year before creating a Sinking Fund plan", field="frequency")
+            validateDate(expectedDate, field="expectedDate")
+            templateId = saveBudgetPlanTemplate(connection, templateId, templateDraft)
+            validateCompleteExpenseTemplate(connection, templateId)
             cursor = connection.execute(
                 "INSERT INTO sinkingFundPlans (templateId, frequency, expectedDate) VALUES (?, ?, ?)",
                 (templateId, frequency, expectedDate),
             )
-        return cursor.lastrowid
+            return cursor.lastrowid
     except sqlite3.IntegrityError as error:
-        raise ValidationError("A template may have only one active Sinking Fund plan") from error
+        if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
+            raise ValidationError("A template may have only one active Sinking Fund plan", field="templateId") from error
+        raise
 
 
 def simulatorTransferMapping(rows):
@@ -2790,26 +2956,30 @@ def sendLedgerEventToSimulator(connection, planId, transactionId=None, transferI
     return rowId, plan["name"]
 
 
-def updateSinkingFundPlan(connection, planId, templateId, frequency, expectedDate, active=True):
-    requireLedger(connection)
-    if not connection.execute("SELECT 1 FROM scopedsinkingFundPlans WHERE id = ?", (planId,)).fetchone():
-        raise ValidationError("Sinking Fund plan does not exist")
-    if frequency not in {"monthly", "quarterly", "yearly"}:
-        raise ValidationError("Frequency must be Monthly, Quarterly, or Yearly")
-    templateId = integerFieldValue(templateId, "Template ID must be an integer")
-    if active:
-        if frequency != "monthly" and not connection.execute("SELECT 1 FROM scopedapplicationSettings WHERE key = 'paychecksPerYear'").fetchone():
-            raise ValidationError("Set Paychecks Per Year before activating a Sinking Fund plan")
-        validateCompleteExpenseTemplate(connection, templateId)
-    validateDate(expectedDate)
+def updateSinkingFundPlan(connection, planId, templateId, frequency, expectedDate, active=True, *, templateDraft=None):
     try:
         with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            requireLedger(connection)
+            plan = connection.execute("SELECT templateId FROM scopedsinkingFundPlans WHERE id = ?", (planId,)).fetchone()
+            if not plan:
+                raise ValidationError("Sinking Fund plan does not exist")
+            if not isinstance(frequency, str) or frequency not in {"monthly", "quarterly", "yearly"}:
+                raise ValidationError("Frequency must be Monthly, Quarterly, or Yearly", field="frequency")
+            if active and frequency != "monthly" and not connection.execute("SELECT 1 FROM scopedapplicationSettings WHERE key = 'paychecksPerYear'").fetchone():
+                raise ValidationError("Set Paychecks Per Year before activating a Sinking Fund plan", field="frequency")
+            validateDate(expectedDate, field="expectedDate")
+            templateId = saveBudgetPlanTemplate(connection, templateId, templateDraft, plan["templateId"])
+            if active or templateDraft is not None:
+                validateCompleteExpenseTemplate(connection, templateId)
             connection.execute(
-                "UPDATE sinkingFundPlans SET templateId = ?, frequency = ?, expectedDate = ?, active = ? WHERE ledgerId = currentLedgerId() AND (id = ?)",
+                "UPDATE sinkingFundPlans SET templateId = ?, frequency = ?, expectedDate = ?, active = ? WHERE ledgerId = currentLedgerId() AND id = ?",
                 (templateId, frequency, expectedDate, 1 if active else 0, planId),
             )
     except sqlite3.IntegrityError as error:
-        raise ValidationError("A template may have only one active Sinking Fund plan") from error
+        if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
+            raise ValidationError("A template may have only one active Sinking Fund plan", field="templateId") from error
+        raise
 
 
 def deleteSinkingFundPlan(connection, planId):
@@ -3099,6 +3269,401 @@ def sinkingFundSummary(connection, today=None):
         "totalExpectedIncomeCents": totalExpectedIncomeCents,
         "monthlyRequirementCents": totalMonthlyRecurringCents + totalFlexibleCents + totalCreditPaymentsCents + totalMonthlyContributionCents - totalExpectedIncomeCents,
     }
+
+
+def savingsGoalBudgetItems(budget):
+    monthlyPlans = (plan for plan in budget["plans"] if plan["frequency"] == "monthly")
+    sinkingPlans = (plan for plan in budget["plans"] if plan["frequency"] != "monthly")
+    groups = (
+        ("Monthly Recurring", "Monthly", "plan", monthlyPlans, "name", "enteredAmountCents", 1),
+        ("Flexible", "Flexible", "flexible", budget["flexibleBudgets"], "categoryName", "monthlyTargetCents", 1),
+        ("Sinking Funds", "Sinking fund", "plan", sinkingPlans, "name", "monthlyContributionCents", 1),
+        ("Payments & Income", "Debt payment", "payment", budget["plannedCreditPayments"], "description", "amountCents", 1),
+        ("Payments & Income", "Expected income", "income", budget["expectedIncomePlans"], "name", "enteredAmountCents", -1),
+    )
+    return {
+        f"{kind}:{item['id']}": {
+            "key": f"{kind}:{item['id']}", "name": item[nameField], "group": group, "type": itemType,
+            "monthlyCents": item[amountField] * sign, "active": bool(item["active"]),
+            "accountId": item.get("accountId"),
+        }
+        for group, itemType, kind, items, nameField, amountField, sign in groups for item in items
+    }
+
+
+def savingsGoalTarget(fields, budget, budgetItems=None):
+    if fields["fixedTargetCents"] is not None:
+        return {"targetCents": fields["fixedTargetCents"]}
+    selection = fields["selectedBudgetItems"]
+    if selection is None:
+        monthlyCents = budget["monthlyRequirementCents"]
+        if fields["ignoreExpectedIncome"]:
+            monthlyCents += budget["totalExpectedIncomeCents"]
+    else:
+        items = budgetItems if budgetItems is not None else savingsGoalBudgetItems(budget)
+        selected = json.loads(selection)
+        missing = [
+            {"key": key, "name": items[key]["name"] if key in items else name}
+            for key, name in selected.items() if key not in items or not items[key]["active"]
+        ]
+        if missing:
+            return {"targetCents": None, "missingBudgetItems": missing}
+        monthlyCents = sum(items[key]["monthlyCents"] for key in selected)
+    unroundedCents = monthlyCents * fields["budgetMonths"]
+    targetCents = unroundedCents
+    if targetCents > 0 and fields["roundingCents"]:
+        increment = fields["roundingCents"]
+        targetCents = ((targetCents + increment - 1) // increment) * increment
+    return {
+        "monthlyBaseCents": monthlyCents,
+        "unroundedTargetCents": unroundedCents,
+        "targetCents": targetCents if targetCents > 0 else None,
+    }
+
+
+def savingsGoalSelection(requestValues, items, goal):
+    stored = json.loads(goal["selectedBudgetItems"] or "{}") if goal is not None else {}
+    scope = requestValues.get("budgetScope")
+    if scope in (None, "all"):
+        return None
+    if scope != "selected":
+        raise ValidationError("Choose a Budget scope.", field="budgetScope")
+    keys = requestValues.get("selectedBudgetKeys")
+    if not isinstance(keys, list) or not keys:
+        raise ValidationError("Choose at least one Budget item.", field="selectedBudgetKeys")
+    if any(not isinstance(key, str) or not re.fullmatch(
+        r"(?:removed:)?(?:plan|flexible|payment|income):[1-9][0-9]{0,18}", key
+    ) for key in keys) or len(keys) != len(set(keys)):
+        raise ValidationError("Choose each valid Budget item only once.", field="selectedBudgetKeys")
+    selected = {}
+    for key in keys:
+        item = items.get(key)
+        if item and (item["active"] or key in stored):
+            selected[key] = item["name"]
+        elif key in stored:
+            selected[key] = stored[key]
+        else:
+            raise ValidationError("A selected Budget item is unavailable. Reopen the form to review the selection.",
+                                  field="selectedBudgetKeys")
+    return json.dumps(selected, sort_keys=True)
+
+
+def savingsGoalTargetForRequest(connection, requestValues, fields, goal):
+    if goal is not None and goal["selectedBudgetItems"] is not None and "budgetScope" not in requestValues:
+        raise SubmissionConflict("Reload to edit this goal’s selected Budget items.")
+    budget = sinkingFundSummary(connection) if fields["budgetMonths"] is not None else None
+    fields["selectedBudgetItems"] = None
+    items = None
+    if budget is not None:
+        if requestValues.get("budgetScope") == "selected":
+            items = savingsGoalBudgetItems(budget)
+        fields["selectedBudgetItems"] = savingsGoalSelection(requestValues, items or {}, goal)
+        if fields["selectedBudgetItems"] is not None:
+            fields["ignoreExpectedIncome"] = False
+    return savingsGoalTarget(fields, budget, items)
+
+
+def savingsGoalTargetConfigurationMatches(fields, goal):
+    if goal is None:
+        return False
+    if any(fields[field] != goal[field] for field in fields if field != "selectedBudgetItems"):
+        return False
+    return (fields["selectedBudgetItems"] is None) == (goal["selectedBudgetItems"] is None) and (
+        json.loads(fields["selectedBudgetItems"] or "{}").keys() == json.loads(goal["selectedBudgetItems"] or "{}").keys()
+    )
+
+
+def savingsGoalTargetFields(requestValues):
+    basis = requestValues.get("targetBasis")
+    if basis == "fixed":
+        return {
+            "fixedTargetCents": parseMoneyCents(requestValues.get("fixedTarget"), positiveOnly=True,
+                                               field="fixedTarget", label="Target amount"),
+            "budgetMonths": None, "ignoreExpectedIncome": False, "roundingCents": None,
+        }
+    if basis != "budget":
+        raise ValidationError("Choose a target type.", field="targetBasis")
+    message = "Months of budget must be a positive whole number."
+    try:
+        months = integerFieldValue(requestValues.get("budgetMonths"), message)
+    except ValidationError as error:
+        raise ValidationError(message, field="budgetMonths") from error
+    if months < 1:
+        raise ValidationError(message, field="budgetMonths")
+    ignoreIncome = requestValues.get("ignoreExpectedIncome", False)
+    if type(ignoreIncome) is not bool:
+        raise ValidationError("Ignore expected income must be Boolean.", field="ignoreExpectedIncome")
+    rounding = requestValues.get("rounding")
+    return {
+        "fixedTargetCents": None, "budgetMonths": months, "ignoreExpectedIncome": ignoreIncome,
+        "roundingCents": None if rounding in (None, "") else parseMoneyCents(
+            rounding, positiveOnly=True, field="rounding", label="Rounding increment"),
+    }
+
+
+def savingsGoalProgress(goal, target, today):
+    savedCents = goal["savedCents"]
+    remainingCents = None if target is None else max(0, target - savedCents)
+    completed = remainingCents == 0
+    paceCents = None
+    contributions = None
+    pastDue = False
+    if goal["targetDate"] and remainingCents:
+        deadline = date.fromisoformat(goal["targetDate"])
+        pastDue = deadline < today
+        if not pastDue:
+            months = calendarMonthDifference(today, deadline)
+            contributions = months + int(addCalendarMonths(today, months) <= deadline)
+            paceCents = (remainingCents + contributions - 1) // contributions
+    return {
+        "remainingCents": remainingCents, "completed": completed,
+        "aboveTargetCents": max(0, savedCents - target) if target is not None else None,
+        "progressPercent": None if target is None else min(100, savedCents * 100 // target),
+        "pastDue": pastDue, "contributions": contributions, "paceCents": paceCents,
+    }
+
+
+def savingsGoalsSummary(connection, budget=None, accounts=None, today=None, *, includeBudgetItems=False):
+    today = today or date.today()
+    rows = connection.execute("SELECT * FROM scopedsavingsGoals ORDER BY id").fetchall()
+    if budget is None and (includeBudgetItems or any(row["budgetMonths"] is not None for row in rows)):
+        budget = sinkingFundSummary(connection, today)
+    budgetItems = savingsGoalBudgetItems(budget) if budget is not None and (
+        includeBudgetItems or any(row["selectedBudgetItems"] is not None for row in rows)
+    ) else None
+    if accounts is None:
+        accounts = accountBalances(connection, activeOnly=True, accountIds=list({row["accountId"] for row in rows}))
+    byAccount = {}
+    goals = []
+    for account in accounts:
+        if account["accountClass"] == "cash":
+            byAccount[account["id"]] = {
+                "accountId": account["id"], "accountName": account["name"], "balanceCents": account["balanceCents"],
+                "count": 0, "savedCents": 0,
+            }
+    for row in rows:
+        account = byAccount[row["accountId"]]
+        target = savingsGoalTarget(row, budget, budgetItems)
+        goal = {
+            **dict(row), **target, **savingsGoalProgress(row, target["targetCents"], today),
+            "ignoreExpectedIncome": bool(row["ignoreExpectedIncome"]), "accountName": account["accountName"],
+            "targetBasis": "fixed" if row["fixedTargetCents"] is not None else "budget",
+            "savedValue": moneyInputValue(row["savedCents"]),
+            "fixedTargetValue": moneyInputValue(row["fixedTargetCents"]) if row["fixedTargetCents"] is not None else "",
+            "roundingValue": moneyInputValue(row["roundingCents"]) if row["roundingCents"] is not None else "",
+        }
+        selection = goal.pop("selectedBudgetItems")
+        goal.pop("ledgerId")
+        goal["budgetScope"] = "all" if selection is None else "selected"
+        goal["selectedBudgetKeys"] = list(json.loads(selection)) if selection is not None else []
+        account["count"] += 1
+        account["savedCents"] += goal["savedCents"]
+        goals.append(goal)
+    accountTotals = []
+    for account in byAccount.values():
+        if account["count"]:
+            account["unassignedCents"] = account["balanceCents"] - account["savedCents"]
+            account["overAllocated"] = account["unassignedCents"] < 0
+            account["shortfallCents"] = max(0, -account["unassignedCents"])
+            accountTotals.append(account)
+    goals.sort(key=lambda goal: goal["completed"])
+    hasUnavailableTarget = any(goal["targetCents"] is None for goal in goals)
+    return {
+        **({"budgetItems": [item for item in budgetItems.values() if item["active"]]} if includeBudgetItems else {}),
+        "goals": goals, "accounts": accountTotals, "count": len(goals),
+        "targetCents": None if hasUnavailableTarget else sum(goal["targetCents"] for goal in goals),
+        "savedCents": sum(goal["savedCents"] for goal in goals),
+        "remainingCents": None if hasUnavailableTarget else sum(goal["remainingCents"] for goal in goals),
+    }
+
+
+def readSavingsGoal(connection, goalId):
+    goal = connection.execute("SELECT * FROM scopedsavingsGoals WHERE id = ?", (goalId,)).fetchone()
+    if goal is None:
+        raise ValidationError("Savings goal is unavailable.")
+    return goal
+
+
+def checkSavingsGoalRevision(goal, revision):
+    if integerFieldValue(revision, "Goal revision is required.") != goal["revision"]:
+        raise SubmissionConflict("This goal changed. Close the dialog and reopen it.")
+
+
+def savingsGoalAccount(connection, accountId):
+    account = getAccount(connection, accountId, activeRequired=True)
+    if account["accountClass"] != "cash":
+        raise ValidationError("Choose an active cash account.", field="accountId")
+    return accountBalances(connection, accountIds=[account["id"]])[0]
+
+
+def savingsGoalUnassigned(connection, account):
+    savedCents = sum(row[0] for row in connection.execute(
+        "SELECT savedCents FROM scopedsavingsGoals WHERE accountId = ?", (account["id"],),
+    ))
+    return account["balanceCents"] - savedCents
+
+
+def savingsGoalFillCents(targetCents, unassignedCents, savedInAccountCents, draftSavedCents):
+    if targetCents is None or unassignedCents <= 0 or draftSavedCents < 0:
+        return None
+    maxSavedCents = min(targetCents, savedInAccountCents + unassignedCents, 9223372036854775807)
+    if maxSavedCents > max(savedInAccountCents, draftSavedCents):
+        return maxSavedCents
+    return None
+
+
+def savingsGoalSavedCents(rawSaved):
+    return 0 if rawSaved in (None, "") else parseMoneyCents(rawSaved, field="saved", label="Saved amount")
+
+
+def savingsGoalTargetPreview(connection, requestValues):
+    fields = savingsGoalTargetFields(requestValues)
+    with connection:
+        connection.execute("BEGIN")
+        goal = None
+        if requestValues.get("goalId") is not None:
+            goalId = integerFieldValue(requestValues["goalId"], "Savings goal is unavailable.")
+            goal = readSavingsGoal(connection, goalId)
+            checkSavingsGoalRevision(goal, requestValues.get("revision"))
+        result = savingsGoalTargetForRequest(connection, requestValues, fields, goal)
+        if result["targetCents"] is None:
+            result["canKeepUnavailableTarget"] = savingsGoalTargetConfigurationMatches(fields, goal)
+        if requestValues.get("accountId") in (None, "") or result["targetCents"] is None:
+            return result
+        account = savingsGoalAccount(connection, requestValues["accountId"])
+        savedInAccount = goal["savedCents"] if goal is not None and goal["accountId"] == account["id"] else 0
+        try:
+            draftSaved = savingsGoalSavedCents(requestValues.get("saved"))
+        except ValidationError:
+            # Keep the target preview available while the amount is being typed.
+            return result
+        suggestedSaved = savingsGoalFillCents(
+            result["targetCents"], savingsGoalUnassigned(connection, account), savedInAccount, draftSaved,
+        )
+        if suggestedSaved is not None:
+            result["unassignedHelper"] = {"amountCents": suggestedSaved, "inputValue": moneyInputValue(suggestedSaved)}
+    return result
+
+
+def validateSavingsGoalAllocation(savedCents, oldSavedCents, addedToAccountCents, targetCents, unassignedCents):
+    if not 0 <= savedCents <= 9223372036854775807:
+        raise ValidationError("Saved amount must be nonnegative and within the supported money range.", field="saved")
+    # A changing live target or balance may leave a shortfall. Reductions can
+    # repair it in stages, and an unrelated edit can preserve the earmark.
+    if savedCents > oldSavedCents and (targetCents is None or savedCents > targetCents):
+        raise ValidationError("Saved amount cannot exceed the current target.", field="saved")
+    if addedToAccountCents > 0 and addedToAccountCents > unassignedCents:
+        raise ValidationError("The account does not have enough unassigned money.", field="saved")
+
+
+def requireSavingsGoalEditor(connection):
+    ledgerId = requireLedger(connection)
+    if connection.actorKind == "integration":
+        raise ValidationError("Savings goal edits require ledger editor access")
+    if connection.actorKind == "user" and not connection.execute(
+        "SELECT 1 FROM ledgerAccess WHERE ledgerId = ? AND userId = ? AND enabled = 1 AND role IN ('owner', 'member')",
+        (ledgerId, connection.actorId),
+    ).fetchone():
+        raise ValidationError("Read-only Auditor access")
+    return ledgerId
+
+
+def saveSavingsGoal(connection, requestValues, goalId=None):
+    name = requestValues.get("name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or any(
+        unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in name
+    ):
+        raise ValidationError("Name must contain 1 through 100 characters without control characters.", field="name")
+    fields = savingsGoalTargetFields(requestValues)
+    targetDate = requestValues.get("targetDate")
+    if targetDate not in (None, ""):
+        validateDate(targetDate, field="targetDate", label="Target date")
+    savedCents = savingsGoalSavedCents(requestValues.get("saved"))
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        requireSavingsGoalEditor(connection)
+        goal = readSavingsGoal(connection, goalId) if goalId is not None else None
+        if goal is not None:
+            checkSavingsGoalRevision(goal, requestValues.get("revision"))
+        account = savingsGoalAccount(connection, requestValues.get("accountId"))
+        targetResult = savingsGoalTargetForRequest(connection, requestValues, fields, goal)
+        target = targetResult["targetCents"]
+        oldSaved = goal["savedCents"] if goal is not None else 0
+        if target is None and not savingsGoalTargetConfigurationMatches(fields, goal):
+            if targetResult.get("missingBudgetItems"):
+                raise ValidationError("Review and replace or remove unavailable Budget items.", field="selectedBudgetKeys")
+            raise ValidationError("The monthly budget must produce a positive target.", field="budgetMonths")
+        if fields["fixedTargetCents"] is not None and savedCents > target:
+            raise ValidationError("Saved amount cannot exceed the target amount.", field="saved")
+        addedToAccount = savedCents - oldSaved if goal is not None and goal["accountId"] == account["id"] else savedCents
+        validateSavingsGoalAllocation(savedCents, oldSaved, addedToAccount, target, savingsGoalUnassigned(connection, account))
+        values = (account["id"], name.strip(), fields["fixedTargetCents"], fields["budgetMonths"],
+                  int(fields["ignoreExpectedIncome"]), fields["roundingCents"], targetDate or None, savedCents,
+                  fields["selectedBudgetItems"])
+        if goal is None:
+            goalId = connection.execute("""INSERT INTO savingsGoals
+                (accountId, name, fixedTargetCents, budgetMonths, ignoreExpectedIncome, roundingCents, targetDate, savedCents, selectedBudgetItems)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", values).lastrowid
+        else:
+            connection.execute("""UPDATE savingsGoals SET accountId = ?, name = ?, fixedTargetCents = ?, budgetMonths = ?,
+                ignoreExpectedIncome = ?, roundingCents = ?, targetDate = ?, savedCents = ?,
+                selectedBudgetItems = ?, revision = revision + 1
+                WHERE ledgerId = currentLedgerId() AND id = ?""", (*values, goalId))
+    return goalId
+
+
+def savingsGoalAllocation(connection, goalId, requestValues, *, save=False):
+    def prepare():
+        goal = readSavingsGoal(connection, goalId)
+        checkSavingsGoalRevision(goal, requestValues.get("revision"))
+        account = savingsGoalAccount(connection, goal["accountId"])
+        budget = sinkingFundSummary(connection) if goal["budgetMonths"] is not None else None
+        target = savingsGoalTarget(goal, budget)["targetCents"]
+        unassignedCents = savingsGoalUnassigned(connection, account)
+        amounts = []
+        for field, label in (("alreadyAllocated", "Already allocated"), ("allocate", "Allocate")):
+            rawValue = requestValues.get(field)
+            amounts.append(0 if rawValue in (None, "") else parseMoneyCents(rawValue, field=field, label=label))
+        if amounts[0] < 0:
+            raise ValidationError("Already allocated cannot be negative.", field="alreadyAllocated")
+        alreadyAllocated, allocation = amounts
+        savedCents = alreadyAllocated + allocation
+        netIncrease = savedCents - goal["savedCents"]
+        result = {"targetCents": target, "balanceCents": account["balanceCents"],
+                  "unassignedCents": unassignedCents, "savedCents": savedCents}
+        if not save:
+            suggestedSaved = savingsGoalFillCents(target, unassignedCents, goal["savedCents"], savedCents)
+            if suggestedSaved is not None and suggestedSaved > alreadyAllocated:
+                suggestedAllocation = suggestedSaved - alreadyAllocated
+                result["unassignedHelper"] = {
+                    "amountCents": suggestedAllocation, "inputValue": moneyInputValue(suggestedAllocation),
+                }
+        try:
+            validateSavingsGoalAllocation(savedCents, goal["savedCents"], netIncrease, target, unassignedCents)
+        except ValidationError as error:
+            if save:
+                raise
+            result.update(validationMessage=str(error), validationField="allocate")
+        return result
+
+    with connection:
+        connection.execute("BEGIN IMMEDIATE" if save else "BEGIN")
+        if save:
+            requireSavingsGoalEditor(connection)
+        result = prepare()
+        if save:
+            connection.execute("""UPDATE savingsGoals SET savedCents = ?, revision = revision + 1
+                WHERE ledgerId = currentLedgerId() AND id = ?""", (result["savedCents"], goalId))
+    return result
+
+
+def deleteSavingsGoal(connection, goalId, revision):
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        requireSavingsGoalEditor(connection)
+        goal = readSavingsGoal(connection, goalId)
+        checkSavingsGoalRevision(goal, revision)
+        connection.execute("DELETE FROM savingsGoals WHERE ledgerId = currentLedgerId() AND id = ?", (goalId,))
 
 
 def migrateToVersion19(connection):
@@ -3498,12 +4063,156 @@ ledgerTables = (
 )
 
 
+def createDailyBackupState(connection):
+    connection.execute("""CREATE TABLE IF NOT EXISTS dailyBackupState (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        backupDate TEXT NOT NULL,
+        failed INTEGER NOT NULL CHECK(failed IN (0, 1)))""")
+
+
+def dailyBackupFailure(connection):
+    return bool(connection.execute("SELECT 1 FROM dailyBackupState WHERE id = 1 AND failed = 1").fetchone())
+
+
+def backupDatabaseBeforeWrite(databasePath, destinationPath):
+    # The live writer holds BEGIN IMMEDIATE. A separate reader copies only
+    # committed pages, and the reserved writer lock excludes other writers.
+    def checkProgress(status, remaining, total):
+        if status in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise sqlite3.OperationalError("Database busy during daily backup")
+
+    with closing(sqlite3.connect(databasePath.as_uri() + "?mode=ro", uri=True)) as source:
+        with closing(sqlite3.connect(destinationPath)) as destination:
+            source.backup(destination, pages=128, progress=checkProgress)
+            clearBrowserSessionsFromBackup(destination)
+            verifyDailyBackup(destination)
+
+
+def verifyDailyBackup(connection, *, allowUnpublishedVersion33=False):
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version != schemaVersion and not (allowUnpublishedVersion33 and isUnpublishedVersion33(connection, version)):
+        raise sqlite3.DatabaseError("Daily backup has an unexpected schema version")
+    if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise sqlite3.DatabaseError("Daily backup failed the integrity check")
+    if connection.execute("PRAGMA foreign_key_check").fetchone():
+        raise sqlite3.DatabaseError("Daily backup failed the foreign key check")
+    if connection.execute("SELECT 1 FROM browserSessions LIMIT 1").fetchone():
+        raise sqlite3.DatabaseError("Daily backup contains saved browser sessions")
+
+
+def pruneDailyBackups(backupPath):
+    prefix = backupPath.name[:-len("YYYY-MM-DD.db")]
+    datedBackups = re.compile(re.escape(prefix) + r"([0-9]{4}-[0-9]{2}-[0-9]{2})\.db")
+    candidates = []
+    for path in backupPath.parent.iterdir():
+        match = datedBackups.fullmatch(path.name)
+        if not match or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            date.fromisoformat(match[1])
+        except ValueError:
+            continue
+        candidates.append(path)
+    for expired in sorted(candidates)[:-30]:
+        expired.unlink()
+
+
 class LedgerConnection(sqlite3.Connection):
     ledgerId = None
     actorKind = "system"
     actorId = "cli"
     actorLabel = "Command line"
     auditOperation = None
+    dailyBackupDatabase = None
+    dailyBackupWriteStarted = False
+
+    def execute(self, statement, parameters=(), /):
+        return self.executeWithDailyBackup(super().execute, statement, parameters)
+
+    def executemany(self, statement, parameters, /):
+        return self.executeWithDailyBackup(super().executemany, statement, parameters)
+
+    def executeWithDailyBackup(self, execute, statement, parameters):
+        if self.dailyBackupDatabase is None or self.dailyBackupWriteStarted:
+            return execute(statement, parameters)
+
+        # Runtime mutations enter through execute/executemany. Schema setup,
+        # migrations and offline copies use connections with the hook disabled.
+        # An explicit runtime write transaction already holds BEGIN IMMEDIATE.
+        words = statement.split(None, 1)
+        verb = words[0].upper() if words else ""
+        if verb not in {"INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER"}:
+            return execute(statement, parameters)
+        if not self.in_transaction:
+            super().execute("BEGIN IMMEDIATE")
+        day = date.today().isoformat()
+        previous = super().execute("SELECT backupDate FROM dailyBackupState WHERE id = 1").fetchone()
+        schemaWrite = verb in {"CREATE", "DROP", "ALTER"}
+        if previous and previous[0] >= day:
+            changesBefore = self.total_changes
+            result = execute(statement, parameters)
+            self.dailyBackupWriteStarted = schemaWrite or self.total_changes != changesBefore
+            return result
+
+        databasePath = self.dailyBackupDatabase
+        name = "finance" if databasePath.name == "finance.db" else f"db-{databasePath.name}"
+        backupPath = databasePath.parent / "backups" / f"{name}-daily-{day}.db"
+        stagedPath, failure = self.stageDailyBackup(databasePath, backupPath)
+        try:
+            changesBefore = self.total_changes
+            result = execute(statement, parameters)
+            if self.total_changes == changesBefore and not schemaWrite:
+                return result
+            if not failure and stagedPath:
+                try:
+                    stagedPath.replace(backupPath)
+                except OSError as error:
+                    failure = error
+            super().execute("""INSERT INTO dailyBackupState (id, backupDate, failed) VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET backupDate = excluded.backupDate, failed = excluded.failed""",
+                (day, int(failure is not None)))
+            self.dailyBackupWriteStarted = True
+            if failure:
+                logging.warning("Daily database backup missed for %s. Database writes continue: %s", day, failure)
+                if logs := getattr(self, "operationalLogs", None):
+                    logs.write("startup", f"Daily database backup missed for {day}. Writes continue. Check the backups folder and terminal.")
+            elif stagedPath:
+                try:
+                    pruneDailyBackups(backupPath)
+                except OSError as error:
+                    logging.warning("Daily backup saved but rotation failed: %s", error)
+            return result
+        finally:
+            if stagedPath:
+                self.removeDailyBackupCandidate(stagedPath)
+
+    def stageDailyBackup(self, databasePath, backupPath):
+        for attempt in range(2):
+            stagedPath = None
+            try:
+                if backupPath.is_symlink():
+                    raise OSError("Daily backup path is a symbolic link")
+                if backupPath.exists():
+                    with closing(sqlite3.connect(backupPath.as_uri() + "?mode=ro", uri=True)) as existing:
+                        verifyDailyBackup(existing, allowUnpublishedVersion33=True)
+                    return None, None
+                backupPath.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(prefix=".daily-backup-", suffix=".tmp",
+                                                 dir=backupPath.parent, delete=False) as staging:
+                    stagedPath = Path(staging.name)
+                backupDatabaseBeforeWrite(databasePath, stagedPath)
+                return stagedPath, None
+            except (OSError, sqlite3.Error) as error:
+                if stagedPath:
+                    self.removeDailyBackupCandidate(stagedPath)
+                if attempt == 1:
+                    return None, error
+
+    def removeDailyBackupCandidate(self, path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            logging.warning("Unable to remove a private daily backup candidate: %s", error)
 
     def operationIdentity(self):
         if self.auditOperation is None:
@@ -3527,6 +4236,7 @@ class LedgerConnection(sqlite3.Connection):
         finally:
             self.pendingUserLogs = []
             self.auditOperation = None
+            self.dailyBackupWriteStarted = False
 
     def commit(self):
         try:
@@ -3535,6 +4245,7 @@ class LedgerConnection(sqlite3.Connection):
             return result
         finally:
             self.auditOperation = None
+            self.dailyBackupWriteStarted = False
 
     def rollback(self):
         try:
@@ -3542,6 +4253,7 @@ class LedgerConnection(sqlite3.Connection):
             return super().rollback()
         finally:
             self.auditOperation = None
+            self.dailyBackupWriteStarted = False
 
 
 def requireLedger(connection):
@@ -3570,6 +4282,8 @@ def renameLedger(connection, name):
     name = validateLedgerName(name)
     with connection:
         connection.execute("BEGIN IMMEDIATE")
+        if connection.actorKind == "user":
+            requireOwnerActor(connection)
         connection.execute("UPDATE ledgers SET name = ? WHERE id = currentLedgerId()", (name,))
     return name
 
@@ -3585,6 +4299,9 @@ def installLedgerContext(connection):
     connection.execute("CREATE TEMP VIEW IF NOT EXISTS scopedusers AS SELECT u.*, a.role FROM users u JOIN ledgerAccess a ON a.userId = u.id WHERE a.ledgerId = currentLedgerId()")
     for table in ledgerTables:
         connection.execute(f"CREATE TEMP VIEW IF NOT EXISTS scoped{table} AS SELECT * FROM main.{table} WHERE ledgerId = currentLedgerId()")
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'savingsGoals'").fetchone():
+        connection.execute("""CREATE TEMP VIEW IF NOT EXISTS scopedsavingsGoals AS
+            SELECT * FROM main.savingsGoals WHERE ledgerId = currentLedgerId()""")
 
 
 def bindLedger(connection, ledgerId, actorKind="system", actorId="cli", actorLabel="Command line"):
@@ -3755,11 +4472,11 @@ def migrateToVersion26(connection):
         connection.execute("PRAGMA user_version = 26")
 
 
-def installAuditTriggers(connection):
+def installTableAuditTriggers(connection, tables):
     hasOperations = any(row["name"] == "operationId" for row in connection.execute("PRAGMA table_info(auditEvents)"))
     operationColumn = ", operationId" if hasOperations else ""
     operationValue = ", auditOperationId()" if hasOperations else ""
-    for table in ledgerTables:
+    for table in tables:
         # Simulator-only saves are disposable planning, not ledger activity.
         # Real ledger writes from the Simulator still use the transaction triggers.
         if table in {"simulatorPlans", "simulatorRows"}:
@@ -3767,13 +4484,18 @@ def installAuditTriggers(connection):
         columns = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})") if row["name"] not in {"secret", "ledgerId"}]
         # Pending payloads contain financial fields, never integration credentials.
         def rowJson(prefix):
-            entries = [f"'{column}', {prefix}.{column}" for column in columns]
+            entries = [
+                f"'{column}', json({prefix}.{column})" if column == "selectedBudgetItems" else f"'{column}', {prefix}.{column}"
+                for column in columns
+            ]
             if hasOperations and table == "transactions":
                 entries.extend([
                     f"'accountName', (SELECT name FROM accounts WHERE ledgerId = {prefix}.ledgerId AND id = {prefix}.accountId)",
                     f"'categoryName', (SELECT name FROM categories WHERE ledgerId = {prefix}.ledgerId AND id = {prefix}.categoryId)",
                     f"'reportingRole', (SELECT reportingRole FROM categories WHERE ledgerId = {prefix}.ledgerId AND id = {prefix}.categoryId)",
                 ])
+            if table == "savingsGoals":
+                entries.append(f"'accountName', (SELECT name FROM accounts WHERE ledgerId = {prefix}.ledgerId AND id = {prefix}.accountId)")
             return "json_object(" + ", ".join(entries) + ")"
         for action, prefix in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
             recordKey = "key" if table == "applicationSettings" else "id"
@@ -3786,6 +4508,12 @@ def installAuditTriggers(connection):
             connection.execute(f"""CREATE TRIGGER audit{table}{action} AFTER {action} ON {table}{condition}
                 BEGIN INSERT INTO auditEvents (ledgerId, changedAt, actorKind, actorId, actorLabel, action, recordType, recordId, beforeValues, afterValues{operationColumn})
                 VALUES ({prefix}.ledgerId, strftime('%Y-%m-%dT%H:%M:%fZ','now'), auditActorKind(), auditActorId(), auditActorLabel(), '{action.lower()}', '{table}', {prefix}.{recordKey}, {before}, {after}{operationValue}); END""")
+
+def installAuditTriggers(connection):
+    installTableAuditTriggers(connection, ledgerTables)
+    hasOperations = any(row["name"] == "operationId" for row in connection.execute("PRAGMA table_info(auditEvents)"))
+    operationColumn = ", operationId" if hasOperations else ""
+    operationValue = ", auditOperationId()" if hasOperations else ""
     connection.execute(f"""CREATE TRIGGER auditLedgerName AFTER UPDATE OF name ON ledgers
         WHEN OLD.name != NEW.name BEGIN
         INSERT INTO auditEvents (ledgerId, changedAt, actorKind, actorId, actorLabel, action, recordType, recordId, beforeValues, afterValues{operationColumn})
@@ -3826,21 +4554,27 @@ def exportLedgerDatabase(sourceConnection, destinationPath):
         try:
             sourceConnection.backup(snapshot)
             snapshot.row_factory = sqlite3.Row
-            memberships = snapshot.execute("SELECT a.*, u.username FROM ledgerAccess a JOIN users u ON u.id = a.userId WHERE ledgerId = ?", (ledgerId,)).fetchall()
-            if sum(row["role"] == "owner" for row in memberships) != 1:
+            owners = snapshot.execute("""SELECT a.userId, u.enabled, u.passwordSetupRequired
+                FROM ledgerAccess a JOIN users u ON u.id = a.userId WHERE a.ledgerId = ? AND a.role = 'owner'""", (ledgerId,)).fetchall()
+            if len(owners) != 1:
                 raise ValidationError("Export requires exactly one Owner")
+            owner = owners[0]
+            if sourceConnection.actorKind == "user" and (
+                owner["userId"] != sourceConnection.actorId or not owner["enabled"] or owner["passwordSetupRequired"]
+            ):
+                raise ValidationError("Owner access required")
             # Retain creator identities even after their memberships are removed.
             userSelection = "SELECT userId FROM ledgerAccess WHERE ledgerId = ? UNION SELECT creatorUserId FROM integrationSecrets WHERE ledgerId = ?"
             destination = sqlite3.connect(destinationPath)
             definitions = snapshot.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type = 'table' DESC").fetchall()
-            allowedTables = ("browserSessions", "recoveryEligibility", "passwordRecoveryLinks", "passwordRecoveryAttempts", "pushConfiguration", "pushSubscriptions", *ledgerTables, "ledgers", "users", "ledgerAccess", "auditEvents", "sharingInvitations", "invitationAttempts", "userEvents", "verificationChallenges", "verificationState", "verificationSendAttempts", "registrationAttempts")
+            allowedTables = ("browserSessions", "recoveryEligibility", "passwordRecoveryLinks", "passwordRecoveryAttempts", "pushConfiguration", "pushSubscriptions", *ledgerTables, "savingsGoals", "ledgers", "users", "ledgerAccess", "auditEvents", "sharingInvitations", "ownershipTransfers", "invitationAttempts", "userEvents", "verificationChallenges", "verificationState", "verificationSendAttempts", "registrationAttempts")
             for definition in definitions:
                 if definition["type"] == "table" and definition["name"] in allowedTables:
                     destination.execute(definition["sql"])
             for table in allowedTables:
                 # Invitation recipients have not consented to membership in the copy.
                 # Keep these tables empty, but retain their schema for standalone startup.
-                if table in {"browserSessions", "recoveryEligibility", "passwordRecoveryLinks", "passwordRecoveryAttempts", "pushConfiguration", "pushSubscriptions", "sharingInvitations", "invitationAttempts", "registrationAttempts"}:
+                if table in {"browserSessions", "recoveryEligibility", "passwordRecoveryLinks", "passwordRecoveryAttempts", "pushConfiguration", "pushSubscriptions", "sharingInvitations", "ownershipTransfers", "invitationAttempts", "registrationAttempts"}:
                     continue
                 if table == "users":
                     rows = snapshot.execute(f"SELECT * FROM users WHERE id IN ({userSelection})", (ledgerId, ledgerId)).fetchall()
@@ -3868,6 +4602,8 @@ def exportLedgerDatabase(sourceConnection, destinationPath):
             for definition in definitions:
                 if definition["type"] in {"index", "trigger"} and definition["tbl_name"] in allowedTables:
                     destination.execute(definition["sql"])
+            createDailyBackupState(destination)
+            createDeviceLabelTable(destination)
             # Preserve allocated IDs without copying another ledger's financial rows.
             for table in allowedTables:
                 sequence = snapshot.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
@@ -3950,11 +4686,7 @@ auditGroupSql = """WITH sourceEvents AS (
 ) """
 
 
-def auditMoney(cents):
-    return f"{'-' if cents < 0 else ''}${abs(cents) // 100:,}.{abs(cents) % 100:02}"
-
-
-def auditSnapshotValues(snapshot, transaction=False, currentCategories=None):
+def auditSnapshotValues(snapshot, transaction=False, currentCategories=None, preferences=None):
     if snapshot is None:
         return None
     values = {}
@@ -3968,9 +4700,9 @@ def auditSnapshotValues(snapshot, transaction=False, currentCategories=None):
             snapshot["categoryName"] = currentCategory["name"]
         if currentRole:
             snapshot["reportingRole"] = currentCategory["reportingRole"]
-    hiddenFields = {"id", "eventToken", "eventIdentity", "transferId", "operationId", "authVersion", "integrationId", "transactionId", "executedTransactionId", "movedEventToken", "originalContent", "reviewContent", "movedSnapshot"}
-    booleanFields = {"active", "enabled", "accessEnabled", "loginEnabled", "pinned", "pinnedForSelection", "offerReimbursement", "prefillAmount", "executed", "revoked"}
-    labels = {"accountName": "Account", "categoryName": "Category", "accessEnabled": "Ledger access", "loginEnabled": "Login", "name": "Name", "username": "Username", "role": "Role", "amountCents": "Amount", "enteredAmountCents": "Amount", "accountId": "Account reference", "categoryId": "Category reference", "fromAccountId": "From Account reference", "toAccountId": "To Account reference", "originalRole": "Original reporting role"}
+    hiddenFields = {"id", "eventToken", "eventIdentity", "transferId", "operationId", "authVersion", "integrationId", "transactionId", "executedTransactionId", "movedEventToken", "originalContent", "reviewContent", "movedSnapshot", "revision"}
+    booleanFields = {"active", "enabled", "accessEnabled", "loginEnabled", "pinned", "pinnedForSelection", "offerReimbursement", "prefillAmount", "executed", "revoked", "ignoreExpectedIncome"}
+    labels = {"accountName": "Account", "categoryName": "Category", "accessEnabled": "Ledger access", "loginEnabled": "Login", "name": "Name", "username": "Username", "role": "Role", "amountCents": "Amount", "enteredAmountCents": "Amount", "savedCents": "Saved amount", "roundingCents": "Round target up to", "accountId": "Account reference", "categoryId": "Category reference", "fromAccountId": "From Account reference", "toAccountId": "To Account reference", "originalRole": "Original reporting role"}
     for field, value in snapshot.items():
         if (transaction and field == "reportingRole") or field in hiddenFields or any(word in field.casefold() for word in ("secret", "password", "token")):
             continue
@@ -3985,10 +4717,18 @@ def auditSnapshotValues(snapshot, transaction=False, currentCategories=None):
                 value = -value
             elif not role or snapshot.get("transferId"):
                 label = "Ledger amount"
-        if value is None:
+        if field == "selectedBudgetItems":
+            label = "Budget items"
+            if value is None:
+                formatted = "—"
+            else:
+                selection = json.loads(value) if isinstance(value, str) else value
+                formatted = ", ".join(name + (" (removed)" if key.startswith("removed:") else "")
+                                      for key, name in selection.items())
+        elif value is None:
             formatted = "—"
         elif field.endswith("Cents") and type(value) is int:
-            formatted = auditMoney(value)
+            formatted = formatLedgerMoney(value, preferences)
         elif field in booleanFields:
             formatted = "Yes" if value else "No"
             if field in {"enabled", "accessEnabled", "loginEnabled", "active"}:
@@ -4001,7 +4741,7 @@ def auditSnapshotValues(snapshot, transaction=False, currentCategories=None):
     return values
 
 
-def auditTransferValues(snapshots):
+def auditTransferValues(snapshots, preferences=None):
     if not snapshots:
         return None
     valid = (len(snapshots) == 2 and all(type(row.get("amountCents")) is int for row in snapshots)
@@ -4017,10 +4757,10 @@ def auditTransferValues(snapshots):
         return {f"Ledger row {index}": "; ".join(f"{key}: {value}" for key, value in auditSnapshotValues(row, transaction=True).items()) for index, row in enumerate(snapshots, 1)}
     return {"From Account": source.get("accountName") or f"Recorded reference {source['accountId']}",
             "To Account": destination.get("accountName") or f"Recorded reference {destination['accountId']}",
-            "Date": source["date"], "Description": source["description"], "Amount": auditMoney(destination["amountCents"])}
+            "Date": source["date"], "Description": source["description"], "Amount": formatLedgerMoney(destination["amountCents"], preferences)}
 
 
-def auditPendingValues(snapshot, currentCategories, currentAccounts):
+def auditPendingValues(snapshot, currentCategories, currentAccounts, preferences=None):
     if snapshot is None:
         return None
     values = {"Status": snapshot.get("status", "—"), "Source": str(snapshot.get("source", "integration")).capitalize()}
@@ -4041,7 +4781,7 @@ def auditPendingValues(snapshot, currentCategories, currentAccounts):
         record = records.get(reference) if type(reference) is int else None
         values[label] = record["name"] if record is not None else f"Recorded reference {reference}" if type(reference) is int else "—"
     try:
-        values["Amount"] = auditMoney(parseMoneyCents(content["amount"])) if "amount" in content else "—"
+        values["Amount"] = formatLedgerMoney(parseMoneyCents(content["amount"]), preferences) if "amount" in content else "—"
     except (ValidationError, TypeError, ValueError):
         values["Amount"] = "Invalid recorded amount"
     if snapshot.get("pinned"):
@@ -4049,37 +4789,37 @@ def auditPendingValues(snapshot, currentCategories, currentAccounts):
     return values
 
 
-def auditDisplayEvent(events, currentCategories=None, currentAccounts=None):
+def auditDisplayEvent(events, currentCategories=None, currentAccounts=None, preferences=None):
     last = events[-1]
     combined = len(events) > 1 and last["groupKey"].startswith("transfer:")
     approval = last["groupKey"].startswith("approval:")
     if approval:
         approved = json.loads(last["afterValues"])
-        before = auditPendingValues(json.loads(last["beforeValues"]), currentCategories or {}, currentAccounts or {})
+        before = auditPendingValues(json.loads(last["beforeValues"]), currentCategories or {}, currentAccounts or {}, preferences)
         transactionSnapshots = [json.loads(row["afterValues"]) for row in events if row["recordType"] == "transactions"]
         transfer = approved.get("kind") == "transfer"
-        details = auditTransferValues(transactionSnapshots) if transfer else auditSnapshotValues(transactionSnapshots[0], transaction=True, currentCategories=currentCategories)
+        details = auditTransferValues(transactionSnapshots, preferences) if transfer else auditSnapshotValues(transactionSnapshots[0], transaction=True, currentCategories=currentCategories, preferences=preferences)
         after = {"Status": "Approved", "Source": before["Source"], **details}
         if "Pinned" in after:
             before.setdefault("Pinned", "No")
         action = "Approved"
         recordType = "Pending transfer" if transfer else "Pending transaction"
     elif combined:
-        before = auditTransferValues([json.loads(row["beforeValues"]) for row in events if row["beforeValues"]])
-        after = auditTransferValues([json.loads(row["afterValues"]) for row in events if row["afterValues"]])
+        before = auditTransferValues([json.loads(row["beforeValues"]) for row in events if row["beforeValues"]], preferences)
+        after = auditTransferValues([json.loads(row["afterValues"]) for row in events if row["afterValues"]], preferences)
         action = "Updated" if before is not None and after is not None else "Created" if after is not None else "Deleted"
         recordType = "Transfer / Payment"
     else:
-        before = auditSnapshotValues(json.loads(last["beforeValues"]) if last["beforeValues"] else None, transaction=last["recordType"] == "transactions", currentCategories=currentCategories)
-        after = auditSnapshotValues(json.loads(last["afterValues"]) if last["afterValues"] else None, transaction=last["recordType"] == "transactions", currentCategories=currentCategories)
+        before = auditSnapshotValues(json.loads(last["beforeValues"]) if last["beforeValues"] else None, transaction=last["recordType"] == "transactions", currentCategories=currentCategories, preferences=preferences)
+        after = auditSnapshotValues(json.loads(last["afterValues"]) if last["afterValues"] else None, transaction=last["recordType"] == "transactions", currentCategories=currentCategories, preferences=preferences)
         action = {"insert": "Created", "create": "Created", "update": "Updated", "delete": "Deleted", "remove": "Removed", "rename": "Renamed", "password-reset": "Password reset", "access-enable": "Access enabled", "access-disable": "Access disabled", "login-enable": "Login enabled", "login-disable": "Login disabled"}.get(last["action"], last["action"].replace("-", " ").capitalize())
-        recordType = {"transactions": "Transaction", "accounts": "Account", "categories": "Category", "users": "User", "ledgers": "Ledger", "sharingInvitations": "Invitation", "ledgerAccess": "Ledger access", "applicationSettings": "Ledger setting", "transactionTemplates": "Template", "integrationSecrets": "Integration", "pendingSubmissions": "Pending entry", "simulatorPlans": "Simulator plan", "simulatorRows": "Simulator row", "sinkingFundPlans": "Recurring Budget item", "flexibleCategoryBudgets": "Flexible Budget", "expectedIncomePlans": "Expected Income", "plannedCreditPayments": "Planned Debt Payment"}.get(last["recordType"], last["recordType"])
+        recordType = {"transactions": "Transaction", "accounts": "Account", "categories": "Category", "users": "User", "ledgers": "Ledger", "sharingInvitations": "Invitation", "ownershipTransfers": "Ledger ownership", "ledgerAccess": "Ledger access", "applicationSettings": "Ledger setting", "transactionTemplates": "Template", "integrationSecrets": "Integration", "pendingSubmissions": "Pending entry", "simulatorPlans": "Simulator plan", "simulatorRows": "Simulator row", "sinkingFundPlans": "Recurring Budget item", "flexibleCategoryBudgets": "Flexible Budget", "expectedIncomePlans": "Expected Income", "plannedCreditPayments": "Planned Debt Payment", "savingsGoals": "Savings Goal"}.get(last["recordType"], last["recordType"])
         snapshots = [json.loads(last[field]) for field in ("beforeValues", "afterValues") if last[field]]
         if last["recordType"] == "pendingSubmissions":
             original = json.loads(last["beforeValues"]) if last["beforeValues"] else None
             updated = json.loads(last["afterValues"]) if last["afterValues"] else None
-            before = auditPendingValues(original, currentCategories or {}, currentAccounts or {})
-            after = auditPendingValues(updated, currentCategories or {}, currentAccounts or {})
+            before = auditPendingValues(original, currentCategories or {}, currentAccounts or {}, preferences)
+            after = auditPendingValues(updated, currentCategories or {}, currentAccounts or {}, preferences)
             if original is None and updated is not None:
                 action = "Submitted"
             elif original is not None and updated is not None:
@@ -4094,7 +4834,7 @@ def auditDisplayEvent(events, currentCategories=None, currentAccounts=None):
     # Approval compares the complete saved proposal with the created ledger event.
     changed = keys[:] if approval else [key for key in keys if before is None or after is None or before.get(key) != after.get(key)]
     # Keep the recorded description/name beside differences so the affected record is identifiable.
-    for key in ("Username", "Name", "Description"):
+    for key in ("Username", "Name", "Description", "Owner username", "Recipient username"):
         if key in keys and key not in changed:
             changed.insert(0, key)
     if not changed:
@@ -4128,7 +4868,8 @@ def auditLogPage(connection, page="1", perPage="50"):
             groups.setdefault(event["groupKey"], []).append(event)
         currentCategories = {row["id"]: row for row in connection.execute("SELECT id, name, reportingRole FROM scopedcategories")}
         currentAccounts = {row["id"]: row for row in connection.execute("SELECT id, name FROM scopedaccounts")}
-        rows = [auditDisplayEvent(events, currentCategories, currentAccounts) for events in groups.values()]
+        preferences = ledgerPreferences(connection)
+        rows = [auditDisplayEvent(events, currentCategories, currentAccounts, preferences) for events in groups.values()]
     return {"rows": rows, "page": pageNumber, "perPage": pageSize, "total": total,
             "start": (pageNumber - 1) * pageSize + 1 if total else 0,
             "end": min(pageNumber * pageSize, total), "hasPrevious": pageNumber > 1, "hasNext": pageNumber < lastPage}
@@ -4357,17 +5098,23 @@ def decideSharingInvitation(connection, invitationId, userId, decision, now=None
         return invitation["ledgerId"]
 
 
-def sharingAccessList(connection):
+def sharingAccessList(connection, includeOwnershipEligibility=False):
     ledgerId = requireLedger(connection)
-    return [dict(row) for row in connection.execute("""SELECT u.id, u.username, a.role, a.enabled, u.enabled AS loginEnabled
+    rows = [dict(row) for row in connection.execute("""SELECT u.id, u.username, a.role, a.enabled, u.enabled AS loginEnabled
         FROM ledgerAccess a JOIN users u ON u.id = a.userId WHERE a.ledgerId = ?
         ORDER BY a.role != 'owner', u.usernameKey, u.id""", (ledgerId,))]
+    if includeOwnershipEligibility:
+        requireOwnerActor(connection)
+        for row in rows:
+            row["ownershipTransferEligible"] = row["role"] == "member" and bool(row["enabled"]) and ownershipIdentity(connection, row["id"]) is not None
+    return rows
 
 
 def changeSharingAccess(connection, userId, role=None, revoke=False):
     ledgerId = requireOwnerActor(connection)
     with connection:
         connection.execute("BEGIN IMMEDIATE")
+        requireOwnerActor(connection)
         member = connection.execute("SELECT u.username, a.role, a.enabled FROM ledgerAccess a JOIN users u ON u.id = a.userId WHERE a.ledgerId = ? AND a.userId = ?", (ledgerId, userId)).fetchone()
         if not member or member["role"] == "owner":
             raise ValidationError("Choose an existing Member or Auditor")
@@ -4379,6 +5126,215 @@ def changeSharingAccess(connection, userId, role=None, revoke=False):
             return
         connection.execute("UPDATE ledgerAccess SET role = ?, enabled = ? WHERE ledgerId = ? AND userId = ?", (after["role"], int(after["accessEnabled"]), ledgerId, userId))
         recordSharingEvent(connection, ledgerId, "access-revoked" if revoke else "role-changed", "ledgerAccess", userId, before, after)
+        if not after["accessEnabled"] or after["role"] != "member":
+            pending = pendingOwnershipTransfer(connection, ledgerId)
+            if pending and pending["recipientUserId"] == userId:
+                finishOwnershipOffer(connection, pending, "Cancelled")
+
+
+ownershipOfferSelect = """SELECT t.*, l.name AS ledgerName, owner.username AS ownerUsername, recipient.username AS recipientUsername
+    FROM ownershipTransfers t JOIN ledgers l ON l.id = t.ledgerId
+    JOIN users owner ON owner.id = t.ownerUserId JOIN users recipient ON recipient.id = t.recipientUserId"""
+
+
+def ownershipIdentity(connection, userId):
+    from users import identityNeedsProfile
+    user = connection.execute("SELECT * FROM users WHERE id = ?", (userId,)).fetchone()
+    configuration = getattr(connection, "configuration", {"enforceEmailUsernames": False})
+    if not user or not user["enabled"] or user["deleted"] or user["passwordSetupRequired"] or user["registrationExpired"]:
+        return None
+    if user["verificationStatus"] != "accepted" or identityNeedsProfile(user, configuration):
+        return None
+    return user
+
+
+def currentLedgerOwner(connection, ledgerId):
+    owner = connection.execute("""SELECT a.userId, u.username, l.name AS ledgerName
+        FROM ledgerAccess a JOIN users u ON u.id = a.userId JOIN ledgers l ON l.id = a.ledgerId
+        WHERE a.ledgerId = ? AND a.role = 'owner'""", (ledgerId,)).fetchone()
+    if not owner:
+        raise ValidationError("Ledger has no Owner")
+    return owner
+
+
+def eligibleOwnershipMember(connection, ledgerId, userId):
+    if connection.execute("""SELECT 1 FROM ledgerAccess
+        WHERE ledgerId = ? AND userId = ? AND enabled = 1 AND role = 'member'""", (ledgerId, userId)).fetchone():
+        return ownershipIdentity(connection, userId)
+    return None
+
+
+def pendingOwnershipTransfer(connection, ledgerId):
+    return connection.execute(ownershipOfferSelect + " WHERE t.ledgerId = ? AND t.status = 'Pending'", (ledgerId,)).fetchone()
+
+
+def ownershipOfferDetails(offer):
+    return {key: offer[key] for key in ("id", "ledgerId", "ledgerName", "ownerUsername", "recipientUsername", "expiresAt")}
+
+
+def ownershipOfferSnapshot(offer, status):
+    return {"ownerUsername": offer["ownerUsername"], "recipientUsername": offer["recipientUsername"], "status": status,
+            "expiresAt": datetime.fromtimestamp(offer["expiresAt"], timezone.utc).isoformat()}
+
+
+def finishOwnershipOffer(connection, offer, status):
+    connection.execute("UPDATE ownershipTransfers SET status = ? WHERE id = ?", (status, offer["id"]))
+    if status in {"Cancelled", "Declined"}:
+        recordSharingEvent(connection, offer["ledgerId"], f"ownership-offer-{status.lower()}", "ownershipTransfers", offer["id"],
+                           ownershipOfferSnapshot(offer, "Pending"), ownershipOfferSnapshot(offer, status))
+
+
+def startOwnershipTransfer(connection, recipientUserId, currentPassword, expectedAuthVersion, now=None):
+    from werkzeug.security import check_password_hash
+    if not isinstance(currentPassword, str) or len(currentPassword) > 128:
+        raise ValidationError("Current password is incorrect", code="incorrect_current_password")
+    if type(recipientUserId) is not int or recipientUserId <= 0:
+        raise ValidationError("Choose an enabled Member of this ledger")
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        ledgerId = requireOwnerActor(connection)
+        owner = ownershipIdentity(connection, connection.actorId)
+        if not owner or owner["authVersion"] != expectedAuthVersion:
+            raise ValidationError("Your account changed. Sign in again.")
+        if not check_password_hash(owner["passwordHash"], currentPassword):
+            raise ValidationError("Current password is incorrect", code="incorrect_current_password")
+        if not eligibleOwnershipMember(connection, ledgerId, recipientUserId):
+            raise ValidationError("Choose an enabled Member of this ledger")
+        now = int(time.time()) if now is None else now
+        pending = pendingOwnershipTransfer(connection, ledgerId)
+        if pending:
+            if pending["expiresAt"] > now:
+                raise SubmissionConflict("An ownership transfer is already pending")
+            finishOwnershipOffer(connection, pending, "Expired")
+        transferId = connection.execute("""INSERT INTO ownershipTransfers (ledgerId, ownerUserId, recipientUserId, createdAt, expiresAt)
+            VALUES (?, ?, ?, ?, ?)""", (ledgerId, owner["id"], recipientUserId, now, now + 604800)).lastrowid
+        offer = pendingOwnershipTransfer(connection, ledgerId)
+        recordSharingEvent(connection, ledgerId, "ownership-offer-sent", "ownershipTransfers", transferId, None, ownershipOfferSnapshot(offer, "Pending"))
+        return transferId
+
+
+def sentOwnershipTransfer(connection, now=None):
+    ledgerId = requireOwnerActor(connection)
+    now = int(time.time()) if now is None else now
+    offer = pendingOwnershipTransfer(connection, ledgerId)
+    if offer and offer["ownerUserId"] == connection.actorId and offer["expiresAt"] > now:
+        return ownershipOfferDetails(offer)
+    return None
+
+
+def receivedOwnershipTransfers(connection, userId, now=None):
+    if connection.actorKind != "user" or connection.actorId != userId:
+        raise ValidationError("Signed-in recipient required")
+    now = int(time.time()) if now is None else now
+    rows = connection.execute(ownershipOfferSelect + """ WHERE t.recipientUserId = ? AND t.status = 'Pending' AND t.expiresAt > ?
+        AND EXISTS (SELECT 1 FROM ledgerAccess a WHERE a.ledgerId = t.ledgerId AND a.userId = t.ownerUserId AND a.role = 'owner')
+        ORDER BY t.createdAt, t.id""", (userId, now)).fetchall()
+    return [ownershipOfferDetails(offer) for offer in rows
+            if ownershipIdentity(connection, offer["ownerUserId"]) and eligibleOwnershipMember(connection, offer["ledgerId"], userId)]
+
+
+def decideOwnershipTransfer(connection, transferId, userId, decision, now=None, *, expectedAuthVersion=None):
+    if decision not in {"accept", "decline", "cancel"}:
+        raise ValidationError("Invalid ownership transfer decision")
+    if connection.actorKind != "user" or connection.actorId != userId:
+        raise ValidationError("Signed-in user required")
+    previousContext = (connection.ledgerId, connection.actorKind, connection.actorId, connection.actorLabel)
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if expectedAuthVersion is not None:
+                actor = ownershipIdentity(connection, userId)
+                if not actor or actor["authVersion"] != expectedAuthVersion:
+                    raise ValidationError("Your account changed. Sign in again.")
+            offer = connection.execute(ownershipOfferSelect + " WHERE t.id = ?", (transferId,)).fetchone()
+            if decision == "cancel":
+                ledgerId = requireOwnerActor(connection)
+                matching = offer and offer["ledgerId"] == ledgerId and offer["ownerUserId"] == userId
+            else:
+                matching = offer and offer["recipientUserId"] == userId
+            if not matching:
+                raise ValidationError("Ownership transfer does not exist")
+            now = int(time.time()) if now is None else now
+            if offer["status"] != "Pending" or offer["expiresAt"] <= now:
+                raise SubmissionConflict("Ownership transfer is no longer pending or has expired")
+            ledgerId = offer["ledgerId"]
+            owner = currentLedgerOwner(connection, ledgerId)
+            if owner["userId"] != offer["ownerUserId"]:
+                raise SubmissionConflict("Ledger ownership has changed")
+            if decision != "cancel":
+                recipient = eligibleOwnershipMember(connection, ledgerId, userId)
+                if not recipient or not ownershipIdentity(connection, owner["userId"]):
+                    raise ValidationError("Ownership transfer accounts or access are no longer eligible")
+                bindLedger(connection, ledgerId, "user", userId, recipient["username"])
+            if decision == "accept":
+                transferLedgerOwnership(connection, ledgerId, owner, recipient, True)
+            finishOwnershipOffer(connection, offer, {"accept": "Accepted", "decline": "Declined", "cancel": "Cancelled"}[decision])
+            return ledgerId
+    finally:
+        connection.ledgerId, connection.actorKind, connection.actorId, connection.actorLabel = previousContext
+
+
+def transferLedgerOwnership(connection, ledgerId, owner, recipient, keepFormerMember):
+    """Caller owns the write transaction and has validated both identities."""
+    if not connection.in_transaction or connection.ledgerId != ledgerId:
+        raise RuntimeError("Ownership transfer requires a bound write transaction")
+    previousMembership = connection.execute("SELECT role, enabled FROM ledgerAccess WHERE ledgerId = ? AND userId = ?",
+                                           (ledgerId, recipient["id"])).fetchone()
+    guard = connection.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'preserveOwnerAccess'").fetchone()
+    if not guard:
+        raise RuntimeError("Ownership protection is missing")
+    # SQLite DDL rolls back with the role updates. The write lock prevents
+    # any other connection from writing before the original trigger is restored.
+    connection.execute("DROP TRIGGER preserveOwnerAccess")
+    demoted = connection.execute("UPDATE ledgerAccess SET role = 'member', enabled = ? WHERE ledgerId = ? AND userId = ? AND role = 'owner'",
+                                 (int(keepFormerMember), ledgerId, owner["userId"]))
+    if demoted.rowcount != 1:
+        raise SubmissionConflict("Ledger ownership has changed")
+    connection.execute("""INSERT INTO ledgerAccess (userId, ledgerId, role, enabled) VALUES (?, ?, 'owner', 1)
+        ON CONFLICT(userId, ledgerId) DO UPDATE SET role = excluded.role, enabled = excluded.enabled""", (recipient["id"], ledgerId))
+    connection.execute(guard["sql"])
+    names = {"ownerUsername": owner["username"], "recipientUsername": recipient["username"]}
+    before = {**names, "outgoingRole": "owner", "outgoingAccess": "Enabled",
+              "incomingRole": previousMembership["role"] if previousMembership else "None",
+              "incomingAccess": "Enabled" if previousMembership and previousMembership["enabled"] else "Disabled"}
+    after = {**names, "outgoingRole": "member", "outgoingAccess": "Enabled" if keepFormerMember else "Disabled",
+             "incomingRole": "owner", "incomingAccess": "Enabled"}
+    recordSharingEvent(connection, ledgerId, "ownership-transferred", "ownershipTransfers", ledgerId, before, after)
+
+
+def ownershipRecoveryDetails(connection, ledgerId, recipientUserId):
+    if connection.actorKind != "system":
+        raise ValidationError("Ownership recovery requires server access")
+    owner = currentLedgerOwner(connection, ledgerId)
+    if type(recipientUserId) is not int or recipientUserId <= 0 or recipientUserId == owner["userId"]:
+        raise ValidationError("Choose a different user for the new Owner")
+    recipient = ownershipIdentity(connection, recipientUserId)
+    if not recipient:
+        raise ValidationError("The new Owner must have an enabled account that can sign in")
+    return {"ledgerId": ledgerId, "ledgerName": owner["ledgerName"], "ownerId": owner["userId"], "ownerUsername": owner["username"],
+            "recipientId": recipient["id"], "recipientUsername": recipient["username"]}
+
+
+def recoverLedgerOwnership(connection, ledgerId, expectedOwnerId, recipientUserId, keepFormerMember=True):
+    if type(keepFormerMember) is not bool:
+        raise ValidationError("Choose whether the former Owner keeps Member access")
+    previousContext = (connection.ledgerId, connection.actorKind, connection.actorId, connection.actorLabel)
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            details = ownershipRecoveryDetails(connection, ledgerId, recipientUserId)
+            if details["ownerId"] != expectedOwnerId:
+                raise SubmissionConflict("Ledger ownership has changed. Review the recovery again.")
+            bindLedger(connection, ledgerId, "system", "cli", "Command line")
+            owner = currentLedgerOwner(connection, ledgerId)
+            recipient = ownershipIdentity(connection, recipientUserId)
+            pending = pendingOwnershipTransfer(connection, ledgerId)
+            if pending:
+                finishOwnershipOffer(connection, pending, "Cancelled")
+            transferLedgerOwnership(connection, ledgerId, owner, recipient, keepFormerMember)
+            return ledgerId
+    finally:
+        connection.ledgerId, connection.actorKind, connection.actorId, connection.actorLabel = previousContext
 
 
 def migrateToVersion28(connection):
@@ -4446,6 +5402,162 @@ def migratePasswordRecovery(connection):
         WHERE u.acceptanceMethod = 'email-code' AND v.consumedAt IS NOT NULL AND v.address = u.username""").fetchall():
         if emailLikeUsername(user["username"]):
             connection.execute("INSERT OR IGNORE INTO recoveryEligibility VALUES (?, ?, 'email-code')", (user["id"], user["username"]))
+
+
+def createDeviceLabelTable(connection):
+    connection.execute("""CREATE TABLE IF NOT EXISTS deviceLabels (
+        userId INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        installationId TEXT NOT NULL CHECK(length(installationId) > 0),
+        label TEXT NOT NULL CHECK(length(label) <= 60),
+        PRIMARY KEY(userId, installationId))""")
+
+
+def validateDeviceLabel(label):
+    if not isinstance(label, str):
+        raise ValidationError("Device label must be text")
+    label = label.strip()
+    if len(label) > 60 or any(unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in label):
+        raise ValidationError("Device label allows up to 60 characters without control characters")
+    return label
+
+
+def saveDeviceLabel(connection, userId, installationId, label):
+    # A saved blank label is an explicit choice to use the browser name.
+    connection.execute("""INSERT INTO deviceLabels (userId, installationId, label) VALUES (?, ?, ?)
+        ON CONFLICT(userId, installationId) DO UPDATE SET label = excluded.label""", (userId, installationId, label))
+
+
+def promoteNotificationDeviceLabel(connection, userId, installationId, label):
+    try:
+        label = validateDeviceLabel(label)
+    except ValidationError:
+        return
+    if label:
+        connection.execute("INSERT OR IGNORE INTO deviceLabels (userId, installationId, label) VALUES (?, ?, ?)",
+                           (userId, installationId, label))
+
+
+def migrateDeviceLabels(connection):
+    createDeviceLabelTable(connection)
+    # Keep the first nonblank label in enrollment order, matching the
+    # existing selection rule when the same installation spans ledgers.
+    linked = connection.execute("""SELECT id, userId, installationId, subscription
+        FROM pushSubscriptions WHERE installationId != '' ORDER BY id""").fetchall()
+    for row in linked:
+        try:
+            subscription = json.loads(row["subscription"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(subscription, dict) and "deviceLabel" in subscription:
+            promoteNotificationDeviceLabel(connection, row["userId"], row["installationId"], subscription.pop("deviceLabel"))
+            connection.execute("UPDATE pushSubscriptions SET subscription = ? WHERE id = ?",
+                               (json.dumps(subscription), row["id"]))
+
+
+def createOwnershipTransferTable(connection):
+    connection.execute("""CREATE TABLE ownershipTransfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ledgerId TEXT NOT NULL REFERENCES ledgers(id) ON DELETE CASCADE,
+        ownerUserId INTEGER NOT NULL REFERENCES users(id),
+        recipientUserId INTEGER NOT NULL REFERENCES users(id) CHECK (recipientUserId != ownerUserId),
+        createdAt INTEGER NOT NULL,
+        expiresAt INTEGER NOT NULL CHECK (expiresAt = createdAt + 604800),
+        status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Accepted', 'Declined', 'Cancelled', 'Expired'))
+    )""")
+    connection.execute("CREATE UNIQUE INDEX pendingOwnershipTransferPerLedger ON ownershipTransfers(ledgerId) WHERE status = 'Pending'")
+    connection.execute("CREATE INDEX ownershipTransferRecipient ON ownershipTransfers(recipientUserId, status)")
+
+
+def createSavingsGoalsTable(connection):
+    connection.execute("""CREATE TABLE savingsGoals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ledgerId TEXT NOT NULL DEFAULT (currentLedgerId()) REFERENCES ledgers(id),
+        accountId INTEGER NOT NULL,
+        name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 100),
+        fixedTargetCents INTEGER CHECK (fixedTargetCents > 0),
+        budgetMonths INTEGER CHECK (budgetMonths > 0),
+        ignoreExpectedIncome INTEGER NOT NULL DEFAULT 0 CHECK (ignoreExpectedIncome IN (0, 1)),
+        roundingCents INTEGER CHECK (roundingCents > 0),
+        targetDate TEXT,
+        savedCents INTEGER NOT NULL CHECK (savedCents >= 0),
+        revision INTEGER NOT NULL DEFAULT 1,
+        CHECK ((fixedTargetCents IS NULL) != (budgetMonths IS NULL)),
+        CHECK (budgetMonths IS NOT NULL OR (ignoreExpectedIncome = 0 AND roundingCents IS NULL)),
+        FOREIGN KEY (ledgerId, accountId) REFERENCES accounts(ledgerId, id)
+    )""")
+    connection.execute("CREATE INDEX savingsGoalsAccountIndex ON savingsGoals(ledgerId, accountId)")
+    for action, prefix in (("INSERT", "NEW"), ("UPDATE", "OLD"), ("DELETE", "OLD")):
+        connection.execute(f"""CREATE TRIGGER savingsGoalsWriteScope{action} BEFORE {action} ON savingsGoals
+            WHEN {prefix}.ledgerId != currentLedgerId() BEGIN SELECT RAISE(ABORT, 'Record does not exist'); END""")
+    connection.execute("""CREATE TRIGGER savingsGoalsLedgerImmutable BEFORE UPDATE OF ledgerId ON savingsGoals
+        WHEN NEW.ledgerId != OLD.ledgerId BEGIN SELECT RAISE(ABORT, 'Ledger assignment is immutable'); END""")
+    connection.execute("""CREATE TRIGGER savingsGoalsAccountActive BEFORE UPDATE OF active, accountClass ON accounts
+        WHEN (NEW.active != 1 OR NEW.accountClass != 'cash') AND EXISTS (
+            SELECT 1 FROM savingsGoals WHERE ledgerId = OLD.ledgerId AND accountId = OLD.id)
+        BEGIN SELECT RAISE(ABORT, 'Move or delete this account’s savings goals first.'); END""")
+
+def addSavingsGoalBudgetSelection(connection):
+    connection.execute("""ALTER TABLE savingsGoals ADD COLUMN selectedBudgetItems TEXT CHECK (
+        selectedBudgetItems IS NULL OR (budgetMonths IS NOT NULL AND ignoreExpectedIncome = 0
+        AND json_valid(selectedBudgetItems) AND json_type(selectedBudgetItems) = 'object')
+    )""")
+    for action in ("INSERT", "UPDATE", "DELETE"):
+        connection.execute(f"DROP TRIGGER IF EXISTS auditsavingsGoals{action}")
+    installTableAuditTriggers(connection, ("savingsGoals",))
+    # The Budget tables can reuse deleted row IDs. Detach the selected identity
+    # in the same transaction while retaining its name for review.
+    for table, kind, nameSql in (
+        ("sinkingFundPlans", "plan", "(SELECT name FROM transactionTemplates WHERE ledgerId = OLD.ledgerId AND id = OLD.templateId)"),
+        ("flexibleCategoryBudgets", "flexible", "(SELECT name FROM categories WHERE ledgerId = OLD.ledgerId AND id = OLD.categoryId)"),
+        ("plannedCreditPayments", "payment", "OLD.description"),
+        ("expectedIncomePlans", "income", "(SELECT name FROM transactionTemplates WHERE ledgerId = OLD.ledgerId AND id = OLD.templateId)"),
+    ):
+        itemPath = f"""'$."{kind}:' || OLD.id || '"'"""
+        removedPath = f"""'$."removed:{kind}:' || OLD.id || '"'"""
+        connection.execute(f"""CREATE TRIGGER savingsGoalBudgetDeleted{table} AFTER DELETE ON {table}
+            BEGIN
+                UPDATE savingsGoals SET selectedBudgetItems = json_remove(json_set(selectedBudgetItems, {removedPath},
+                    COALESCE({nameSql}, json_extract(selectedBudgetItems, {itemPath}))), {itemPath}),
+                    revision = revision + 1
+                WHERE ledgerId = OLD.ledgerId AND json_type(selectedBudgetItems, {itemPath}) = 'text';
+            END""")
+
+
+def hasTemplateDisplayOrder(connection):
+    return any(row["name"] == "displayOrder" for row in connection.execute("PRAGMA table_info(transactionTemplates)"))
+
+
+def hasSavingsGoalBudgetSelection(connection):
+    return any(row["name"] == "selectedBudgetItems" for row in connection.execute("PRAGMA table_info(savingsGoals)"))
+
+
+def version32SchemaNeedsCompletion(connection):
+    return (
+        not all(hasTable(connection, table) for table in ("dailyBackupState", "deviceLabels", "ownershipTransfers"))
+        or not hasSavingsGoalBudgetSelection(connection)
+        or hasTemplateDisplayOrder(connection)
+    )
+
+
+def migrateToVersion32(connection):
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        createDailyBackupState(connection)
+        if not hasTable(connection, "deviceLabels"):
+            migrateDeviceLabels(connection)
+        if not hasTable(connection, "ownershipTransfers"):
+            createOwnershipTransferTable(connection)
+        if not hasTable(connection, "savingsGoals"):
+            createSavingsGoalsTable(connection)
+        if not hasSavingsGoalBudgetSelection(connection):
+            addSavingsGoalBudgetSelection(connection)
+        if hasTemplateDisplayOrder(connection):
+            # Audit triggers reference the old column. Rebuild them without changing past events.
+            for action in ("INSERT", "UPDATE", "DELETE"):
+                connection.execute(f"DROP TRIGGER audittransactionTemplates{action}")
+            connection.execute("ALTER TABLE transactionTemplates DROP COLUMN displayOrder")
+            installTableAuditTriggers(connection, ("transactionTemplates",))
+        connection.execute("PRAGMA user_version = 32")
 
 
 def migrateBrowserSessions(connection):

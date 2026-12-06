@@ -50,7 +50,7 @@ const OfflineFinance = (() => {
     await ready;
     if (!policy.pwaOfflineEnabled || !window.isSecureContext || !("serviceWorker" in navigator) || !session?.userId || !session.ledgerId) return;
     const snapshot = {key: `${session.userId}:${session.ledgerId}`, userId: session.userId, ledgerId: session.ledgerId,
-      session: {userId: session.userId, ledgerId: session.ledgerId, role: session.role, ledgers: session.ledgers},
+      session: {userId: session.userId, ledgerId: session.ledgerId, role: session.role, ledgers: session.ledgers, ledgerPreferences: session.ledgerPreferences},
       dashboard, controls, savedAt: new Date().toISOString()};
     await records("readwrite", (store) => store.put(snapshot));
     await records("readwrite", (store) => store.put({key: "active", userId: session.userId, ledgerId: session.ledgerId}));

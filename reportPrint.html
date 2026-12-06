@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>No Part Finance - {{ screenTitle }}</title>
+<style>
+  :root { color-scheme: light; font: 10pt system-ui, sans-serif; color: #111; background: #fff; }
+  body { margin: 1rem auto; padding: 0 1rem; max-width: 64rem; }
+  h1 { font-size: 1.5rem; margin: 0 0 .7rem; }
+  h2, h3 { margin: 1rem 0 .4rem; }
+  h2 { font-size: 1.12rem; }
+  h3 { font-size: 1rem; }
+  p { margin: .35rem 0 .6rem; overflow-wrap: anywhere; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #bbb; padding: .25rem .35rem; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+  .amount { white-space: nowrap; text-align: right; overflow-wrap: normal; }
+  .group { font-weight: 600; }
+  .child { padding-inline-start: 1.25rem; }
+  .detail { font-size: .9em; color: #444; }
+  .totalUtilization { display: flex; justify-content: space-between; padding-inline: .35rem; }
+  dl { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin: .5rem 0; }
+  dl div { min-width: 5rem; }
+  dd { margin: .15rem 0 0; font-weight: 600; }
+  @media print {
+    body { margin: 0; padding: 0; max-width: none; }
+    .transactionTable th, .transactionTable td:first-child { white-space: nowrap; }
+    .transactionTable th:nth-child(4) { width: 24%; }
+  }
+{{ printStyles|safe }}
+</style>
+</head>
+<body>
+<main class="{{ screen }} printReport">
+<h1>No Part Finance - {{ screenTitle }}</h1>
+
+{% macro summary(items) -%}
+<dl>{% for label, value in items %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endfor %}</dl>
+{%- endmacro %}
+
+{% macro transactionTable(events) -%}
+{% if events %}
+<table class="transactionTable">
+  <thead><tr><th scope="col">Date</th><th scope="col">Account</th><th scope="col">Description</th><th scope="col">Category</th><th scope="col" class="amount">Amount</th></tr></thead>
+  <tbody>{% for event in events %}
+    <tr>
+      <td>{{ calendarDate(event.date) }}</td><td>{{ event.accountName }}</td><td>{{ event.description }}</td>
+      <td>{% for part in (event.categoryName or "—").split("/") %}{{ part }}{% if not loop.last %}/<wbr>{% endif %}{% endfor %}</td>
+      <td class="amount">{{ money(event.displayAmountCents, not event.categoryId and not event.combinedTransfer) }}</td>
+    </tr>
+  {% endfor %}</tbody>
+</table>
+{% else %}<p>No transactions.</p>{% endif %}
+{%- endmacro %}
+
+{% macro accountBalance(account, balance) -%}
+{% if account.accountClass == "credit" -%}
+  {{ money(balance|abs) }}{% if balance > 0 %} credit{% endif %}
+{%- else -%}
+  {{ money(balance) }}
+{%- endif %}
+{%- endmacro %}
+
+{% macro accountTable(title, accounts, totalLabel, total) -%}
+<section>
+  <h2>{{ title }}</h2>
+  <table>
+    <thead><tr><th scope="col">Account</th><th scope="col" class="amount">Balance</th></tr></thead>
+    <tbody>{% for account in accounts if not hideZeros or account.balanceCents or account.id in earmarkedAccountIds|default([]) or (account.accountClass == "cash" and account.minimumStatus and account.minimumStatus.state == "red") %}
+      <tr><td>{{ account.name }}{% if account.utilization %} <span class="detail">({{ account.utilization.label }})</span>{% endif %}{% if account.minimumStatus %} <span class="detail">{{ account.minimumStatus.label }}</span>{% endif %}</td><td class="amount">{{ accountBalance(account, account.balanceCents) }}</td></tr>
+    {% endfor %}</tbody>
+    <tfoot><tr><th scope="row">{{ totalLabel }}</th><th class="amount">{{ total }}</th></tr></tfoot>
+  </table>
+  {% if title == "Credit Cards and Loans" and report.totalUtilization %}<p class="totalUtilization detail"><span>Credit Utilization</span><span>{{ report.totalUtilization.label }}</span></p>{% endif %}
+</section>
+{%- endmacro %}
+
+{% macro amountRow(label, cents, rowClass="", signed=false) -%}
+<tr{% if rowClass == "group" %} class="group"{% endif %}><td{% if rowClass == "child" %} class="child"{% endif %}>{{ label }}</td><td class="amount">{{ money(cents, signed) }}</td></tr>
+{%- endmacro %}
+
+{% if screen == "dashboard" %}
+  {% set earmarkedAccountIds = report.savingsGoals.accounts|selectattr("savedCents")|map(attribute="accountId")|list if report.savingsGoals else [] %}
+  {% if report.savingsGoals %}
+    {% for account in report.savingsGoals.accounts if account.overAllocated %}
+    <p><strong>{{ account.accountName }} is over-allocated by {{ money(account.shortfallCents) }}.</strong></p>
+    {% endfor %}
+  {% endif %}
+  {% if report.minimumBalanceAlerts %}
+  <h2>Minimum balance alerts</h2>
+  <ul>{% for alert in report.minimumBalanceAlerts %}<li>{{ alert.accountName }}: {{ alert.label }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if report.creditUtilizationAlerts %}
+  <h2>Credit utilization alerts</h2>
+  <ul>{% for alert in report.creditUtilizationAlerts %}<li>{{ alert.accountName }}: {{ money(alert.balanceCents) }} ({{ alert.utilizationLabel }}) — {{ alert.warningLabel }} warning reached</li>{% endfor %}</ul>
+  {% endif %}
+  {% set cash = report.accounts|selectattr("accountClass", "equalto", "cash")|list %}
+  <div class="balances">
+    {{ accountTable("Cash Accounts", cash, "Cash Total", money(cash|sum(attribute="balanceCents"))) }}
+    {{ accountTable("Credit Cards and Loans", report.accounts|selectattr("accountClass", "equalto", "credit"), "Total",
+        money(report.totalCreditBalanceCents|abs) ~ (" credit" if report.totalCreditBalanceCents < 0 else "")) }}
+  </div>
+  <h2>Transaction Breakdown</h2>
+  <p>{{ breakdownTitle }} · {{ calendarDate(report.periodStart) }} to {{ calendarDate(report.periodEnd) }}</p>
+  {{ summary([("Expenses", money(report.expensesCents)), ("Income", money(report.incomeCents)), ("Net", money(report.netCents)),
+    ("Spending relative to income", percent(report.spendingPercentageHundredths)), ("Total spending per day", money(report.perDayCents))]) }}
+  {% if report.categoryReportingError and breakdown == "expenseCategory" %}
+    <p>{{ report.categoryReportingError }}</p>
+  {% else %}
+    <table><thead><tr>
+      <th scope="col">{{ {"expenseCategory":"Category", "expenseCategoryAccount":"Category / Account", "expenseAccountCategory":"Account / Category"}.get(breakdown, "Account") }}</th>
+      <th scope="col" class="amount">{{ {"netChangeAccount":"Net Change", "balanceChangeAccount":"Balance Change"}.get(breakdown, "Amount") }}</th>
+      {% if breakdown in ("expenseCategory", "expenseAccount", "incomeAccount") %}<th scope="col" class="amount">%</th>{% endif %}
+      {% if breakdown == "expenseCategory" %}<th scope="col" class="amount">/ Day</th>{% endif %}
+    </tr></thead><tbody>
+    {% if breakdown == "expenseCategory" %}
+      {% for category in report.categories if category.parentCategoryId is none %}
+        {% set children = report.categories|selectattr("parentCategoryId", "equalto", category.id)|list %}
+        {% set visibleChildren = children|selectattr("amountCents")|list if hideZeros else children %}
+        {% if not hideZeros or (visibleChildren if children else category.amountCents) %}
+        <tr{% if children %} class="group"{% endif %}><td>{{ category.name }}</td><td class="amount">{{ money(category.amountCents) }}</td><td class="amount">{{ percent(category.percentageHundredths) }}</td><td class="amount">{{ money(category.perDayCents) }}</td></tr>
+        {% for child in visibleChildren %}
+        <tr><td class="child">{{ child.name }}</td><td class="amount">{{ money(child.amountCents) }}</td><td class="amount">{{ percent(child.percentageHundredths) }}</td><td class="amount">{{ money(child.perDayCents) }}</td></tr>
+        {% endfor %}
+        {% endif %}
+      {% endfor %}
+    {% elif breakdown in ("expenseAccount", "incomeAccount") %}
+      {% for account in (report.accountsByExpense if breakdown == "expenseAccount" else report.accountsByIncome) if not hideZeros or account.amountCents %}
+      <tr><td>{{ account.name }}</td><td class="amount">{{ money(account.amountCents) }}</td><td class="amount">{{ percent(account.percentageHundredths) }}</td></tr>
+      {% endfor %}
+    {% else %}
+      {% if breakdown == "expenseCategoryAccount" %}
+        {% set groups = report.expensesByCategoryAndAccount %}{% set members = "accounts" %}{% set groupName = "displayName" %}{% set memberName = "name" %}
+      {% elif breakdown == "expenseAccountCategory" %}
+        {% set groups = report.expensesByAccountAndCategory %}{% set members = "categories" %}{% set groupName = "name" %}{% set memberName = "displayName" %}
+      {% else %}
+        {% set groups = report.balanceChangeGroups if breakdown == "balanceChangeAccount" else report.netChangeGroups %}
+        {% set members = "accounts" %}{% set groupName = "label" %}{% set memberName = "name" %}
+      {% endif %}
+      {% set signed = breakdown == "balanceChangeAccount" %}
+      {% for group in groups %}
+        {% set visible = group[members]|rejectattr("isZero")|list if hideZeros else group[members] %}
+        {% if visible %}
+          {{ amountRow(group[groupName], group.amountCents, "group", signed) }}
+          {% for item in visible %}{{ amountRow(item[memberName], item.amountCents, "child", signed) }}{% endfor %}
+        {% endif %}
+      {% endfor %}
+    {% endif %}
+    </tbody></table>
+  {% endif %}
+  {% if report.quickUpdates %}<h2>Pinned Transactions</h2>{{ transactionTable(report.quickUpdates) }}{% endif %}
+  <h2>Recent Transactions</h2>{{ transactionTable(report.recentTransactions) }}
+{% elif screen == "transactions" %}
+  <p>{% if periodStart is defined %}{{ calendarDate(periodStart) }} to {{ calendarDate(periodEnd) }}{% else %}All time{% endif %} ·
+    {% if report.total != report.transactions|length %}Showing {{ report.transactions|length }} of {% endif %}{{ report.total }} transactions</p>
+  {{ transactionTable(report.transactions) }}
+  <h2>Totals for matching transactions</h2>
+  {{ summary([("Expenses", money(report.summary.expenseCents)), ("Income", money(report.summary.incomeCents)), ("Transfers / Payments", money(report.summary.transferPaymentCents))]) }}
+{% elif screen == "budget" %}
+  <h2>This Month</h2>
+  {{ summary([("Monthly Requirement", money(report.monthlyRequirementCents)), ("Monthly Recurring Expenses", money(report.totalMonthlyRecurringCents)),
+    ("Flexible Budget Categories", money(report.totalFlexibleCategoryBudgetCents)), ("Monthly Sinking-Fund Contributions", money(report.totalMonthlyContributionCents)),
+    ("Planned Debt Payments", money(report.totalPlannedCreditPaymentCents)), ("Expected Monthly Income", money(report.totalExpectedIncomeCents))]) }}
+  <h2>Coming Up — Next 7 Days</h2>
+  {% if report.comingUp %}
+  <table class="comingUp"><thead><tr><th>Date</th><th>Item</th><th>Type</th><th class="amount">Amount</th></tr></thead><tbody>
+  {% for item in report.comingUp %}
+  <tr><td>{{ calendarDate(item.date) }}</td><td>{{ item.item }}</td><td>{{ item.type }}</td><td class="amount">{{ money(item.amountCents) }}</td></tr>
+  {% endfor %}</tbody></table>
+  {% else %}<p>No dated plans in the next 7 days.</p>{% endif %}
+  {% macro planTable(title, plans, total, amountField, nameField) %}
+  <h2>{{ title }}</h2>
+  {{ summary([("Subtotal", money(total))]) }}
+  <table><thead><tr><th>Next Date</th><th>Item</th><th class="amount">Amount</th></tr></thead><tbody>
+  {% for plan in plans|sort(attribute="upcomingExpectedDate") %}
+  <tr><td>{{ calendarDate(plan.upcomingExpectedDate) }}</td><td>{{ plan[nameField] }}{% if not plan.active %} (archived){% endif %}
+  {% if plan.accountName or plan.categoryName %}<div class="detail">{{ [plan.accountName, plan.categoryName]|select|join(" · ") }}</div>{% endif %}</td>
+  <td class="amount">{{ money(plan[amountField]) }}</td></tr>
+  {% endfor %}</tbody></table>
+  {% endmacro %}
+  {{ planTable("Monthly Recurring Expenses", report.plans|selectattr("frequency", "equalto", "monthly"), report.totalMonthlyRecurringCents, "enteredAmountCents", "name") }}
+  <h2>Flexible Category Budgets</h2>
+  {{ summary([("Subtotal", money(report.totalFlexibleCategoryBudgetCents))]) }}
+  <table><thead><tr><th>Category</th><th class="amount">Monthly Target</th><th class="amount">Three-Month Suggestion</th></tr></thead><tbody>
+  {% for item in report.flexibleBudgets %}<tr><td>{{ item.categoryName }}{% if not item.active %} (archived){% endif %}</td><td class="amount">{{ money(item.monthlyTargetCents) }}</td><td class="amount">{{ money(item.suggestionCents) }}</td></tr>{% endfor %}
+  </tbody></table>
+  <h2>Sinking Funds</h2>
+  <p>As of date: {{ calendarDate(asOfDate) }}</p>
+  {{ summary([("Reserve target", money(report.totalReserveTargetCents)), ("Monthly contribution", money(report.totalMonthlyContributionCents)),
+    ("Per-paycheck contribution", money(report.totalPerPaycheckContributionCents))]) }}
+  <table class="sinkingFunds"><thead><tr><th>Next Date</th><th>Fund</th><th class="amount">Amount</th><th>Set Aside</th><th class="amount">Reserve Target</th></tr></thead><tbody>
+  {% for plan in report.plans|rejectattr("frequency", "equalto", "monthly")|sort(attribute="upcomingExpectedDate") %}
+  <tr><td>{{ calendarDate(plan.upcomingExpectedDate) }}<div class="detail">{{ plan.frequency|capitalize }}</div></td><td>{{ plan.name }}{% if not plan.active %} (archived){% endif %}</td><td class="amount">{{ money(plan.enteredAmountCents) }}</td><td>Monthly {{ money(plan.monthlyContributionCents) }}<br>Per paycheck {{ money(plan.perPaycheckContributionCents) }}</td><td class="amount">{{ money(plan.reserveTargetCents) }}</td></tr>
+  {% endfor %}</tbody></table>
+  {{ planTable("Planned Debt Payments", report.plannedCreditPayments, report.totalPlannedCreditPaymentCents, "amountCents", "description") }}
+  {{ planTable("Expected Monthly Income", report.expectedIncomePlans, report.totalExpectedIncomeCents, "enteredAmountCents", "name") }}
+  {% if report.savingsGoals and report.savingsGoals.goals %}
+  <h2>Savings Goals</h2>
+  {{ summary([("Goals", report.savingsGoals.count), ("Total target", money(report.savingsGoals.targetCents)),
+    ("Total saved", money(report.savingsGoals.savedCents)), ("Total remaining", money(report.savingsGoals.remainingCents))]) }}
+  <table><thead><tr><th scope="col">Goal</th><th scope="col">Account</th><th scope="col" class="amount">Saved</th><th scope="col" class="amount">Target</th><th scope="col">Target Date</th></tr></thead><tbody>
+    {% for goal in report.savingsGoals.goals %}
+    <tr><td>{{ goal.name }}{% if goal.completed %} <span class="detail">Funded</span>{% endif %}{% if goal.missingBudgetItems %}<div class="detail">Target unavailable. Budget items: {{ goal.missingBudgetItems|map(attribute="name")|join(", ") }}</div>{% endif %}</td><td>{{ goal.accountName }}</td><td class="amount">{{ money(goal.savedCents) }}</td><td class="amount">{{ money(goal.targetCents) }}</td><td>{{ calendarDate(goal.targetDate) if goal.targetDate else "—" }}</td></tr>
+    {% endfor %}
+  </tbody></table>
+  <h3>Totals by Account</h3>
+  <table><thead><tr><th scope="col">Account</th><th scope="col">Goals</th><th scope="col" class="amount">Balance</th><th scope="col" class="amount">Saved toward goals</th><th scope="col" class="amount">Unassigned</th></tr></thead><tbody>
+    {% for account in report.savingsGoals.accounts %}
+    <tr><td>{{ account.accountName }}{% if account.overAllocated %} <span class="detail">Over-allocated</span>{% endif %}</td><td>{{ account.count }}</td><td class="amount">{{ money(account.balanceCents) }}</td><td class="amount">{{ money(account.savedCents) }}</td><td class="amount">{{ money(account.unassignedCents) }}</td></tr>
+    {% endfor %}
+  </tbody></table>
+  {% endif %}
+{% elif screen == "simulator" %}
+  {% if report.plan %}
+    {% set plan = report.plan %}
+    <p>{{ plan.name }} · {{ calendarDate(plan.planDate) }}</p>
+    <h2>Plan Worksheet</h2>
+    <table><thead><tr><th>Type</th><th>Account(s)</th><th>Label</th><th class="amount">Amount</th></tr></thead><tbody>
+    {% for row in plan.rows %}
+      {% set balanceAccount = plan.results|selectattr("id", "equalto", row.fromAccountId)|first if row.rowType == "live" else none %}
+      <tr><td>{{ "Live balance" if row.rowType == "live" else row.rowType|capitalize }}{% if row.executed %} (Executed){% endif %}</td>
+      <td>{{ [accountNames.get(row.fromAccountId), accountNames.get(row.toAccountId)]|select|join(" → ") or "—" }}</td>
+      <td>{{ row.label or "—" }}</td><td class="amount">{{ money(balanceAccount.balanceCents if balanceAccount else row.effectiveAmountCents) }}</td></tr>
+    {% endfor %}</tbody></table>
+    <h2>Results</h2>
+    {{ summary([("Starting Cash", money(plan.totals.startingCashCents)), ("Planned Income", money(plan.totals.plannedIncomeCents)),
+      ("Planned Spending & Buffer", money(plan.totals.plannedSpendingCents)), ("Transfers & Payments", money(plan.totals.transfersPaymentsCents)),
+      ("Unallocated Money", money(plan.totals.unallocatedMoneyCents))]) }}
+    <h3>Projected Account Balances</h3>
+    <table><thead><tr><th>Account</th><th class="amount">Projected Balance</th></tr></thead><tbody>
+    {% for account in plan.results %}
+    <tr><td>{{ account.name }}{% if not account.active %} (archived){% endif %}{% if account.projectedUtilization %} <span class="detail">({{ account.projectedUtilization.label }})</span>{% endif %}{% if account.minimumStatus %} <span class="detail">{{ account.minimumStatus.label }}</span>{% endif %}</td><td class="amount">{{ accountBalance(account, account.projectedBalanceCents) }}</td></tr>
+    {% endfor %}</tbody></table>
+  {% else %}<p>No plans yet.</p>{% endif %}
+{% else %}
+  <h2>Ledger Preferences</h2>
+  <table><thead><tr><th scope="col">Preference</th><th scope="col">Value</th></tr></thead><tbody>
+    <tr><th scope="row">Paychecks Per Year</th><td>{{ report.paychecksPerYear or "—" }}</td></tr>
+    <tr><th scope="row">Round suggestions up to</th><td>{{ money(report.suggestionRoundingCents|int) if report.suggestionRoundingCents else "—" }}</td></tr>
+    <tr><th scope="row">Monthly suggestion window (days)</th><td>{{ report.monthlySuggestionWindowDays }}</td></tr>
+    <tr><th scope="row">Quarterly suggestion window (months)</th><td>{{ report.quarterlySuggestionWindowMonths }}</td></tr>
+    <tr><th scope="row">Annual suggestion window (months)</th><td>{{ report.annualSuggestionWindowMonths }}</td></tr>
+    <tr><th scope="row">Display currency</th><td>{{ report.displayCurrency }}</td></tr>
+    <tr><th scope="row">Fiscal year start month</th><td>{{ report.fiscalYearStartMonth }}</td></tr>
+    <tr><th scope="row">Locale</th><td>{{ report.locale }}</td></tr>
+    <tr><th scope="row">Reimbursement category</th><td>{{ reimbursementCategory or "—" }}</td></tr>
+    <tr><th scope="row">Always use default descriptions for integration transfers</th><td>{{ "Yes" if report.integrationTransferDefaultDescription == "1" else "No" }}</td></tr>
+  </tbody></table>
+{% endif %}
+</main>
+</body>
+</html>

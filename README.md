@@ -17,7 +17,7 @@ Settings opens My Account by default. Every signed-in User, including Auditors a
 
 My Account also lists your active sessions with browser/operating system, latest IP, sign-in time, and last user activity. Log out one session or all other sessions; the current one is marked. Background refreshes update the latest IP without advancing Last active. Sessions expire 168 hours after sign-in. By default they end on server restart; `persistLoginOnRestart = true` preserves valid sessions for their remaining lifetime. These controls remain available when account self-service editing is disabled.
 
-My Account lists Notification devices separately, including their ledger. Disable one enrollment or all your enrollments even when push sending or account editing is disabled. Explicit logout removes that browser installation's enrollments across your ledgers; password change removes enrollments associated with the other active sessions. Natural expiry and server restart preserve enrollments. Re-enable notifications explicitly on the device; disabling server sends does not revoke native browser permission or erase delivered notifications.
+My Account lists Notification devices separately, including their ledger. Use **Edit Label** in either Sessions or Notification devices to name that browser installation. Your labels survive restarts and notification removal. Disable one enrollment or all your enrollments even when push sending or account editing is disabled. Explicit logout removes that browser installation's enrollments across your ledgers; password change removes enrollments associated with the other active sessions. Natural expiry and server restart preserve enrollments. Re-enable notifications explicitly on the device; disabling server sends does not revoke native browser permission or erase delivered notifications.
 
 Optional password recovery is independent of account editing and defaults off. To enable it, set `allowWebPasswordRecovery = true`, configure valid enabled SMTP, and set `publicApplicationUrl` to the externally reachable HTTPS application origin, such as `https://finance.example.org` (no path, query, credentials, or fragment). Restart after configuration changes; missing dependencies stop startup with a sanitized error. Keep the existing trusted access-control and hosting arrangement.
 
@@ -125,6 +125,10 @@ Use the demo only on a trusted local machine or LAN, under the same hosting boun
 
 To return to the normal database, stop the demo and run the launcher without `FINANCE_DATABASE_PATH` (Linux: `unset FINANCE_DATABASE_PATH`; Windows: `set "FINANCE_DATABASE_PATH="`). The default remains `finance.db`; the demo does not change normal startup or seed a personal installation.
 
+## Entry shortcuts
+
+Open `/new-transaction` for a new transaction or `/new-transfer` for a new transfer or payment. For Owners and Members, each shortcut opens the existing form over the Dashboard. Closing or saving the form returns to the Dashboard.
+
 ## Source checkout and private files
 
 After cloning or downloading the repository, run the appropriate launcher described below. Normal startup creates a fresh private `finance.db`; trying the demo requires the explicit database selection above.
@@ -217,7 +221,7 @@ startWindows.bat manage-users
 python app.py manage-users
 ```
 
-To retry setup, run the appropriate command above from the application folder (Windows: Command Prompt; Linux: terminal). If the server is still running, use a second terminal in the same folder. Choose **Create Owner** if missing, or **Create Auditor** for optional access. Password mismatch or validation errors allow correction through the existing menu; interrupted or unavailable protected input closes it, and you can run the command again. General User account management remains command-line only; sharing and ledger creation are available in Settings → Ledger Sharing.
+To retry setup, run the appropriate command above from the application folder (Windows: Command Prompt; Linux: terminal). If the server is still running, use a second terminal in the same folder. Choose **Create Owner** if missing, or **Create Auditor** for optional access. Password mismatch or validation errors allow correction through the existing menu; interrupted or unavailable protected input closes it, and you can run the command again. General User account management remains command-line only; sharing and ledger creation are available in Settings → Ledger & Sharing.
 
 The menu lists/searches Users in pages of 20, creates Owners with separate ledgers, and creates Auditors for an explicitly selected ledger. Select a User to rename them, reset their password with confirmation, or disable/re-enable Auditor ledger access. Users and memberships are retained during disablement; the separate trusted CLI deletion actions below require explicit ID confirmation and a verified backup. Renaming a User leaves the ledger name unchanged. Details show the last successful sign-in in server-local time with timezone and UTC offset, or Not recorded. User details also controls administrative Login Enabled/Disabled status independently from Auditor ledger access. Disabling an Owner blocks that ledger's integration authentication while preserving each key's own state; Auditors remain independent. Re-enabling login or access requires fresh sign-in and never enables the other status automatically. Exiting the menu does not start the server. If it is stopped, run `startWindows.bat` or `./startLinux.sh` without `manage-users`. Once the server is running, open `http://127.0.0.1:5000` in your browser and sign in with your configured username and password; if the browser showed incomplete setup, reload it. Keep the server terminal open.
 
@@ -239,7 +243,17 @@ Moving also keeps every linked Simulator row and all its saved values, marks it 
 
 Account editing offers **Pin in account selectors** for active Cash/Credit Accounts. Operational selectors show eligible pinned Accounts first, alphabetically, without duplicates or a default. Archiving clears the pin; External cannot be pinned. History filters and informational lists ignore pins. Settings shows pin state within its existing Account class tables.
 
-Required-Template Budget creation forms link to Settings Templates. Editing a Recurring Budget Item or Expected Monthly Income adds a direct selected-Template link that briefly highlights its row. Following either link closes the Budget form and discards unsaved changes; it never saves the draft or opens a Template editor automatically.
+Monthly Recurring, Sinking Funds, and Expected Monthly Income can create or edit shared transaction templates directly in Budget. Choose an existing template or **Create new template**, then update the inline **Template details**. The template and plan save together. **Prefill Amount** controls transaction entry while Budget uses the saved template amount.
+
+### Ledger preferences
+
+In **Settings → Ledger & Sharing**, the Owner can choose the ledger's display currency, fiscal year start month, and locale. A fiscal year beginning outside January adds fiscal reporting periods to Dashboard and Transactions.
+
+### Transfer ledger ownership
+
+For a voluntary handoff, open **Settings → Ledger & Sharing** as the current Owner, select an active Member, and confirm with your current password. The Member accepts or declines on **Pending**. You can cancel before acceptance. Offers expire after seven days. On acceptance, the Member becomes the new Owner and you keep Member access.
+
+For recovery when the Owner is unavailable, run the existing `manage-users` command and choose **Recover Ledger Ownership**. Select the ledger and the new Owner, review the ledger UUID and usernames, and type the displayed confirmation. **Keep as Member** is the default for the previous Owner. Choose **Revoke ledger access** to remove their access to just that ledger. Recovery takes effect immediately and cancels a pending web offer.
 
 ## Your first transaction
 
@@ -311,6 +325,8 @@ After an upgrade failure, keep the application stopped, retain the terminal erro
 
 A database with a schema newer than the application supports is rejected with a `newer than supported` error. Use application files that support that schema. Merely reinstalling older application files does not downgrade an upgraded database, and having a migration backup does not guarantee that the older application can open it. Returning to an earlier installation requires a compatible database snapshot and matching application files; restoring an earlier snapshot loses changes made since it was taken.
 
+**Unpublished 26.12 databases.** The 26.12 release uses schema 32. For a recovery copy from the earlier 26.12 build that reported schema 33, use the normal stopped-server restore procedure to put the snapshot at the configured database path. Before starting the server, run `python app.py --normalize-26.12-schema` with the same Python environment and `FINANCE_DATABASE_PATH`. The command creates a verified recovery copy before converting the database. It is intended only for known unpublished 26.12 copies.
+
 ## Backup and restore
 
 As Owner, use **Settings → System → Database Backup → Download Backup** while the application is running. It creates a consistent SQLite snapshot using SQLite's supported backup API; do not make a live backup by copying the actively used database file. Save the downloaded `finance-backup-YYYY-MM-DD.db` outside the installation folder and confirm the download completed. An Auditor cannot download database backups.
@@ -323,9 +339,15 @@ As Owner, use **Settings → System → Database Backup → Download Backup** wh
 4. Start normally with the same database configuration. Startup applies supported older-schema upgrades and rejects newer unsupported schemas; see [Automatic schema upgrades and failures](#automatic-schema-upgrades-and-failures). If startup fails, keep the server stopped and preserve the files and error before troubleshooting.
 5. Reload the browser and sign in using the Owner or Auditor credentials saved in the backup. Supported backups exclude saved login sessions, so restoration requires fresh sign-in even with persistence enabled; password changes made after the snapshot are undone. Check the startup database path, **Settings → System → Database Status**, familiar balances and transaction history, and, as Owner, pending proposals and Integration Secrets. If Owner setup unexpectedly appears, stop and check the restored file and configured path. Revoke any restored secrets that should no longer have access before resuming integration use.
 
-Restoring replaces the saved installation state with the snapshot and loses changes made after it. Full-installation CLI and pre-migration backups contain financial data, User password hashes, recoverable integration secrets, and proposal state. Browser downloads are credential-free and require CLI password setup before sign-in; their integration key metadata cannot authenticate. Treat them as both financial data and credentials. An older backup can reactivate a secret revoked after that snapshot; it must be revoked again. Secrets require no separate encryption key. There is intentionally no restore wizard.
+Restoring replaces the saved installation state with the snapshot and loses changes made after it. Daily, full-installation CLI, and pre-migration backups contain financial data, User password hashes, recoverable integration secrets, and proposal state. Browser downloads are credential-free and require CLI password setup before sign-in; their integration key metadata cannot authenticate. Treat them as both financial data and credentials. An older backup can reactivate a secret revoked after that snapshot; it must be revoked again. Secrets require no separate encryption key. There is intentionally no restore wizard.
 
-Manual downloaded backups are separate from automatic pre-migration backups in the database's sibling `backups` folder. An application-only ZIP contains application files and no database; it cannot recover financial or credential state. A database-inclusive package contains a consistent database snapshot, but restore only its extracted `finance.db` to the configured database path using the same stopped-application procedure; do not replace application files as part of a database-only recovery. None of these mechanisms schedules automatic backups.
+Manual downloads, daily backups, and pre-migration backups are distinct recovery copies. An application-only ZIP contains application files and no database. To restore from a full-installation package, extract its `finance.db` and use the same stopped-application procedure with the configured database path.
+
+### Automatic daily backup
+
+Before the first database write of each server-local day, the app saves a verified full snapshot in the `backups` folder beside the configured database. For `finance.db`, the filename is `finance-daily-YYYY-MM-DD.db`. Sign-ins, integration writes, and CLI changes can trigger the backup. The app retains the latest 30 daily copies. Every ledger, user, password hash, and integration credential is included. Keep these files private. After restoring one, sign in again in the browser.
+
+If both backup attempts fail, the write can still complete. Signed-in Owners see a warning across the app, and the server logs record the failure. That day's pre-write snapshot is missed. A verified snapshot on a later day clears the warning.
 
 ## Portable application package
 

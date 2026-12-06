@@ -190,6 +190,7 @@ class NotificationDeviceTests(unittest.TestCase):
             self.connection.execute("DROP INDEX pushSubscriptionsInstallation")
             self.connection.execute("ALTER TABLE pushSubscriptions DROP COLUMN installationId")
             self.connection.execute("ALTER TABLE pushSubscriptions DROP COLUMN client")
+            self.connection.execute("DROP TABLE ownershipTransfers")
             self.connection.execute("PRAGMA user_version = 30")
         ledger.initializeDatabase(self.path)
         self.assertEqual(beforeTransactions, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions")])
@@ -214,7 +215,7 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertEqual("My iPhone", self.devices(current)[0]["label"])
         saved = self.connection.execute("SELECT subscription,lastProposalId FROM pushSubscriptions WHERE id = ?", (currentId,)).fetchone()
-        self.assertEqual({**json.loads(before["subscription"]), "deviceLabel": "My iPhone"}, json.loads(saved["subscription"]))
+        self.assertEqual(before["subscription"], saved["subscription"])
         self.assertEqual(before["lastProposalId"], saved["lastProposalId"])
         self.assertEqual(200, current.post("/api/push", json=subscription, headers={"X-Background-Request": "true"}).status_code)
         self.assertEqual("My iPhone", self.devices(current)[0]["label"])
@@ -224,7 +225,7 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual(2, sum(row["current"] and row["label"] == "My iPhone" for row in self.devices(current)))
         self.assertEqual(200, current.post("/api/account/notifications/label", json={"id": currentId, "label": ""}).status_code)
         self.assertEqual("", self.devices(current)[0]["label"])
-        self.assertEqual(31, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
 
     def testLabelsAreOwnUserOnlyValidatedAndAtomicAcrossLedgerEnrollments(self):
         current, auditor = self.login(), self.login("Auditor", "auditor password")
@@ -242,13 +243,96 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual(403, current.post("/api/account/notifications/label", json={"id": selected["id"], "label": "CSRF"}, headers={"X-CSRF-Token": "wrong"}).status_code)
         self.assertEqual(before, [tuple(row) for row in self.connection.execute("SELECT * FROM pushSubscriptions ORDER BY id")])
         with self.connection:
-            self.connection.execute("CREATE TRIGGER rejectDeviceLabel BEFORE UPDATE ON pushSubscriptions WHEN NEW.ledgerId = 'label-ledger' BEGIN SELECT RAISE(ABORT, 'synthetic label failure'); END")
+            self.connection.execute("CREATE TRIGGER rejectDeviceLabel BEFORE INSERT ON deviceLabels BEGIN SELECT RAISE(ABORT, 'synthetic label failure'); END")
         self.assertEqual(500, current.post("/api/account/notifications/label", json={"id": selected["id"], "label": "Tablet"}).status_code)
         self.assertEqual(before, [tuple(row) for row in self.connection.execute("SELECT * FROM pushSubscriptions ORDER BY id")])
         with self.connection:
             self.connection.execute("DROP TRIGGER rejectDeviceLabel")
         self.assertEqual(200, current.post("/api/account/notifications/label", json={"id": selected["id"], "label": "Tablet"}).status_code)
         self.assertTrue(all(row["label"] == "Tablet" and row["current"] for row in self.devices(current)))
+
+    def testSharedLabelsWorkFromBothTablesAndSurviveWithoutNotificationsOrSavedSessions(self):
+        current = self.login()
+        installation = current.get_cookie("npfInstallation").value
+        session = current.get("/api/account/sessions").get_json()[0]
+        self.assertNotIn(installation, json.dumps(session))
+        self.assertEqual("", session["label"])
+        self.assertEqual([], self.devices(current))
+        endpoint = "/api/account/sessions/label"
+        self.assertEqual(403, current.post(endpoint, json={"id": session["id"], "label": "Phone"}, headers={"X-CSRF-Token": ""}).status_code)
+        self.assertEqual(400, current.post(endpoint, json={"id": session["id"], "label": "Bad\nLabel"}).status_code)
+        self.assertEqual(200, current.post(endpoint, json={"id": session["id"], "label": "My phone"}).status_code)
+
+        second = self.login(installationId=installation)
+        separate = self.login()
+        auditor = self.login("Auditor", "auditor password", installationId=installation)
+        self.assertEqual(400, auditor.post(endpoint, json={"id": session["id"], "label": "Foreign"}).status_code)
+        ownAuditorSession = auditor.get("/api/account/sessions").get_json()[0]
+        self.assertEqual(200, auditor.post(endpoint, json={"id": ownAuditorSession["id"], "label": "Auditor phone"}).status_code)
+        self.assertEqual("", separate.get("/api/account/sessions").get_json()[0]["label"])
+        self.assertEqual("My phone", second.get("/api/account/sessions").get_json()[0]["label"])
+
+        subscription = self.enroll(current, "shared-device")
+        self.assertEqual("My phone", self.devices(current)[0]["label"])
+        enrollmentId = self.devices(current)[0]["id"]
+        self.assertEqual(200, current.post("/api/account/notifications/label", json={"id": enrollmentId, "label": "Pixel"}).status_code)
+        self.assertEqual(2, sum(item["label"] == "Pixel" for item in current.get("/api/account/sessions").get_json()))
+        self.assertEqual("Auditor phone", auditor.get("/api/account/sessions").get_json()[0]["label"])
+        self.assertEqual(200, current.post("/api/account/notifications/disable", json={"currentDevice": True}).status_code)
+        self.assertEqual([], self.devices(current))
+        restarted = createApp(self.path)
+        resumed = self.login(application=restarted, installationId=installation)
+        self.assertEqual("Pixel", resumed.get("/api/account/sessions").get_json()[0]["label"])
+        self.assertEqual(200, resumed.post("/api/push", json=subscription).status_code)
+        self.assertEqual("Pixel", self.devices(resumed)[0]["label"])
+        resumedSession = resumed.get("/api/account/sessions").get_json()[0]
+        self.assertEqual(200, resumed.post(endpoint, json={"id": resumedSession["id"], "label": " "}).status_code)
+        self.assertEqual("", self.devices(resumed)[0]["label"])
+
+    def testLegacyLabelUpgradeUsesFirstLinkedLabelAndKeepsUnlinkedLabelsSeparate(self):
+        from contextlib import closing
+        import sqlite3
+        from packageApplication import createVerifiedDatabaseCopy
+
+        legacy = self.path.parent / "legacy32.db"
+        with patch.object(ledger, "schemaVersion", 31):
+            ledger.initializeDatabase(legacy)
+        with closing(ledger.connectInitialLedgerDatabase(legacy)) as connection:
+            with connection:
+                ledger.createDailyBackupState(connection)
+                connection.execute("PRAGMA user_version = 32")
+            ownerId = createUser(connection, "owner", "Legacy Owner", "legacy password", firstName="Legacy")
+            ledgerId = connection.ledgerId
+            with connection:
+                connection.execute("INSERT INTO ledgers VALUES ('test-legacy-second', 'Other ledger')")
+                for endpoint, linkedLedger, installationId, label in (
+                    ("first", ledgerId, "explicit-installation", "Original"),
+                    ("second", "test-legacy-second", "explicit-installation", "Conflicting"),
+                    ("unlinked", ledgerId, None, "Legacy enrollment"),
+                ):
+                    connection.execute("""INSERT INTO pushSubscriptions
+                        (userId, ledgerId, endpoint, subscription, lastProposalId, installationId, client)
+                        VALUES (?, ?, ?, ?, 17, ?, 'Browser')""",
+                        (ownerId, linkedLedger, endpoint, json.dumps({"deviceLabel": label, "lastInvitationId": 42}), installationId))
+        ledger.initializeDatabase(legacy)
+        with closing(ledger.connectDatabase(legacy)) as connection:
+            self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual([(ownerId, "explicit-installation", "Original")],
+                             [tuple(row) for row in connection.execute("SELECT * FROM deviceLabels")])
+            saved = [json.loads(row[0]) for row in connection.execute("SELECT subscription FROM pushSubscriptions ORDER BY id")]
+            self.assertEqual([{"lastInvitationId": 42}, {"lastInvitationId": 42},
+                              {"lastInvitationId": 42, "deviceLabel": "Legacy enrollment"}], saved)
+            self.assertEqual(3, connection.execute("SELECT COUNT(*) FROM pushSubscriptions WHERE lastProposalId = 17").fetchone()[0])
+            ledger.bindLedger(connection, ledgerId)
+            exported = self.path.parent / "web-export.db"
+            ledger.exportLedgerDatabase(connection, exported)
+        fullBackup = self.path.parent / "full-copy.db"
+        createVerifiedDatabaseCopy(legacy, fullBackup)
+        with closing(sqlite3.connect(fullBackup)) as copy:
+            self.assertEqual([("Original",)], copy.execute("SELECT label FROM deviceLabels").fetchall())
+        with closing(sqlite3.connect(exported)) as copy:
+            self.assertEqual([], copy.execute("SELECT label FROM deviceLabels").fetchall())
+        self.assertEqual(1, len(list((legacy.parent / "backups").glob("pre-migration-v32-to-v32-*.db"))))
 
     def testPermissionCleanupIsCurrentInstallationOnlyAcrossLedgersAndIdempotent(self):
         current, remote = self.login(), self.login()
@@ -333,7 +417,7 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual(before, [tuple(row) for row in self.connection.execute("SELECT * FROM pushSubscriptions ORDER BY id")])
         self.assertNotIn(currentInstallation, json.dumps(self.devices(observer)))
         self.assertNotIn(remoteInstallation, json.dumps(self.devices(observer)))
-        self.assertEqual(31, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
 
     def testNotificationSessionPresenceUsesAnyUnexpiredAssociatedSession(self):
         first = self.login()

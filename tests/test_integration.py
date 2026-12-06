@@ -2,13 +2,14 @@
 
 import tests  # Enable the production-database guard before application imports.
 from tests.test_support import snapshotWithoutLoginTime
+import csv
 import json
 import re
 import sqlite3
 import tempfile
 import threading
 import zipfile
-from io import BytesIO
+from io import BytesIO, StringIO
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,7 +20,8 @@ from users import resetPassword
 import database as ledger
 from users import createUser
 from tests.test_support import connectFixtureDatabase as connectDatabase
-from tests.test_support import signIn
+from tests.test_support import resolveOpenApiReference, signIn
+
 
 class IntegrationApiTests(unittest.TestCase):
     def setUp(self):
@@ -83,8 +85,8 @@ class IntegrationApiTests(unittest.TestCase):
                                 self.assertIn("CSRF", response.get_json()["error"])
                             self.assertTrue(before == self.taskFourSnapshot(), "Rejected CSRF changed database state")
                         self.assertEqual(403, self.agent.open(url, method=method, json={}, headers=self.headers).status_code)
-                        if rule.endpoint not in {"evaluateMoneyExpression", "accountMinimumHelper", "accountUtilizationWarningHelper", "logOut", "ledgers", "invitationDecision"}:
-                            self.assertEqual(302 if rule.endpoint in {"completeProfile", "verifyCode", "registrationWelcome"} else 400 if rule.endpoint in {"ledgers", "invitationDecision", "resendCode", "saveOwnName", "saveOwnPassword", "revokeOwnSessions", "disableOwnNotifications", "renameOwnNotificationDevice"} else 403, auditor.open(url, method=method, json={}).status_code)
+                        if rule.endpoint not in {"evaluateMoneyExpression", "accountMinimumHelper", "accountUtilizationWarningHelper", "logOut", "ledgers", "invitationDecision", "ownershipTransferDecision"}:
+                            self.assertEqual(302 if rule.endpoint in {"completeProfile", "verifyCode", "registrationWelcome"} else 400 if rule.endpoint in {"ledgers", "invitationDecision", "ownershipTransferDecision", "resendCode", "saveOwnName", "saveOwnPassword", "renameOwnSessionDevice", "revokeOwnSessions", "disableOwnNotifications", "renameOwnNotificationDevice"} else 403, auditor.open(url, method=method, json={}).status_code)
                         self.assertTrue(before == self.taskFourSnapshot(), "Unauthorized write changed database state")
         finally:
             self.owner.environ_base["HTTP_X_CSRF_TOKEN"] = validToken
@@ -261,7 +263,7 @@ class IntegrationApiTests(unittest.TestCase):
     def testPublicDocumentationAndNoOwnerExposure(self):
         emptyApp = createApp(Path(self.directory.name) / "empty.db")
         client = emptyApp.test_client()
-        for route in ["/", "/new", "/transactions", "/settings", "/budget", "/simulator", "/pending", "/sign-in"]:
+        for route in ["/", "/new-transaction", "/new-transfer", "/transactions", "/settings", "/budget", "/simulator", "/pending", "/sign-in"]:
             response = client.get(route)
             self.assertEqual(503, response.status_code)
             self.assertIn("not configured", response.get_data(as_text=True))
@@ -369,7 +371,7 @@ class IntegrationApiTests(unittest.TestCase):
             url = re.sub(r"<[^>]+>", "1", str(rule))
             for method in rule.methods & {"POST", "PATCH", "PUT", "DELETE"}:
                 with self.subTest(route=url, method=method):
-                    self.assertEqual(302 if rule.endpoint in {"completeProfile", "verifyCode", "registrationWelcome"} else 400 if rule.endpoint in {"ledgers", "invitationDecision", "resendCode", "saveOwnName", "saveOwnPassword", "revokeOwnSessions", "disableOwnNotifications", "renameOwnNotificationDevice"} else 403, auditor.open(url, method=method, json={}).status_code)
+                    self.assertEqual(302 if rule.endpoint in {"completeProfile", "verifyCode", "registrationWelcome"} else 400 if rule.endpoint in {"ledgers", "invitationDecision", "ownershipTransferDecision", "resendCode", "saveOwnName", "saveOwnPassword", "renameOwnSessionDevice", "revokeOwnSessions", "disableOwnNotifications", "renameOwnNotificationDevice"} else 403, auditor.open(url, method=method, json={}).status_code)
                     self.assertEqual(403, self.agent.open(url, method=method, json={}, headers=self.headers).status_code)
         for url in ["/api/backup", "/api/package", "/api/integration-secrets", "/api/pending"]:
             self.assertEqual(403, auditor.get(url).status_code)
@@ -401,6 +403,88 @@ class IntegrationApiTests(unittest.TestCase):
         self.assertEqual(1, len(result["transactions"]))
         for query in ["limit=501", "offset=-1", "limit=letters", "includeSummary=yes", "amountMode=exact&amount=letters"]:
             self.assertEqual(400, self.agent.get("/api/integration/read/transactions?" + query, headers=self.headers).status_code)
+
+    def testSavingsGoalsReadUsesLiveTargetsAndCashTotalsWithoutWrites(self):
+        path = "/api/integration/read/savings-goals"
+        empty = self.agent.get(path, headers=self.headers)
+        self.assertEqual(200, empty.status_code)
+        self.assertEqual({"goals": [], "accounts": [], "count": 0, "targetCents": 0, "savedCents": 0, "remainingCents": 0}, empty.get_json())
+
+        funded = ledger.saveSavingsGoal(self.connection, {
+            "name": "Funded goal", "accountId": self.cashId, "targetBasis": "fixed", "fixedTarget": "20.00", "saved": "20.00",
+        })
+        budgetId = ledger.createFlexibleCategoryBudget(self.connection, self.expenseId, "15.25")
+        budgetKey = f"flexible:{budgetId}"
+        current = ledger.saveSavingsGoal(self.connection, {
+            "name": "Selected buffer", "accountId": self.cashId, "targetBasis": "budget",
+            "budgetMonths": 2, "budgetScope": "selected", "selectedBudgetKeys": [budgetKey],
+            "rounding": "10.00", "saved": "10.00",
+        })
+        ledger.updateFlexibleCategoryBudget(self.connection, budgetId, self.expenseId, "22.50")
+        ledger.reconcileAccountBalance(self.connection, self.cashId, "25.00")
+
+        before = self.taskFourSnapshot()
+        response = self.agent.get(path, headers=self.headers)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("no-store", response.headers["Cache-Control"])
+        result = response.get_json()
+        activeGoal, fundedGoal = result["goals"]
+        self.assertEqual((current, funded), (activeGoal["id"], fundedGoal["id"]))
+        self.assertTrue(fundedGoal["completed"])
+        self.assertEqual((5000, 1000, 4000, 20, None, 1),
+                         tuple(activeGoal[key] for key in ("targetCents", "savedCents", "remainingCents", "progressPercent", "paceCents", "revision")))
+        self.assertEqual([budgetKey], activeGoal["selectedBudgetKeys"])
+        self.assertFalse({"ledgerId", "selectedBudgetItems", "savedValue", "fixedTargetValue", "roundingValue"} & activeGoal.keys())
+        self.assertEqual((2, 7000, 3000, 4000), tuple(result[key] for key in ("count", "targetCents", "savedCents", "remainingCents")))
+        self.assertEqual([{
+            "accountId": self.cashId, "accountName": "Example Cash", "count": 2, "balanceCents": 2500,
+            "savedCents": 3000, "unassignedCents": -500, "overAllocated": True, "shortfallCents": 500,
+        }], result["accounts"])
+        self.assertTrue(before == self.taskFourSnapshot(), "Savings Goals read changed database state")
+
+        ledger.updateFlexibleCategoryBudget(self.connection, budgetId, self.expenseId, "22.50", active=False)
+        before = self.taskFourSnapshot()
+        unavailable = self.agent.get(path, headers=self.headers).get_json()
+        self.assertIsNone(unavailable["targetCents"])
+        self.assertIsNone(unavailable["remainingCents"])
+        self.assertEqual(3000, unavailable["savedCents"])
+        self.assertEqual([{"key": budgetKey, "name": "Example Expense"}], unavailable["goals"][0]["missingBudgetItems"])
+        self.assertTrue(before == self.taskFourSnapshot(), "Unavailable-goal read changed database state")
+
+    def testSavingsGoalsIntegrationReadStaysInKeyLedgerAndRejectsWrites(self):
+        from users import createOwner
+
+        path = "/api/integration/read/savings-goals"
+        requestValues = {"name": "Local goal", "accountId": self.cashId, "targetBasis": "fixed", "fixedTarget": "50.00"}
+        localGoal = ledger.saveSavingsGoal(self.connection, requestValues)
+        localLedger = self.connection.ledgerId
+        otherOwner = createOwner(self.connection, "Second Owner", "second owner password", firstName="Second")
+        otherLedger = self.connection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (otherOwner,)).fetchone()[0]
+        ledger.bindLedger(self.connection, otherLedger)
+        foreignAccount = ledger.createAccount(self.connection, "Foreign Cash", "cash")
+        foreignGoal = ledger.saveSavingsGoal(self.connection, {**requestValues, "name": "Foreign goal", "accountId": foreignAccount})
+        otherSecretId = ledger.createIntegrationSecret(self.connection, "Other Agent")
+        otherSecret = self.connection.execute("SELECT secret FROM scopedintegrationSecrets WHERE id = ?", (otherSecretId,)).fetchone()[0]
+        ledger.bindLedger(self.connection, localLedger)
+
+        before = self.taskFourSnapshot()
+        self.assertEqual(401, self.owner.get(path).status_code)
+        self.assertEqual(400, self.agent.get(path, headers=self.headers, query_string={"ledger": otherLedger}).status_code)
+        for goalId, accountId, headers in ((localGoal, self.cashId, {**self.headers, "X-Ledger-ID": otherLedger}),
+                                            (foreignGoal, foreignAccount, {"Authorization": "Bearer " + otherSecret})):
+            response = self.agent.get(path, headers=headers)
+            self.assertEqual(200, response.status_code)
+            result = response.get_json()
+            self.assertEqual([goalId], [goal["id"] for goal in result["goals"]])
+            self.assertEqual([accountId], [account["accountId"] for account in result["accounts"]])
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                self.assertEqual(405, self.agent.open(path, method=method, headers=self.headers, json=requestValues).status_code)
+        self.assertEqual(403, self.agent.put(f"/api/savings-goals/{localGoal}", headers=self.headers, json={**requestValues, "revision": 1}).status_code)
+        self.assertTrue(before == self.taskFourSnapshot(), "Read or rejected write changed database state")
+
+        ledger.setIntegrationState(self.connection, self.secretId, False)
+        self.assertEqual(401, self.agent.get(path, headers=self.headers).status_code)
 
     def testPendingHasNoLedgerEffectAndIdentitySurvivesCorrectionRestart(self):
         initialBalance = self.owner.get("/api/accounts").get_json()
@@ -704,11 +788,11 @@ class IntegrationApiTests(unittest.TestCase):
         response = self.owner.get("/api/package")
         try:
             self.assertEqual(200, response.status_code)
-            self.assertIn("26.11.30", response.headers["Content-Disposition"])
+            self.assertIn("26.12", response.headers["Content-Disposition"])
             with zipfile.ZipFile(BytesIO(response.get_data())) as archive:
                 copiedPath = Path(self.directory.name) / "package-database.db"
                 copiedPath.write_bytes(archive.read("No-Part-Finance/finance.db"))
-                self.assertIn('applicationVersion = "26.11.30"', archive.read("No-Part-Finance/packageApplication.py").decode())
+                self.assertIn('applicationVersion = "26.12"', archive.read("No-Part-Finance/packageApplication.py").decode())
                 self.assertIn("No-Part-Finance/users.py", archive.namelist())
                 self.assertIn("No-Part-Finance/openapi.json", archive.namelist())
             connection = connectDatabase(copiedPath)
@@ -725,7 +809,7 @@ class IntegrationApiTests(unittest.TestCase):
             with zipfile.ZipFile(BytesIO(response.get_data())) as archive:
                 self.assertNotIn("No-Part-Finance/finance.db", archive.namelist())
                 self.assertFalse(any(self.secret.encode() in archive.read(name) for name in archive.namelist()))
-        self.assertEqual("26.11.30", applicationVersion)
+        self.assertEqual("26.12", applicationVersion)
 
     def testAuditorAndIntegrationSimulatorReadsNeverWrite(self):
         planId = createSimulatorPlan(self.connection, "Example Plan", "2026-10-01")
@@ -832,6 +916,106 @@ class IntegrationRequestSizeTests(IntegrationApiFixture):
         self.assertEqual("text/html", response.mimetype)
         self.assertEqual(before, self.snapshot())
 
+class IntegrationPrintTests(IntegrationApiFixture):
+    prefix = "/api/integration/read/"
+
+    def printReport(self, screen, **filters):
+        return self.client.get(self.prefix + screen + ".html", query_string=filters, headers=self.headers)
+
+    def testDashboardPrintAppliesDateBreakdownAndZeroFilters(self):
+        ledger.createAccount(self.connection, "Zero Cash", "cash")
+        ledger.createTransaction(self.connection, self.cash, "2026-10-01", "Included purchase", self.expense, "10.00")
+        ledger.createTransaction(self.connection, self.cash, "2026-10-31", "Included refund", self.expense, "-1.00")
+        ledger.createTransaction(self.connection, self.cash, "2026-11-01", "Outside period", self.expense, "90.00")
+        filters = {"period": "custom", "startDate": "2026-10-01", "endDate": "2026-10-31"}
+        choices = {
+            "expenseCategory": "Expense by Category",
+            "expenseCategoryAccount": "Expense Details by Category",
+            "expenseAccount": "Expense by Account",
+            "expenseAccountCategory": "Expense Details by Account",
+            "incomeAccount": "Income by Account",
+            "netChangeAccount": "Net Transactions by Account",
+            "balanceChangeAccount": "Balance Change by Account",
+        }
+        for breakdown, label in choices.items():
+            with self.subTest(breakdown=breakdown):
+                response = self.printReport("dashboard", breakdown=breakdown, **filters)
+                self.assertEqual(200, response.status_code)
+                self.assertEqual("text/html; charset=utf-8", response.headers["Content-Type"])
+                html = response.get_data(as_text=True)
+                self.assertIn(f"{label} · 2026-10-01 to 2026-10-31", html)
+                self.assertIn("<dt>Expenses</dt><dd>$9.00</dd>", html)
+                self.assertNotIn("Zero Cash", html)
+        self.assertIn("Zero Cash", self.printReport("dashboard", hideZeros="false", **filters).get_data(as_text=True))
+        for invalid in ({"breakdown": "anything"}, {"hideZeros": "yes"}, {"period": "custom"}, {"ledger": "another"}):
+            error = self.printReport("dashboard", **invalid)
+            self.assertEqual(400, error.status_code)
+            self.assertIn("error", error.get_json())
+
+    def testTransactionsPrintEscapesLedgerTextAndKeepsTotalsWhenPaged(self):
+        ledger.createTransaction(self.connection, self.cash, "2026-10-01", "Printable <script>alert(1)</script>", self.expense, "10.00")
+        ledger.createTransaction(self.connection, self.cash, "2026-10-02", "Printable refund", self.expense, "-2.00")
+        ledger.createTransaction(self.connection, self.cash, "2026-10-03", "Other item", self.expense, "73.00")
+        response = self.printReport("transactions", period="all", description="Printable", sort="amount", direction="desc", limit=1)
+        html = response.get_data(as_text=True)
+        self.assertEqual(200, response.status_code)
+        self.assertIn("Showing 1 of 2 transactions", html)
+        self.assertIn("Printable &lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertIn("<dt>Expenses</dt><dd>$8.00</dd>", html)
+        self.assertIn("Example Expense", html)
+        self.assertNotIn("Printable refund", html)
+        self.assertNotIn("Other item", html)
+        self.assertNotIn("<script>", html)
+
+    def testAllPrintViewsAreDocumentedReadOnlyAndAuthenticated(self):
+        planId = ledger.createSimulatorPlan(self.connection, "Example plan", "2026-10-01")
+        ledger.saveSimulatorRow(self.connection, planId, None, "live", fromAccountId=self.cash)
+        ledger.setPaychecksPerYear(self.connection, 26)
+        templateId = ledger.createTemplate(self.connection, "Example insurance plan", self.cash, "Insurance", self.expense, "88.00")
+        ledger.createSinkingFundPlan(self.connection, templateId, "quarterly", "2026-10-01")
+        before = self.snapshot()
+        contract = self.client.get("/openapi.json").get_json()
+        for screen, filters, expected in (
+            ("dashboard", {}, "Transaction Breakdown"),
+            ("transactions", {"period": "all"}, "Totals for matching transactions"),
+            ("budget", {"date": "2026-10-11"}, "As of date: 2026-10-11"),
+            ("simulator", {"plan": planId}, "Example plan"),
+            ("settings", {}, "<th scope=\"row\">Paychecks Per Year</th><td>26</td>"),
+        ):
+            with self.subTest(screen=screen):
+                route = self.prefix + screen + ".html"
+                self.assertEqual(401, self.client.get(route).status_code)
+                response = self.printReport(screen, **filters)
+                self.assertEqual(200, response.status_code)
+                documentedResponse = resolveOpenApiReference(contract, contract["paths"][route]["get"]["responses"]["200"])
+                self.assertIn(response.mimetype, documentedResponse["content"])
+                self.assertEqual("no-store", response.headers["Cache-Control"])
+                html = response.get_data(as_text=True)
+                self.assertIn(f"No Part Finance - {screen.title()}", html)
+                self.assertIn(expected, html)
+                self.assertNotIn(self.secret, html)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(404, self.printReport("pending").status_code)
+        self.assertEqual(302, self.client.get("/dashboard/print").status_code)
+        self.assertEqual(403, self.client.get("/dashboard/print", headers=self.headers).status_code)
+        browser = self.application.test_client()
+        self.assertEqual(302, signIn(browser).status_code)
+        self.assertEqual(200, browser.get("/dashboard/print", query_string={"breakdown": "incomeAccount"}).status_code)
+        self.assertEqual(403, browser.get("/dashboard/print?ledger=unavailable").status_code)
+        self.assertEqual(401, browser.get(self.prefix + "dashboard.html").status_code)
+        session = browser.get("/api/session").get_json()
+        created = browser.post("/api/ledgers", json={"name": "Separate reporting ledger"},
+                               headers={"X-CSRF-Token": session["csrfToken"]})
+        self.assertEqual(201, created.status_code)
+        self.assertEqual(409, browser.get("/dashboard/print").status_code)
+        other = browser.get("/dashboard/print", query_string={"ledger": created.get_json()["id"], "hideZeros": "false"})
+        self.assertEqual(200, other.status_code)
+        self.assertNotIn("Example Cash", other.get_data(as_text=True))
+        original = browser.get("/dashboard/print", query_string={"ledger": session["ledgerId"], "hideZeros": "false"})
+        self.assertEqual(200, original.status_code)
+        self.assertIn("Example Cash", original.get_data(as_text=True))
+
+
 class IntegrationHistoryFilterTests(IntegrationApiFixture):
     def setUp(self):
         super().setUp()
@@ -843,9 +1027,104 @@ class IntegrationHistoryFilterTests(IntegrationApiFixture):
         with self.connection:
             self.connection.execute("INSERT INTO transactions (accountId, date, description, amountCents, transferId) VALUES (?, ?, ?, ?, ?)", (self.cash, "2026-10-04", "Invalid linked row", -300, "invalid-group"))
         self.historyPath = "/api/integration/read/transactions"
+        self.csvPath = self.historyPath + ".csv"
 
     def history(self, **filters):
         return self.client.get(self.historyPath, query_string={"period": "all", **filters}, headers=self.headers)
+
+    def historyCsv(self, **filters):
+        return self.client.get(self.csvPath, query_string={"period": "all", **filters}, headers=self.headers)
+
+    def csvRows(self, response):
+        self.assertEqual(200, response.status_code)
+        return list(csv.reader(StringIO(response.get_data(as_text=True), newline="")))
+
+    def testPublishedCsvContractMatchesTheDownload(self):
+        contract = self.client.get("/openapi.json").get_json()
+        paths = contract["paths"]
+        historyParameters = {resolveOpenApiReference(contract, item)["name"] for item in paths[self.historyPath]["get"]["parameters"]}
+        operation = paths[self.csvPath]["get"]
+        csvParameters = {resolveOpenApiReference(contract, item)["name"] for item in operation["parameters"]}
+        self.assertEqual(historyParameters - {"includeSummary"}, csvParameters)
+        download = self.historyCsv()
+        documentedDownload = operation["responses"]["200"]
+        self.assertIn(download.mimetype, documentedDownload["content"])
+        self.assertEqual(download.headers["Content-Disposition"], documentedDownload["headers"]["Content-Disposition"]["example"])
+        example = documentedDownload["content"][download.mimetype]["example"]
+        self.assertEqual(self.csvRows(download)[0], next(csv.reader(StringIO(example))))
+        for response in (self.client.get(self.csvPath), self.historyCsv(includeSummary="true")):
+            documentedResponse = resolveOpenApiReference(contract, operation["responses"][str(response.status_code)])
+            self.assertIn(response.mimetype, documentedResponse["content"])
+        with self.client.get("/docs") as documentation:
+            self.assertIn(f"GET {self.csvPath}", documentation.get_data(as_text=True))
+
+    def testCsvUsesHistoryOrderNamesAndDisplayAmounts(self):
+        ledger.createTransaction(self.connection, self.cash, "2026-10-05", '=Example, "quoted"\nNext line', self.expense, "1234.56")
+        before = self.snapshot()
+        filters = {"sort": "amount", "direction": "asc"}
+        response = self.historyCsv(**filters)
+        self.assertEqual("text/csv; charset=utf-8", response.headers["Content-Type"])
+        self.assertEqual('attachment; filename="transactions.csv"', response.headers["Content-Disposition"])
+        self.assertEqual("no-store", response.headers["Cache-Control"])
+        self.assertEqual([
+            ["Date", "Account", "Description", "Category", "Amount"],
+            ["2026-10-04", "Example Cash", "Invalid linked row", "", "-3.00"],
+            ["2026-10-02", "Example Cash", "Example refund", "Example Expense", "-2.00"],
+            ["2026-10-03", "Example Cash → Other Cash", "Example transfer", "Transfer", "5.00"],
+            ["2026-10-01", "Example Cash", "Example purchase", "Example Expense", "10.00"],
+            ["2026-10-05", "Example Cash", '\'=Example, "quoted"\nNext line', "Example Expense", "1234.56"],
+        ], self.csvRows(response))
+        self.assertEqual(["Example transfer"], [row[2] for row in self.csvRows(self.historyCsv(accountId=self.otherCash))[1:]])
+
+        filtered = {"period": "custom", "startDate": "2026-10-01", "endDate": "2026-10-02", "categoryId": self.expense,
+                    "type": "transactions", "description": "example", "amountMode": "between", "amountMin": "2.00",
+                    "amountMax": "10.00", **filters}
+        history = self.history(**filtered).get_json()["transactions"]
+        self.assertEqual([event["description"] for event in history],
+                         [row[2] for row in self.csvRows(self.historyCsv(**filtered))[1:]])
+        self.assertEqual(before, self.snapshot())
+
+    def testCsvDefaultsToAllMatchingRowsAndSupportsExplicitPages(self):
+        with self.connection:
+            self.connection.executemany(
+                "INSERT INTO transactions (accountId, date, description, amountCents) VALUES (?, ?, ?, ?)",
+                [(self.cash, "2026-10-01", f"CSV export fixture {rowNumber}", -100) for rowNumber in range(101)],
+            )
+        matches = {"description": "CSV export fixture"}
+        complete = self.csvRows(self.historyCsv(**matches))
+        self.assertEqual(102, len(complete))
+        self.assertEqual([complete[0], complete[-1]], self.csvRows(self.historyCsv(**matches, limit=1, offset=100)))
+        self.assertEqual([complete[0], complete[-1]], self.csvRows(self.historyCsv(**matches, offset=100)))
+        self.assertEqual([complete[0]], self.csvRows(self.historyCsv(accountId=999999)))
+        for filters in ({"accountId": ""}, {"categoryId": "0"}, {"includeSummary": "true"}, {"limit": "501"},
+                        {"offset": "-1"}, {"amountMode": "exact", "amount": "bad"}, {"ledger": "other"}):
+            with self.subTest(filters=filters):
+                response = self.historyCsv(**filters)
+                self.assertEqual(400, response.status_code)
+                self.assertEqual("application/json", response.mimetype)
+                self.assertIn("error", response.get_json())
+
+    def testCsvRequiresBearerAndRestrictsRowsToTheKeyLedger(self):
+        from users import createOwner
+
+        otherOwner = createOwner(self.connection, "Second Owner", "second owner password", firstName="Second")
+        otherLedger = self.connection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (otherOwner,)).fetchone()[0]
+        ledger.bindLedger(self.connection, otherLedger)
+        otherAccount = ledger.createAccount(self.connection, "Foreign account", "cash")
+        otherCategory = ledger.createCategory(self.connection, "Foreign category")
+        ledger.createTransaction(self.connection, otherAccount, "2026-10-01", "Foreign transaction", otherCategory, "13.00")
+        otherIntegration = ledger.createIntegrationSecret(self.connection, "Second integration")
+        otherSecret = self.connection.execute("SELECT secret FROM scopedintegrationSecrets WHERE id = ?", (otherIntegration,)).fetchone()[0]
+        self.assertEqual(401, self.client.get(self.csvPath).status_code)
+        owner = self.application.test_client()
+        self.assertEqual(302, signIn(owner).status_code)
+        self.assertEqual(401, owner.get(self.csvPath).status_code)
+        rows = self.csvRows(self.client.get(self.csvPath, query_string={"period": "all"}, headers={**self.headers, "X-Ledger-ID": otherLedger}))
+        self.assertEqual(5, len(rows))
+        self.assertNotIn("Foreign", str(rows))
+        self.assertEqual([rows[0]], self.csvRows(self.historyCsv(accountId=otherAccount)))
+        secondRows = self.csvRows(self.client.get(self.csvPath, query_string={"period": "all"}, headers={"Authorization": "Bearer " + otherSecret}))
+        self.assertEqual([rows[0], ["2026-10-01", "Foreign account", "Foreign transaction", "Foreign category", "13.00"]], secondRows)
 
     def testMalformedSuppliedIdsReturnJson400WithoutWrites(self):
         before = self.snapshot()
