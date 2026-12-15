@@ -22,7 +22,7 @@ let dashboardRefreshPromise = null;
 let pendingCountPromise = null;
 let visibleCheckTimer = null;
 let lifecycleReady = false;
-let pendingLatestId = null;
+let knownPendingIds = null;
 let pendingToastVisible = false;
 let lastDashboard = null;
 let lastDashboardQuery = null;
@@ -84,6 +84,71 @@ function friendlyCalendarDate(isoDate) {
 
 function submittedMoneyValue(rawValue) {
   return String(rawValue ?? "").trim();
+}
+
+let moneyKeyboardToolbar = null;
+let moneyKeyboardInput = null;
+
+function createMoneyKeyboardToolbar() {
+  const toolbar = document.createElement("div");
+  toolbar.id = "moneyKeyboardToolbar";
+  toolbar.hidden = true;
+  toolbar.setAttribute("role", "group");
+  toolbar.setAttribute("aria-label", "Amount operators");
+  if (typeof toolbar.showPopover === "function") toolbar.setAttribute("popover", "manual");
+  toolbar.addEventListener("pointerdown", (event) => event.preventDefault());
+  for (const [symbol, text, label] of [["-", "−", "Insert minus"], ["+", "+", "Insert plus"]]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.viewControl = "";
+    button.textContent = text;
+    button.setAttribute("aria-label", label);
+    button.addEventListener("click", () => {
+      const input = moneyKeyboardInput;
+      if (!input?.isConnected || input.matches(":disabled, [readonly]")) return;
+      input.focus({preventScroll: true});
+      input.setRangeText(symbol, input.selectionStart, input.selectionEnd, "end");
+      input.dispatchEvent(new Event("input", {bubbles: true}));
+    });
+    toolbar.append(button);
+  }
+  return toolbar;
+}
+
+function positionMoneyKeyboardToolbar(revealInput = false) {
+  const viewport = window.visualViewport;
+  const active = document.activeElement;
+  const editing = active?.matches('input[data-money-enhanced]:not(:disabled):not([readonly])');
+  const toolbarFocused = moneyKeyboardToolbar?.contains(active);
+  const input = editing ? active : toolbarFocused ? moneyKeyboardInput : null;
+  const keyboardHeight = viewport ? document.documentElement.clientHeight - viewport.height * viewport.scale : 0;
+  if (!input?.isConnected || !window.matchMedia("(pointer: coarse)").matches || keyboardHeight < 96) {
+    moneyKeyboardInput = null;
+    if (moneyKeyboardToolbar && !moneyKeyboardToolbar.hidden) {
+      if (moneyKeyboardToolbar.hasAttribute("popover") && moneyKeyboardToolbar.matches(":popover-open")) moneyKeyboardToolbar.hidePopover();
+      moneyKeyboardToolbar.hidden = true;
+    }
+    return;
+  }
+
+  const toolbar = moneyKeyboardToolbar ??= createMoneyKeyboardToolbar();
+  const host = input.closest("dialog") || document.body;
+  const opening = toolbar.hidden || input !== moneyKeyboardInput;
+  moneyKeyboardInput = input;
+  if (toolbar.parentElement !== host) host.append(toolbar);
+  const edgeGap = 8;
+  toolbar.style.left = `${viewport.offsetLeft + viewport.width / 2}px`;
+  toolbar.style.top = `${viewport.offsetTop + viewport.height - edgeGap}px`;
+  toolbar.hidden = false;
+  if (toolbar.hasAttribute("popover") && !toolbar.matches(":popover-open")) toolbar.showPopover();
+  if (opening || revealInput) {
+    const field = input.getBoundingClientRect();
+    const control = toolbar.getBoundingClientRect();
+    const overlapsControl = field.right > control.left && field.left < control.right && field.bottom > control.top;
+    if (overlapsControl || field.bottom > viewport.offsetTop + viewport.height) {
+      input.scrollIntoView({block: "center", inline: "nearest"});
+    }
+  }
 }
 
 async function evaluateMoneyInput(input) {
@@ -188,7 +253,7 @@ async function ledgerNotification(action, accountIds) {
   }
   const lines = [action];
   for (const accountId of accountIds) {
-    const account = accounts.find((item) => item.id === Number(accountId));
+    const account = accounts.find((item) => String(item.id) === String(accountId));
     if (account && account.accountClass !== "system") lines.push(`${account.name}: ${friendlyAccountBalance(account)}`);
   }
   sendNotification(lines.join("\n"));
@@ -243,8 +308,48 @@ function prepareSimulatorPrint() {
 function simulatorSelect(rows, placeholder, value) { const select=document.createElement("select"); setOptions(select, rows, placeholder, value); return select; }
 function simulatorAccountSelect(rows, placeholder, value) { const select=document.createElement("select"); setAccountOptions(select, rows, placeholder, value); return select; }
 function simulatorDraftFromRow(row) {
-  const rowType=row.cells[0].querySelector("select").value; const accountSelects=row.cells[2].querySelectorAll("select");
-  return {rowType,selectedTemplateId:row.cells[1].querySelector("select")?.value||"",fromAccountId:rowType==="income"?null:accountSelects[0]?.value,toAccountId:rowType==="income"?accountSelects[0]?.value:accountSelects[1]?.value,label:row.cells[3].querySelector("input")?.value,amountValue:row.cells[4].querySelector("input")?.value};
+  const rowType = row.cells[0].querySelector("select").value;
+  const [first, second] = row.cells[2].querySelectorAll("select");
+  return {
+    rowType, selectedTemplateId: row.cells[1].querySelector("select")?.value || "",
+    goalId: rowType === "goalAllocation" ? first?.value : null,
+    fromAccountId: ["income", "goalAllocation"].includes(rowType) ? null : first?.value,
+    toAccountId: rowType === "income" ? first?.value : second?.value,
+    label: row.cells[3].querySelector("input")?.value,
+    amountValue: row.cells[4].querySelector("input")?.value,
+  };
+}
+
+function simulatorGoal(id) {
+  return simulator?.savingsGoals?.goals.find((goal) => goal.id === id);
+}
+
+function simulatorGoalPicker(selectedGoalId, unavailable) {
+  const picker = simulatorSelect([], unavailable ? "Goal unavailable" : "Select goal");
+  picker.setAttribute("aria-label", "Savings goal");
+  picker.className = "simulatorGoalPicker";
+  for (const account of simulator.savingsGoals?.accounts ?? []) {
+    const group = document.createElement("optgroup");
+    group.label = account.accountName;
+    for (const goal of simulator.savingsGoals.goals) {
+      if (goal.accountId === account.accountId) option(group, goal.id, goal.name);
+    }
+    picker.append(group);
+  }
+  picker.value = simulatorGoal(selectedGoalId) ? selectedGoalId : "";
+  let displayedOption = null;
+  let goalName = "";
+  function showSelectedAccount() {
+    if (displayedOption) displayedOption.textContent = goalName;
+    displayedOption = picker.value ? picker.selectedOptions[0] : null;
+    if (displayedOption) {
+      goalName = displayedOption.textContent;
+      displayedOption.textContent = `${displayedOption.parentElement.label} › ${goalName}`;
+    }
+  }
+  picker.addEventListener("change", showSelectedAccount);
+  showSelectedAccount();
+  return picker;
 }
 function activeSimulatorDirtyRows() {
   for (const row of simulatorDirtyRows) if (!row.isConnected || !row.classList.contains("unsavedRow")) simulatorDirtyRows.delete(row);
@@ -252,8 +357,8 @@ function activeSimulatorDirtyRows() {
 }
 function preservedSimulatorDrafts(excludedRow = null) {
   return activeSimulatorDirtyRows().filter((row) => row !== excludedRow).map((row) => ({
-    id: row.dataset.id ? Number(row.dataset.id) : null,
-    categoryId: row.dataset.categoryId ? Number(row.dataset.categoryId) : null,
+    id: row.dataset.id || null,
+    categoryId: row.dataset.categoryId || null,
     values: simulatorDraftFromRow(row)
   }));
 }
@@ -266,36 +371,18 @@ function appendSimulatorRow(saved = {}, groupStart = false, dirty = false, origi
   if (dirty) tr.classList.add("unsavedRow");
   if (saved.categoryId) tr.dataset.categoryId = saved.categoryId;
   if (groupStart) tr.classList.add("simulatorGroupStart");
-  const originalSaved = {
-    ...(originalSavedRow || saved)
-  };
+  const originalSaved = {...(originalSavedRow || saved)};
   let previousKind = saved.rowType || "";
-  let retainedTransferAmount = saved.rowType === "transfer" && saved.amountCents ? (saved.amountCents / 100).toFixed(2) : saved.rowType === "payoff" && saved.effectiveAmountCents !== undefined ? (saved.effectiveAmountCents / 100).toFixed(2) : saved.amountValue || "";
-  const type = simulatorSelect([{
-    id: "live",
-    name: "Live balance",
-    active: true
-  }, {
-    id: "income",
-    name: "Income",
-    active: true
-  }, {
-    id: "spend",
-    name: "Spend",
-    active: true
-  }, {
-    id: "transfer",
-    name: "Transfer",
-    active: true
-  }, {
-    id: "payoff",
-    name: "Payoff",
-    active: true
-  }, {
-    id: "buffer",
-    name: "Buffer",
-    active: true
-  }], "Select type", saved.rowType);
+  let retainedTransferAmount = simulatorTransferAmount(saved) || saved.amountValue || "";
+  const type = simulatorSelect([
+    {id: "live", name: "Live balance", active: true},
+    {id: "income", name: "Income", active: true},
+    {id: "spend", name: "Spend", active: true},
+    {id: "transfer", name: "Transfer", active: true},
+    {id: "payoff", name: "Payoff", active: true},
+    {id: "goalAllocation", name: "Goal Allocation", active: true},
+    {id: "buffer", name: "Buffer", active: true},
+  ], "Select type", saved.rowType);
   tr.insertCell().append(type);
   const templateCell = tr.insertCell(),
     accountCell = tr.insertCell(),
@@ -303,18 +390,14 @@ function appendSimulatorRow(saved = {}, groupStart = false, dirty = false, origi
     amountCell = tr.insertCell(),
     actions = tr.insertCell();
   amountCell.className = "amount";
+  const edit = actionButton("Edit", () => openSimulatorRowDialog(saved));
   if (saved.executed) {
     tr.classList.add("simulatorExecutedRow");
     type.disabled = true;
     templateCell.textContent = "—";
-    const accountName = (id) => accounts.find((account) => account.id === Number(id))?.name || "—";
-    accountCell.textContent = ["transfer", "payoff"].includes(saved.rowType) ? `${accountName(saved.fromAccountId)} → ${accountName(saved.toAccountId)}` : accountName(saved.rowType === "income" ? saved.toAccountId : saved.fromAccountId);
+    accountCell.textContent = simulatorExecutedAccount(saved);
     labelCell.textContent = saved.label || "—";
     amountCell.textContent = dollars(saved.effectiveAmountCents || 0);
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.textContent = "Edit";
-    edit.addEventListener("click", () => openSimulatorRowDialog(saved));
     actions.append(edit);
     bodyAppend(tr);
     return;
@@ -322,21 +405,50 @@ function appendSimulatorRow(saved = {}, groupStart = false, dirty = false, origi
 
   function rebuild() {
     const kind = type.value;
-    templateCell.replaceChildren();
-    accountCell.replaceChildren();
-    labelCell.replaceChildren();
-    amountCell.replaceChildren();
-    if (!kind) {
-      for (const cell of [templateCell, accountCell, labelCell, amountCell]) cell.textContent = "";
-      return;
+    for (const cell of [templateCell, accountCell, labelCell, amountCell]) cell.replaceChildren();
+    if (!kind) return;
+    buildTemplate(kind);
+    const currentAccount = kind === "income" ? saved.toAccountId : saved.fromAccountId;
+    const first = buildAccount(kind, currentAccount);
+    const goalAllocation = kind === "goalAllocation";
+    if (kind === "live") {
+      labelCell.textContent = "—";
+      const account = accounts.find((a) => String(a.id) === String(currentAccount));
+      amountCell.textContent = account ? dollars(account.balanceCents) : "—";
+    } else {
+      const label = document.createElement("input");
+      label.value = saved.label || (kind === "buffer" ? "Buffer" : "");
+      label.setAttribute("aria-label", goalAllocation ? "Temporary note" : "Label");
+      labelCell.append(label);
+      if (goalAllocation) {
+        first.addEventListener("change", () => { label.value = simulatorGoal(first.value)?.name || ""; });
+      } else attachDescriptionTypeAhead(label);
+      if (kind === "payoff") {
+        amountCell.textContent = Number.isInteger(saved.effectiveAmountCents) ? dollars(saved.effectiveAmountCents) : "Calculated on save";
+      } else {
+        const amount = document.createElement("input");
+        amount.inputMode = "decimal";
+        amount.placeholder = "0.00";
+        amount.value = saved.amountValue ?? (saved.amountCents ? (saved.amountCents / 100).toFixed(2) : "");
+        amountCell.append(amount);
+      }
     }
+  }
+
+  function buildTemplate(kind) {
     if (["income", "spend"].includes(kind)) {
       const compatible = activeTemplates().filter((item) => !item.categoryId || categories.find((c) => c.id === item.categoryId)?.reportingRole === (kind === "income" ? "income" : "expense"));
       const use = simulatorSelect(compatible, "None", saved.selectedTemplateId || "");
+      const savedTemplate = templates.find((item) => item.id === saved.selectedTemplateId);
+      if (savedTemplate && !use.value) {
+        const unavailable = option(use, savedTemplate.id, `${savedTemplate.name} (unavailable)`);
+        unavailable.disabled = true;
+        use.value = savedTemplate.id;
+      }
       use.className = "rowTemplate";
       templateCell.append(use);
       use.addEventListener("change", () => {
-        const item = templates.find((x) => x.id === Number(use.value));
+        const item = templates.find((x) => String(x.id) === String(use.value));
         if (item) {
           accountCell.querySelector("select").value = item.accountId || "";
           labelCell.querySelector("input").value = item.description || "";
@@ -347,17 +459,25 @@ function appendSimulatorRow(saved = {}, groupStart = false, dirty = false, origi
         mark();
       });
     } else templateCell.textContent = "—";
-    const currentAccount = kind === "income" ? saved.toAccountId : saved.fromAccountId;
-    const allowed = accounts.filter((a) => kind === "buffer" ? a.active : (a.active || a.id === Number(currentAccount))).filter((a) => kind === "transfer" || a.accountClass !== "system").filter((a) => (!["live", "payoff", "buffer"].includes(kind)) || a.accountClass === "cash");
-    const first = simulatorAccountSelect(allowed, "Select account", currentAccount);
-    first.className = "fromAccount";
+  }
+
+  function buildAccount(kind, currentAccount) {
+    const allowed = accounts.filter((account) => {
+      if (!account.active && (kind === "buffer" || String(account.id) !== String(currentAccount))) return false;
+      if (["live", "payoff", "buffer"].includes(kind)) return account.accountClass === "cash";
+      return kind === "transfer" || account.accountClass !== "system";
+    });
+    const goalAllocation = kind === "goalAllocation";
+    const first = goalAllocation ? simulatorGoalPicker(saved.goalId, saved.goalUnavailable)
+      : simulatorAccountSelect(allowed, "Select account", currentAccount);
+    if (!goalAllocation) first.className = "fromAccount";
     accountCell.append(first);
     if (["transfer", "payoff"].includes(kind)) {
-      const destinations = accounts.filter((a) => a.active || a.id === Number(saved.toAccountId)).filter((a) => kind !== "payoff" || a.accountClass === "credit");
+      const destinations = accounts.filter((a) => a.active || String(a.id) === String(saved.toAccountId)).filter((a) => kind !== "payoff" || a.accountClass === "credit");
       const second = simulatorAccountSelect(destinations, "Select account", saved.toAccountId);
       second.className = "toAccount";
       second.addEventListener("change", () => {
-        const destination = accounts.find((account) => account.id === Number(second.value));
+        const destination = accounts.find((account) => String(account.id) === String(second.value));
         const label = labelCell.querySelector("input");
         if (["credit", "cash"].includes(destination?.accountClass) && label) {
           label.value = destination.defaultTransferDescription;
@@ -372,29 +492,15 @@ function appendSimulatorRow(saved = {}, groupStart = false, dirty = false, origi
       pair.append(first, arrow, second);
       accountCell.replaceChildren(pair);
     }
-    if (kind === "live") {
-      labelCell.textContent = "—";
-      const account = accounts.find((a) => a.id === Number(currentAccount));
-      amountCell.textContent = account ? dollars(account.balanceCents) : "—";
-    } else {
-      const label = document.createElement("input");
-      label.value = saved.label || "";
-      label.setAttribute("aria-label", "Label");
-      labelCell.append(label);
-      attachDescriptionTypeAhead(label);
-      if (kind === "payoff") {
-        amountCell.textContent = Number.isInteger(saved.effectiveAmountCents) ? dollars(saved.effectiveAmountCents) : "Calculated on save";
-      } else {
-        const amount = document.createElement("input");
-        amount.inputMode = "decimal";
-        amount.placeholder = "0.00";
-        amount.value = saved.amountValue ?? (saved.amountCents ? (saved.amountCents / 100).toFixed(2) : "");
-        amountCell.append(amount);
-      }
-    }
+    return first;
   }
 
-  function mark() {
+  function mark(event) {
+    if (type.value === "goalAllocation" && event?.target.closest("td") === labelCell) return;
+    const use = templateCell.querySelector("select");
+    if (use && event && (accountCell.contains(event.target) || labelCell.contains(event.target) || amountCell.contains(event.target))) {
+      use.value = "";
+    }
     simulatorDirtyRows.add(tr);
     tr.classList.add("unsavedRow");
     save.hidden = false;
@@ -413,7 +519,7 @@ function appendSimulatorRow(saved = {}, groupStart = false, dirty = false, origi
     const accountSelects = accountCell.querySelectorAll("select");
     const currentLabel = labelCell.querySelector("input")?.value || "";
     const currentAmount = amountCell.querySelector("input")?.value || "";
-    const previousFrom = previousKind === "income" ? null : accountSelects[0]?.value;
+    const previousFrom = ["income", "goalAllocation"].includes(previousKind) ? null : accountSelects[0]?.value;
     const previousTo = previousKind === "income" ? accountSelects[0]?.value : ["transfer", "payoff"].includes(previousKind) ? accountSelects[1]?.value : null;
     if (previousKind === "transfer") retainedTransferAmount = currentAmount || retainedTransferAmount;
     const fixedTypes = ["income", "spend", "transfer", "buffer"];
@@ -441,46 +547,33 @@ function appendSimulatorRow(saved = {}, groupStart = false, dirty = false, origi
   tr.addEventListener("input", mark);
   tr.addEventListener("change", mark);
   rebuild();
-  const save = document.createElement("button");
-  save.type = "button";
-  save.textContent = "Save Row";
+  const save = actionButton("Save Row", () => saveSimulatorWorksheetRow(tr));
   save.hidden = Boolean(saved.id) && !dirty;
-  save.addEventListener("click", () => saveSimulatorWorksheetRow(tr));
-  const cancel = document.createElement("button");
-  cancel.type = "button";
-  cancel.textContent = "Cancel Changes";
-  cancel.hidden = !dirty;
-  cancel.addEventListener("click", () => {
+  const cancel = actionButton("Cancel Changes", () => {
     simulatorDirtyRows.delete(tr);
     tr.classList.remove("unsavedRow");
-    saved = {
-      ...originalSaved
-    };
+    saved = {...originalSaved};
     previousKind = saved.rowType || "";
-    retainedTransferAmount = saved.rowType === "transfer" && saved.amountCents ? (saved.amountCents / 100).toFixed(2) : saved.rowType === "payoff" && saved.effectiveAmountCents !== undefined ? (saved.effectiveAmountCents / 100).toFixed(2) : "";
+    retainedTransferAmount = simulatorTransferAmount(saved);
     type.value = saved.rowType || "";
     if (saved.categoryId) tr.dataset.categoryId = saved.categoryId;
     else delete tr.dataset.categoryId;
     rebuild();
     save.hidden = true;
     cancel.hidden = true;
+    updateRecordButton();
     record.hidden = false;
   });
-  const remove = document.createElement("button");
-  remove.type = "button";
-  remove.className = "destructiveButton";
-  remove.textContent = "Delete";
-  remove.addEventListener("click", () => deleteSimulatorWorksheetRow(tr));
-  const edit = document.createElement("button");
-  edit.type = "button";
-  edit.textContent = "Edit";
-  edit.addEventListener("click", () => openSimulatorRowDialog(saved));
-  const record = document.createElement("button");
-  record.type = "button";
-  record.className = "positiveAction";
-  record.textContent = ["income", "spend"].includes(saved.rowType) ? "+ Transaction" : "+ Transfer";
+  cancel.hidden = !dirty;
+  const remove = actionButton("Delete", () => deleteSimulatorWorksheetRow(tr), "destructiveButton");
+  const record = actionButton("", () => recordSimulatorRow(saved), "positiveAction");
+  function updateRecordButton() {
+    record.textContent = saved.rowType === "goalAllocation" ? "+ Allocate money"
+      : ["income", "spend"].includes(saved.rowType) ? "+ Transaction" : "+ Transfer";
+    record.disabled = saved.rowType === "goalAllocation" && !simulatorGoal(saved.goalId);
+  }
+  updateRecordButton();
   record.hidden = dirty;
-  record.addEventListener("click", () => recordSimulatorRow(saved));
   if (!hanging) {
     actions.append(save, " ");
     if (saved.id) actions.append(cancel, " ");
@@ -499,7 +592,33 @@ function appendSimulatorRow(saved = {}, groupStart = false, dirty = false, origi
   }
 }
 
+function actionButton(label, action, className = "") {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.className = className;
+  button.addEventListener("click", action);
+  return button;
+}
+
+function simulatorTransferAmount(row) {
+  if (row.rowType === "transfer" && row.amountCents) return (row.amountCents / 100).toFixed(2);
+  if (row.rowType === "payoff" && row.effectiveAmountCents !== undefined) return (row.effectiveAmountCents / 100).toFixed(2);
+  return "";
+}
+
+function simulatorExecutedAccount(row) {
+  if (row.rowType === "goalAllocation") return row.goalAccountName || "Goal unavailable";
+  const name = (id) => accounts.find((account) => String(account.id) === String(id))?.name || "—";
+  if (["transfer", "payoff"].includes(row.rowType)) return `${name(row.fromAccountId)} → ${name(row.toAccountId)}`;
+  return name(row.rowType === "income" ? row.toAccountId : row.fromAccountId);
+}
+
 function recordSimulatorRow(row) {
+  if (row.rowType === "goalAllocation") {
+    openSimulatorSavingsAllocation(row);
+    return;
+  }
   simulatorRecordingRowId = row.id;
   if (["income", "spend"].includes(row.rowType)) {
     newTransaction().then(() => {
@@ -517,18 +636,36 @@ function recordSimulatorRow(row) {
     updateTransferPresentation(false);
   }
 }
+async function openSimulatorSavingsAllocation(row) {
+  const planId = simulator.plan.id;
+  try {
+    const snapshot = await api("/api/savings-goals");
+    if (currentPath !== "/simulator" || simulator?.plan?.id !== planId ||
+        document.querySelector("#savingsGoalAllocationDialog").open) return;
+    const goal = snapshot.goals.find((item) => item.id === row.goalId);
+    if (!goal) {
+      await loadSimulator(planId, preservedSimulatorDrafts());
+      return;
+    }
+    openSavingsAllocation(goal, snapshot.accounts.find((account) => account.accountId === goal.accountId),
+      {planId, rowId: row.id, amount: row.amountValue});
+  } catch (error) { sendNotification(error.message, "error"); }
+}
+
 function openSimulatorRowDialog(row) {
   const form = document.querySelector("#simulatorRowForm");
   form.reset();
   form.dataset.rowType = row.rowType;
   const summary = document.querySelector("#simulatorRowSummary");
   summary.replaceChildren();
-  const accountName = (id) => accounts.find((item) => item.id === Number(id))?.name || "—";
+  const accountName = (id) => accounts.find((item) => String(item.id) === String(id))?.name || "—";
   const details = [
-    ["Type", row.rowType === "live" ? "Live balance" : row.rowType[0].toUpperCase() + row.rowType.slice(1)],
+    ["Type", row.rowType === "goalAllocation" ? "Goal Allocation"
+      : row.rowType === "live" ? "Live balance" : row.rowType[0].toUpperCase() + row.rowType.slice(1)],
     ["Status", row.executed ? "Executed" : "Planned"]
   ];
-  if (row.rowType === "income") details.push(["Account", accountName(row.toAccountId)]);
+  if (row.rowType === "goalAllocation") details.push(["Account", row.goalAccountName || "Goal unavailable"]);
+  else if (row.rowType === "income") details.push(["Account", accountName(row.toAccountId)]);
   else if (["transfer", "payoff"].includes(row.rowType)) details.push(["From Account", accountName(row.fromAccountId)], ["To Account", accountName(row.toAccountId)]);
   else details.push(["Account", accountName(row.fromAccountId)]);
   if (row.label) details.push(["Label", row.label]);
@@ -544,14 +681,14 @@ function openSimulatorRowDialog(row) {
     summary.append(wrapper);
   }
   form.dataset.hasLinkedLedger = row.executedTransactionId ? "true" : "false";
-  const planningOnly = ["live", "buffer"].includes(row.rowType);
+  const planningOnly = ["live", "buffer", "goalAllocation"].includes(row.rowType);
   document.querySelector("#simulatorEditRowId").value = row.id;
   document.querySelector("#simulatorExecuted").checked = Boolean(row.executed);
   document.querySelector("#simulatorExecutedLabel").hidden = planningOnly;
   document.querySelector("#simulatorExecutedHelp").hidden = planningOnly;
   document.querySelector("#simulatorExecuted").disabled = Boolean(row.executedTransactionId);
   document.querySelector("#saveSimulatorExecution").hidden = planningOnly || Boolean(row.executedTransactionId);
-  document.querySelector("#simulatorManualExecutionMessage").hidden = !(row.executed && !row.executedTransactionId);
+  document.querySelector("#simulatorManualExecutionMessage").hidden = !(row.executed && !row.executedTransactionId && row.rowType !== "goalAllocation");
   const duplicate = document.querySelector("#duplicateSimulatorRowButton");
   duplicate.hidden = row.rowType === "live";
   duplicate.onclick = () => {
@@ -560,8 +697,10 @@ function openSimulatorRowDialog(row) {
       fromAccountId: row.fromAccountId,
       toAccountId: row.toAccountId,
       label: row.label,
-      amountValue: ((row.effectiveAmountCents || row.amountCents || 0) / 100).toFixed(2),
-      categoryId: row.categoryId
+      amountValue: row.amountValue ?? ((row.effectiveAmountCents || row.amountCents || 0) / 100).toFixed(2),
+      categoryId: row.categoryId,
+      goalId: row.goalId,
+      goalUnavailable: row.goalUnavailable
     });
     document.querySelector("#simulatorRowDialog").close();
   };
@@ -590,7 +729,7 @@ function openSimulatorRowDialog(row) {
 async function saveSimulatorExecutionState(event) {
   event.preventDefault();
   const rowId = document.querySelector("#simulatorEditRowId").value;
-  const row = simulator.plan.rows.find((item) => item.id === Number(rowId));
+  const row = simulator.plan.rows.find((item) => String(item.id) === String(rowId));
   const executed = document.querySelector("#simulatorExecuted").checked;
   if (row.executed && !row.executedTransactionId && !executed && !confirm("Simulator has no linked ledger transaction. Returning this row to Planned may double-count money if you recorded the activity elsewhere. Continue?")) return;
   await api(`/api/simulator/plans/${simulator.plan.id}/rows/${rowId}/execution`, {
@@ -606,16 +745,9 @@ async function saveSimulatorExecutionState(event) {
 async function saveSimulatorWorksheetRow(row) {
   if (simulatorSavePending) return;
   simulatorSavePending = true;
-  const type = row.cells[0].querySelector("select").value;
-  const selects = row.cells[2].querySelectorAll("select");
-  const payload = {
-    rowType: type,
-    fromAccountId: type === "income" ? null : selects[0]?.value,
-    toAccountId: type === "income" ? selects[0]?.value : selects[1]?.value,
-    categoryId: row.dataset.categoryId || null,
-    label: row.cells[3].querySelector("input")?.value,
-    amount: row.cells[4].querySelector("input")?.value
-  };
+  const {rowType, fromAccountId, toAccountId, goalId, selectedTemplateId, label, amountValue} = simulatorDraftFromRow(row);
+  const payload = {rowType, fromAccountId, toAccountId, goalId, selectedTemplateId,
+    categoryId: row.dataset.categoryId || null, label: rowType === "goalAllocation" ? undefined : label, amount: amountValue};
   const preservedDrafts = preservedSimulatorDrafts(row);
   try {
     await api(`/api/simulator/plans/${simulator.plan.id}/rows${row.dataset.id?`/${row.dataset.id}`:""}`, {
@@ -656,6 +788,7 @@ function renderSimulatorResults() {
   document.querySelector("#simulatorIncomeTotal").textContent = dollars(t.plannedIncomeCents);
   document.querySelector("#simulatorSpendingTotal").textContent = dollars(t.plannedSpendingCents);
   document.querySelector("#simulatorTransferTotal").textContent = dollars(t.transfersPaymentsCents);
+  document.querySelector("#simulatorSavingsGoalsTotal").textContent = dollars(t.savingsGoalsCents ?? 0);
   document.querySelector("#simulatorUnallocated").textContent = dollars(t.unallocatedMoneyCents);
   const excludeBuffer = document.querySelector("#excludeBufferFromProjectedBalances").checked;
   const body = document.querySelector("#simulatorResultRows");
@@ -664,7 +797,18 @@ function renderSimulatorResults() {
     const row = body.insertRow();
     if (a.accountClass === "credit") row.classList.add("creditResultRow");
     const name = row.insertCell();
-    name.append(a.name + (a.active ? "" : " (archived)"));
+    const accountName = a.name + (a.active ? "" : " (archived)");
+    if (a.projectedGoals?.length) {
+      const lines = appendSavingsAccountDisclosure(row, a.id, accountName,
+        expandedSimulatorSavingsAccounts, "simulatorSavingsAccountDetails");
+      for (const goal of a.projectedGoals) {
+        const target = goal.targetCents == null ? " · Target unavailable" : ` of ${dollars(goal.targetCents)}`;
+        appendSavingsDetailLine(lines, goal.name, dollars(goal.projectedSavedCents) + target,
+          goal.outsideLimits ? "simulatorSavingsViolation" : "");
+      }
+      appendSavingsDetailLine(lines, "Unassigned", dollars(a.projectedUnassignedCents),
+        a.projectedUnassignedCents < 0 ? "simulatorSavingsViolation" : "");
+    } else name.append(accountName);
     if (a.minimumStatus) name.append(" ", statusBadge(a.minimumStatus));
     if (a.projectedUtilization) name.append(" ", statusBadge(a.projectedUtilization, true));
     const displayedProjectedBalanceCents = excludeBuffer && a.accountClass === "cash" ? a.projectedBalanceCents - a.bufferCents : a.projectedBalanceCents;
@@ -703,7 +847,7 @@ async function createSimulatorPlanFromDialog(event) {
         body: JSON.stringify(payload)
       });
       document.querySelector("#simulatorPlanDialog").close();
-      await loadSimulator(Number(editPlanId), preservedDrafts);
+      await loadSimulator(editPlanId, preservedDrafts);
       return;
     }
     payload.duplicatePlanId = document.querySelector("#simulatorDuplicateSource").value || null;
@@ -760,7 +904,7 @@ async function api(path, options = {}) {
   const method = (options.method || "GET").toUpperCase();
   if (offlineMode && (method !== "GET" || !offlineRecovery)) throw new Error("Offline: this action requires a connection");
   let response;
-  const {background, readOnly, ...requestOptions} = options;
+  const {background, readOnly, retried, ...requestOptions} = options;
   const isWrite = method !== "GET" && !readOnly;
   try { response = await fetch(path, {...requestOptions, headers: {"Content-Type": "application/json", ...(background === true ? {"X-Background-Request": "true"} : {}), ...(browserSession ? {"X-CSRF-Token": browserSession.csrfToken} : {}), ...((browserSession?.ledgerId || new URL(location.href).searchParams.get("ledger")) ? {"X-Ledger-ID": browserSession?.ledgerId || new URL(location.href).searchParams.get("ledger")} : {}), ...options.headers}}); }
   catch {
@@ -776,6 +920,7 @@ async function api(path, options = {}) {
     if (warning) warning.hidden = backupStatus !== "true";
   }
   const result = await response.json().catch(() => null);
+  if (!isWrite && !retried && result?.code === "browserRecordsChanged") return api(path, {...options, retried: true});
   if (!response.ok || !result) {
     const unavailable = isWrite ? "Result unconfirmed. Check before retrying." : "Couldn’t load. Try again.";
     const serverMessage = typeof result?.error === "string" ? result.error : "";
@@ -809,19 +954,27 @@ async function loadDescriptionSuggestions(typed) {
 
 let descriptionListId = 0;
 let repositionDescriptionList = null;
+let finishDescriptionPress = null;
 const descriptionSuggestionClosers = new WeakMap();
 
 function repositionOpenDescriptionList(event) {
   if (!event.target?.matches?.(".descriptionSuggestions")) repositionDescriptionList?.();
 }
 
-function positionFloatingPanel(panel, trigger, alignEnd = false) {
+function positionFloatingPanel(panel, trigger, {alignEnd = false, documentPositioned = false} = {}) {
   const anchor = trigger.getBoundingClientRect();
-  const clip = trigger.closest(".tableWrap")?.getBoundingClientRect() ?? anchor;
+  const clip = trigger.closest(".tableWrap, dialog")?.getBoundingClientRect() ?? anchor;
   const viewport = window.visualViewport;
+  // Top-layer suggestion popovers use document coordinates so they move with the field
+  // when the keyboard pans the page. Measure the origin in the same coordinates as the field.
+  const panelBounds = documentPositioned ? panel.getBoundingClientRect() : null;
+  const originLeft = panelBounds ? panelBounds.left - (parseFloat(panel.style.left) || 0) : 0;
+  const originTop = panelBounds ? panelBounds.top - (parseFloat(panel.style.top) || 0) : 0;
+  const viewportLeft = documentPositioned ? (viewport?.pageLeft ?? window.scrollX) + originLeft : (viewport?.offsetLeft ?? 0);
+  const viewportTop = documentPositioned ? (viewport?.pageTop ?? window.scrollY) + originTop : (viewport?.offsetTop ?? 0);
   const margin = 8;
-  const left = (viewport?.offsetLeft ?? 0) + margin;
-  const top = (viewport?.offsetTop ?? 0) + margin;
+  const left = viewportLeft + margin;
+  const top = viewportTop + margin;
   const right = left + (viewport?.width ?? document.documentElement.clientWidth) - 2 * margin;
   const bottom = top + (viewport?.height ?? document.documentElement.clientHeight) - 2 * margin;
   if (anchor.right <= Math.max(left, clip.left) || anchor.left >= Math.min(right, clip.right)
@@ -831,14 +984,14 @@ function positionFloatingPanel(panel, trigger, alignEnd = false) {
   const width = Math.min(alignEnd ? panel.getBoundingClientRect().width : anchor.width, right - left);
   const start = alignEnd ? anchor.right - width : anchor.left;
   panel.style.width = `${width}px`;
-  panel.style.left = `${Math.max(left, Math.min(start, right - width))}px`;
+  panel.style.left = `${Math.max(left, Math.min(start, right - width)) - originLeft}px`;
   panel.style.maxHeight = "";
   const preferredHeight = panel.getBoundingClientRect().height;
   const below = bottom - anchor.bottom, above = anchor.top - top;
   const openAbove = below < preferredHeight && above > below;
   const height = Math.min(preferredHeight, Math.max(0, openAbove ? above : below));
   panel.style.maxHeight = `${height}px`;
-  panel.style.top = `${openAbove ? anchor.top - height : anchor.bottom}px`;
+  panel.style.top = `${(openAbove ? anchor.top - height : anchor.bottom) - originTop}px`;
   panel.scrollTop = scroll;
   return height > 0;
 }
@@ -864,9 +1017,10 @@ function attachDescriptionTypeAhead(input, loadSuggestions = loadDescriptionSugg
   list.setAttribute("aria-label", "Description suggestions");
   list.hidden = true;
   field.append(list);
-  const tableInput = input.closest("td") !== null;
-  const nativePopover = tableInput && typeof list.showPopover === "function";
-  if (tableInput) list.classList.add("floatingDescriptionSuggestions");
+  const dialog = input.closest("dialog");
+  const floating = Boolean(dialog || input.closest("td"));
+  const nativePopover = floating && typeof list.showPopover === "function";
+  if (floating) list.classList.add("floatingDescriptionSuggestions");
   if (nativePopover) list.setAttribute("popover", "manual");
 
   input.autocomplete = "off";
@@ -878,6 +1032,8 @@ function attachDescriptionTypeAhead(input, loadSuggestions = loadDescriptionSugg
   let activeIndex = -1;
   let pendingSearch = 0;
   let searchRevision = 0;
+  let pressingOption = null;
+  let deferredSuggestions = null;
 
   function highlight(index, scroll = false) {
     activeIndex = index;
@@ -891,7 +1047,7 @@ function attachDescriptionTypeAhead(input, loadSuggestions = loadDescriptionSugg
     const option = list.children[index];
     input.setAttribute("aria-activedescendant", option.id);
     if (!scroll) return;
-    if (!tableInput) {
+    if (!floating) {
       option.scrollIntoView({block: "nearest"});
       return;
     }
@@ -901,13 +1057,16 @@ function attachDescriptionTypeAhead(input, loadSuggestions = loadDescriptionSugg
   }
 
   function positionFloatingSuggestions() {
-    if (!input.isConnected || document.activeElement !== input || !positionFloatingPanel(list, input)) hideSuggestions();
+    if (!input.isConnected || document.activeElement !== input || !positionFloatingPanel(list, input, {documentPositioned: nativePopover})) hideSuggestions();
   }
 
   function hideSuggestions() {
     clearTimeout(pendingSearch);
     searchRevision += 1;
     options = [];
+    pressingOption = null;
+    deferredSuggestions = null;
+    if (finishDescriptionPress === finishPress) finishDescriptionPress = null;
     if (repositionDescriptionList === positionFloatingSuggestions) repositionDescriptionList = null;
     if (nativePopover && list.matches(":popover-open")) list.hidePopover();
     list.replaceChildren();
@@ -928,8 +1087,8 @@ function attachDescriptionTypeAhead(input, loadSuggestions = loadDescriptionSugg
     }));
     list.hidden = false;
     input.setAttribute("aria-expanded", "true");
-    if (tableInput) {
-      // Keep the dropdown outside the table scroller's clipping region and row layout.
+    if (floating) {
+      // Keep suggestions visible over scrollable dialogs and tables.
       if (nativePopover && !list.matches(":popover-open")) list.showPopover();
       repositionDescriptionList = positionFloatingSuggestions;
       positionFloatingSuggestions();
@@ -949,7 +1108,9 @@ function attachDescriptionTypeAhead(input, loadSuggestions = loadDescriptionSugg
       try {
         const suggestions = await loadSuggestions(typed);
         if (revision === searchRevision && input.value === typed && document.activeElement === input) {
-          showOptions(typed, suggestions.slice(0, 4));
+          const matches = suggestions.slice(0, 4);
+          if (pressingOption === null) showOptions(typed, matches);
+          else deferredSuggestions = {typed, matches};
         }
       } catch {
         // Suggestions are optional and the user's text is already available.
@@ -975,9 +1136,28 @@ function attachDescriptionTypeAhead(input, loadSuggestions = loadDescriptionSugg
   // Dynamic table rows share the form and dialog listeners without retaining removed inputs.
   descriptionSuggestionClosers.set(input, hideSuggestions);
   input.form?.addEventListener("reset", closeFormDescriptionSuggestions);
-  input.closest("dialog")?.addEventListener("close", closeFormDescriptionSuggestions);
+  dialog?.addEventListener("close", closeFormDescriptionSuggestions);
 
-  list.addEventListener("pointerdown", (event) => event.preventDefault());
+  list.addEventListener("pointerdown", (event) => {
+    if (!event.target.closest("[data-description-index]")) return;
+    pressingOption = event.pointerId;
+    finishDescriptionPress = finishPress;
+    event.preventDefault();
+  });
+  const finishPress = (event) => {
+    if (pressingOption !== event.pointerId) return;
+    // Let the browser dispatch the row's click before changing the list.
+    requestAnimationFrame(() => {
+      if (pressingOption !== event.pointerId) return;
+      pressingOption = null;
+      if (finishDescriptionPress === finishPress) finishDescriptionPress = null;
+      if (deferredSuggestions) {
+        const {typed, matches} = deferredSuggestions;
+        deferredSuggestions = null;
+        showOptions(typed, matches);
+      }
+    });
+  };
   list.addEventListener("click", (event) => {
     const option = event.target.closest("[data-description-index]");
     if (option) choose(Number(option.dataset.descriptionIndex));
@@ -1095,7 +1275,93 @@ function openDialog(dialog, form) {
   showFormError(form, {message: ""});
   for (const control of form.querySelectorAll("[data-server-invalid]")) clearInvalidField(control);
   enhanceMoneyInputs(form);
+  const heading = dialog.querySelector("h2");
+  heading.tabIndex = -1;
+  heading.autofocus = true;
   dialog.showModal();
+}
+
+function updateEntryGoalSelect(id, accountId, direction, goals, {progress = false} = {}) {
+  const select = document.getElementById(id);
+  const matching = goals.filter((goal) => String(goal.accountId) === accountId);
+  const automatic = direction ? matching.find((goal) => direction > 0 ? goal.autoIncoming : goal.coverShortfalls) : null;
+  const visible = matching.length > 0;
+  const sameAccount = select.goalAccount === accountId;
+  const retained = sameAccount && select.goalChoiceExplicit ? select.value : null;
+  select.goalAccount = accountId;
+  select.goalAutomation = Boolean(automatic);
+  select.closest("label").hidden = !visible;
+  select.replaceChildren();
+  const progressText = (goal) => goal.targetCents == null ? `${dollars(goal.savedCents)} saved, target unavailable`
+    : `${dollars(goal.savedCents)} of ${dollars(goal.targetCents)}`;
+  if (automatic && visible) option(select, "automatic", `Automatic (${automatic.name}${progress ? `, ${progressText(automatic)}` : ""})`);
+  option(select, "unassigned", "Unassigned");
+  if (visible) {
+    for (const goal of [...matching].sort((left, right) => left.name.localeCompare(right.name, undefined, {sensitivity: "base"}) || String(left.id).localeCompare(String(right.id), undefined, {numeric: true}))) {
+      option(select, goal.id, progress ? `${goal.name} (${progressText(goal)})` : goal.name);
+    }
+  }
+  select.goalChoiceExplicit = Boolean(visible && retained !== null && [...select.options].some((item) => item.value === retained));
+  if (select.goalChoiceExplicit) select.value = retained;
+}
+
+function entryGoalChoice(id, form) {
+  const select = document.getElementById(id);
+  if (select.closest("label").hidden || !select.goalChoiceExplicit) return null;
+  if (select.value === "unassigned") return select.goalAutomation ? "unassigned" : null;
+  const goal = form.postingGoals?.find((item) => String(item.id) === String(select.value));
+  return goal ? {goalId: goal.id, goalRevision: goal.revision} : null;
+}
+
+function refreshEntryGoalChoices(form) {
+  const goals = form.postingGoals || [];
+  const editing = Boolean(document.getElementById(form.id === "transferForm" ? "transferId" : "transactionId").value);
+  const account = (id) => document.getElementById(id).value;
+  if (form.id === "transferForm") {
+    const releasableGoals = editing ? [] : goals.filter((goal) => goal.savedCents > 0);
+    updateEntryGoalSelect("transferFromGoal", account("transferFromAccount"), -1, releasableGoals, {progress: true});
+    updateEntryGoalSelect("transferToGoal", account("transferToAccount"), 1, editing ? [] : goals, {progress: true});
+  } else {
+    const category = categories.find((item) => item.id === account("transactionCategory"));
+    const direction = category ? (category.reportingRole === "expense" ? -1 : 1) * (form.postingAmountSign ?? 1) : 0;
+    updateEntryGoalSelect("transactionGoal", account("transactionAccount"), direction, editing ? [] : goals);
+    updateEntryGoalSelect("reimbursementGoal", account("reimbursementAccount"), 1, editing || !form.querySelector("#alsoLogReimbursement").checked ? [] : goals);
+  }
+  updatePendingEntryAvailability();
+}
+
+async function loadEntryGoals(form) {
+  const requestId = Symbol();
+  form.postingGoalRequest = requestId;
+  form.postingGoals = [];
+  form.postingGoalsLoading = true;
+  form.postingAmountSign = 1;
+  for (const select of form.querySelectorAll("select[id$='Goal']")) select.goalChoiceExplicit = false;
+  refreshEntryGoalChoices(form);
+  const button = form.querySelector('[type="submit"]');
+  button.disabled = true;
+  try {
+    const summary = await api("/api/savings-goals");
+    if (form.postingGoalRequest !== requestId || !form.closest("dialog").open) return;
+    form.postingGoals = summary.goals;
+    form.postingGoalsLoading = false;
+    button.disabled = false;
+    refreshEntryGoalChoices(form);
+    if (form.id === "transactionForm") await updateEntryGoalDirection(form);
+  } catch (error) {
+    if (form.postingGoalRequest === requestId && form.closest("dialog").open) showFormError(form, error);
+  }
+}
+
+async function updateEntryGoalDirection(form) {
+  if (!form.postingGoals?.length || document.querySelector("#transactionId").value) return;
+  const amount = document.querySelector("#transactionAmount").value;
+  if (!amount.trim()) return;
+  const request = form.postingGoalRequest;
+  const result = await api("/api/money/evaluate", {method: "POST", readOnly: true, body: JSON.stringify({expression: amount})}).catch(() => null);
+  if (request !== form.postingGoalRequest || document.querySelector("#transactionAmount").value !== amount || !result) return;
+  form.postingAmountSign = result.amountCents < 0 ? -1 : 1;
+  refreshEntryGoalChoices(form);
 }
 
 async function loadReferenceData({budgetEditor = false} = {}) {
@@ -1117,15 +1383,15 @@ function updateEntryGuidance() {
 }
 
 function activeAccountsWith(currentId = null) {
-  return accounts.filter((account) => account.accountClass !== "system" && (account.active || account.id === Number(currentId)));
+  return accounts.filter((account) => account.accountClass !== "system" && (account.active || String(account.id) === String(currentId)));
 }
 
 function transferAccountsWith(currentId = null) {
-  return accounts.filter((account) => account.active || account.id === Number(currentId));
+  return accounts.filter((account) => account.active || String(account.id) === String(currentId));
 }
 
 function selectableCategoriesWith(currentId = null) {
-  return categories.filter((category) => !category.hasChildren && (category.active || category.id === Number(currentId)));
+  return categories.filter((category) => !category.hasChildren && (category.active || String(category.id) === String(currentId)));
 }
 
 function activeTemplates() {
@@ -1165,7 +1431,7 @@ function restoreReferenceFilter(select, records, reference, label) {
   if (reference === null) { select.value = ""; return ""; }
   // Old slugs contain no colon. Resolve them only when identity is unambiguous.
   const matches = reference.startsWith("id:")
-    ? records.filter((record) => /^id:[1-9]\d*$/.test(reference) && `id:${record.id}` === reference)
+    ? records.filter((record) => `id:${record.id}` === reference)
     : records.filter((record) => urlKey(record.name) === reference);
   if (matches.length === 1) { select.value = String(matches[0].id); return ""; }
   const option = document.createElement("option");
@@ -1246,8 +1512,8 @@ function transactionFilterUrlFromForm() {
     if (start) urlFilters.set("start", start);
     if (end) urlFilters.set("end", end);
   }
-  const account = accounts.find((item) => item.id === Number(document.querySelector("#accountFilter").value));
-  const category = categories.find((item) => item.id === Number(document.querySelector("#categoryFilter").value));
+  const account = accounts.find((item) => String(item.id) === String(document.querySelector("#accountFilter").value));
+  const category = categories.find((item) => String(item.id) === String(document.querySelector("#categoryFilter").value));
   const search = document.querySelector("#descriptionFilter").value.trim();
   if (account) urlFilters.set("account", `id:${account.id}`);
   if (category) urlFilters.set("category", `id:${category.id}`);
@@ -1294,6 +1560,24 @@ async function loadTransactions() {
     } catch (error) {
       if (window.location.search !== filterSearch) return;
       periodError = error.message;
+    }
+  }
+  const legacyFilters = new URLSearchParams();
+  for (const [key, records] of [["account", accounts], ["category", categories]]) {
+    const reference = urlFilters.get(key);
+    if (/^id:[1-9]\d*$/.test(reference) && !records.some((record) => `id:${record.id}` === reference)) {
+      legacyFilters.set(key, reference.slice(3));
+    }
+  }
+  if (legacyFilters.size) {
+    try {
+      const converted = await api(`/api/transaction-filter-records?${legacyFilters}`);
+      if (window.location.search !== filterSearch) return;
+      for (const [key, id] of Object.entries(converted)) if (id) urlFilters.set(key, `id:${id}`);
+      history.replaceState({}, "", ledgerUrl(`/transactions?${urlFilters}${location.hash}`));
+      filterSearch = window.location.search;
+    } catch {
+      if (window.location.search !== filterSearch) return;
     }
   }
   const filterError = restoreTransactionFiltersFromUrl();
@@ -1541,8 +1825,9 @@ async function newTransaction(preferredTemplateId = null) {
   document.querySelector("#showAllTemplatesLabel").hidden = false;
   setAccountOptions(document.querySelector("#reimbursementAccount"), activeAccountsWith(), "Select account");
   updateReimbursementAvailability();
-  document.querySelector("#transactionAmountHint").textContent = "Enter ordinary expenses and income as positive amounts. Use a negative amount for an Expense refund or an Income reversal.";
+  document.querySelector("#transactionAmountHint").textContent = "Enter regular expenses and income as positive amounts. Use a negative amount for a refund or an income reversal.";
   openDialog(document.querySelector("#transactionDialog"), form);
+  loadEntryGoals(form);
   if (preferredTemplateId !== null) document.querySelector("#showAllTemplates").checked = true;
   try {
     await refreshTemplateSuggestions(preferredTemplateId);
@@ -1582,8 +1867,7 @@ function addBulkEntryRow(hanging = true) {
       && categorySelect.value && amountInput.value.trim();
     if (!complete) return;
     row.classList.remove("bulkHangingRow");
-    const removeButton = document.createElement("button"); removeButton.type = "button"; removeButton.textContent = "Remove";
-    removeButton.addEventListener("click", () => row.remove()); actionCell.append(removeButton);
+    actionCell.append(actionButton("Remove", () => row.remove()));
     addBulkEntryRow(true);
   };
   row.addEventListener("input", finishRow); row.addEventListener("change", finishRow);
@@ -1654,25 +1938,56 @@ function editOrdinaryTransaction(transaction) {
   setOptions(document.querySelector("#transactionTemplate"), activeTemplates(), "None");
   document.querySelector("#showAllTemplatesLabel").hidden = true;
   updateReimbursementAvailability();
-  document.querySelector("#transactionAmountHint").textContent = transaction.categoryId ? "Enter ordinary expenses and income as positive amounts. Use a negative amount for an Expense refund or an Income reversal." : "Uncategorized history uses the actual signed ledger amount.";
+  document.querySelector("#transactionAmountHint").textContent = transaction.categoryId ? "Enter regular expenses and income as positive amounts. Use a negative amount for a refund or an income reversal." : "Uncategorized history uses the actual signed ledger amount.";
   openDialog(document.querySelector("#transactionDialog"), form);
+}
+
+function entryReimbursementPayload() {
+  return {
+    accountId: document.querySelector("#reimbursementAccount").value,
+    description: document.querySelector("#reimbursementDescription").value,
+    amount: document.querySelector("#reimbursementAmount").value,
+    date: document.querySelector("#reimbursementDate").value,
+  };
+}
+
+function entryFields(kind) {
+  const value = (id) => document.querySelector("#" + id).value;
+  if (kind === "Transfer") {
+    return {
+      date: value("transferDate"), fromAccountId: value("transferFromAccount"), toAccountId: value("transferToAccount"),
+      amount: value("transferAmount"), description: value("transferDescription"),
+    };
+  }
+  return {
+    date: value("transactionDate"), accountId: value("transactionAccount"), description: value("transactionDescription"),
+    categoryId: value("transactionCategory"), amount: value("transactionAmount"), pinned: document.querySelector("#transactionPinned").checked,
+  };
+}
+
+function canSaveEntry(form) {
+  if (form.pendingBusy || form.postingGoalsLoading) return false;
+  if (!form.pendingSubmissionBody) return true;
+  showFormError(form, {message: "Check Pending before saving to the ledger."});
+  return false;
 }
 
 async function saveTransaction(event) {
   event.preventDefault();
   const form = event.currentTarget;
-  if (form.pendingBusy) return;
-  if (form.pendingSubmissionBody) {
-    showFormError(form, {message: "Check Pending before saving to the ledger."});
-    return;
-  }
+  if (!canSaveEntry(form)) return;
   const transactionId = document.querySelector("#transactionId").value;
+  form.pendingBusy = true;
+  if (!transactionId) await updateEntryGoalDirection(form);
   const alsoLogReimbursement = !transactionId && document.querySelector("#alsoLogReimbursement").checked;
-  const payload = {date: document.querySelector("#transactionDate").value, accountId: document.querySelector("#transactionAccount").value, description: document.querySelector("#transactionDescription").value, categoryId: document.querySelector("#transactionCategory").value, amount: document.querySelector("#transactionAmount").value, pinned: document.querySelector("#transactionPinned").checked, alsoLogReimbursement};
-  if (alsoLogReimbursement) payload.reimbursement = {accountId: document.querySelector("#reimbursementAccount").value, description: document.querySelector("#reimbursementDescription").value, amount: document.querySelector("#reimbursementAmount").value, date: document.querySelector("#reimbursementDate").value};
+  const payload = {...entryFields("Transaction"), alsoLogReimbursement};
+  if (alsoLogReimbursement) payload.reimbursement = entryReimbursementPayload();
+  if (!transactionId) {
+    payload.goalChoice = entryGoalChoice("transactionGoal", form);
+    if (alsoLogReimbursement) payload.reimbursement.goalChoice = entryGoalChoice("reimbursementGoal", form);
+  }
   const body = JSON.stringify(payload);
   showFormError(form, {message: ""});
-  form.pendingBusy = true;
   try {
     const simulatorRecordPath = simulatorRecordingRowId && !transactionId ? `/api/simulator/plans/${simulator.plan.id}/rows/${simulatorRecordingRowId}/transaction` : null;
     await api(transactionId ? `/api/transactions/${transactionId}` : simulatorRecordPath || "/api/transactions", {method: transactionId ? "PATCH" : "POST", body});
@@ -1683,7 +1998,7 @@ async function saveTransaction(event) {
   const unchanged = transactionId && form.dataset.originalValues === JSON.stringify({...payload,accountId:String(payload.accountId),categoryId:String(payload.categoryId||""),amount:submittedMoneyValue(payload.amount)});
   if (!unchanged) {
     const affectedAccountIds = [payload.accountId];
-    if (transactionId && form.dataset.previousAccountId && Number(form.dataset.previousAccountId) !== Number(payload.accountId)) affectedAccountIds.push(form.dataset.previousAccountId);
+    if (transactionId && form.dataset.previousAccountId && form.dataset.previousAccountId !== String(payload.accountId)) affectedAccountIds.push(form.dataset.previousAccountId);
     await ledgerNotification(transactionId ? "Saved - Transaction updated" : "Saved - Transaction added", affectedAccountIds);
   }
   await refreshAfterSave(refreshDailyPage);
@@ -1696,12 +2011,14 @@ async function removeEditedTransaction() {
   const linked = form.dataset.simulatorLinked === "true";
   if (!confirm(`Delete this transaction?${linked?" The linked Simulator row will return to Planned.":""}`)) return;
   const accountId = document.querySelector("#transactionAccount").value;
+  return deleteLedgerEntry(form, `/api/transactions/${transactionId}`, "Deleted - Transaction deleted", [accountId]);
+}
+
+async function deleteLedgerEntry(form, url, message, accountIds) {
   try {
-    await api(`/api/transactions/${transactionId}`, {
-      method: "DELETE"
-    });
-    document.querySelector("#transactionDialog").close();
-    await ledgerNotification("Deleted - Transaction deleted", [accountId]);
+    await api(url, {method: "DELETE"});
+    form.closest("dialog").close();
+    await ledgerNotification(message, accountIds);
     await refreshAfterSave(refreshDailyPage, "Deleted. Page couldn’t refresh.");
   } catch (error) {
     showFormError(form, error);
@@ -1722,14 +2039,15 @@ function newTransfer() {
   setAccountOptions(document.querySelector("#transferToAccount"), transferAccountsWith(), "Select account");
   updateTransferPresentation(false);
   openDialog(document.querySelector("#transferDialog"), form);
+  loadEntryGoals(form);
 }
 
 function updateTransferPresentation(updateDescription = true) {
   const destinationSelect = document.querySelector("#transferToAccount");
-  const destination = accounts.find((account) => account.id === Number(destinationSelect.value));
+  const destination = accounts.find((account) => String(account.id) === String(destinationSelect.value));
   const isPayment = destinationSelect.selectedOptions[0]?.dataset.accountClass === "credit";
   const paymentHint = document.querySelector("#transferPaymentHint");
-  for(const [selectId,lineId] of [["#transferFromAccount","#transferFromBalance"],["#transferToAccount","#transferToBalance"]]){const selected=accounts.find((account)=>account.id===Number(document.querySelector(selectId).value));const line=document.querySelector(lineId);line.hidden=!selected||selected.accountClass==="system";if(selected&&selected.accountClass!=="system"){line.textContent=`Current Balance: ${friendlyAccountBalance(selected)}`;}}
+  for(const [selectId,lineId] of [["#transferFromAccount","#transferFromBalance"],["#transferToAccount","#transferToBalance"]]){const selected=accounts.find((account)=>String(account.id) === String(document.querySelector(selectId).value));const line=document.querySelector(lineId);line.hidden=!selected||selected.accountClass==="system";if(selected&&selected.accountClass!=="system"){line.textContent=`Current Balance: ${friendlyAccountBalance(selected)}`;}}
   document.querySelector("#transferSubmitButton").textContent = isPayment ? "Make Payment" : "Save";
   paymentHint.hidden = !isPayment;
   paymentHint.replaceChildren();
@@ -1758,12 +2076,10 @@ async function refreshTransferAmountHelper() {
     if (!isCurrentRequest() || !result.eligible) return;
     const hint = document.querySelector("#transferPaymentHint");
     hint.hidden = false;
-    const helper = document.createElement("button");
-    helper.type = "button";
-    helper.className = "transferAmountHelper";
-    helper.textContent = result.label;
+    const helper = actionButton(result.label, () => {
+      document.querySelector("#transferAmount").value = (result.amountCents / 100).toFixed(2);
+    }, "transferAmountHelper");
     helper.setAttribute("aria-label", result.label);
-    helper.addEventListener("click", () => document.querySelector("#transferAmount").value = (result.amountCents / 100).toFixed(2));
     hint.append(helper);
   } catch (error) {
     if (isCurrentRequest()) showFormError(document.querySelector("#transferForm"), error);
@@ -1793,13 +2109,13 @@ async function editTransfer(transferId) {
 async function saveTransfer(event) {
   event.preventDefault();
   const form = event.currentTarget;
-  if (form.pendingBusy) return;
-  if (form.pendingSubmissionBody) {
-    showFormError(form, {message: "Check Pending before saving to the ledger."});
-    return;
-  }
+  if (!canSaveEntry(form)) return;
   const transferId = document.querySelector("#transferId").value;
-  const payload = {date: document.querySelector("#transferDate").value, fromAccountId: document.querySelector("#transferFromAccount").value, toAccountId: document.querySelector("#transferToAccount").value, amount: document.querySelector("#transferAmount").value, description: document.querySelector("#transferDescription").value};
+  const payload = entryFields("Transfer");
+  if (!transferId) {
+    payload.fromGoalChoice = entryGoalChoice("transferFromGoal", form);
+    payload.toGoalChoice = entryGoalChoice("transferToGoal", form);
+  }
   const comparisonBody = JSON.stringify({...payload, amount: submittedMoneyValue(payload.amount)});
   showFormError(form, {message: ""});
   form.pendingBusy = true;
@@ -1823,21 +2139,12 @@ async function removeEditedTransfer() {
   const linked = form.dataset.simulatorLinked === "true";
   if (!confirm(`Delete this transfer? Both ledger rows will be deleted.${linked?" The linked Simulator row will return to Planned.":""}`)) return;
   const accountIds = [document.querySelector("#transferFromAccount").value, document.querySelector("#transferToAccount").value];
-  try {
-    await api(`/api/transfers/${transferId}`, {
-      method: "DELETE"
-    });
-    document.querySelector("#transferDialog").close();
-    await ledgerNotification("Deleted - Transfer deleted", accountIds);
-    await refreshAfterSave(refreshDailyPage, "Deleted. Page couldn’t refresh.");
-  } catch (error) {
-    showFormError(form, error);
-  }
+  return deleteLedgerEntry(form, `/api/transfers/${transferId}`, "Deleted - Transfer deleted", accountIds);
 }
 
 function applyTransactionTemplate(event) {
   showTransactionCategoryError();
-  const template = templates.find((item) => item.id === Number(event.target.value));
+  const template = templates.find((item) => String(item.id) === String(event.target.value));
   if (!template) {
     document.querySelector("#transactionAccount").value = "";
     document.querySelector("#transactionDescription").value = "";
@@ -1854,7 +2161,7 @@ function applyTransactionTemplate(event) {
 }
 
 function updateReimbursementAvailability() {
-  const category = categories.find((item) => item.id === Number(document.querySelector("#transactionCategory").value));
+  const category = categories.find((item) => String(item.id) === String(document.querySelector("#transactionCategory").value));
   const available = !document.querySelector("#transactionId").value && category?.offerReimbursement && !category.hasChildren;
   document.querySelector("#alsoLogReimbursementLabel").hidden = !available;
   if (!available) document.querySelector("#alsoLogReimbursement").checked = false;
@@ -2030,7 +2337,7 @@ function showDashboardBreakdown(view) {
 function prepareReportPrint() {
   const page = document.querySelector("main > .printPage:not([hidden])");
   if (!page) return;
-  for (const button of page.querySelectorAll(".sortButton, #dashboardSpendingToggle:not([hidden])")) {
+  for (const button of page.querySelectorAll(".sortButton, #dashboardSpendingToggle:not([hidden]), #simulatorResultRows .savingsGoalDisclosure")) {
     appendPrintValue(button, button.textContent);
   }
   if (page.id !== "dashboardPage") return;
@@ -2069,7 +2376,7 @@ function repositionTransactionActions(event) {
   if (!openTransactionActions) return;
   const {button, panel} = openTransactionActions;
   if (event.target instanceof Node && panel.contains(event.target)) return;
-  if (!button.isConnected || !positionFloatingPanel(panel, button, true)) {
+  if (!button.isConnected || !positionFloatingPanel(panel, button, {alignEnd: true})) {
     closeTransactionActions();
   }
 }
@@ -2128,7 +2435,7 @@ function appendRowActions(cell, name, getActions) {
     openTransactionActions = {button, panel};
     button.setAttribute("aria-controls", panel.id);
     button.setAttribute("aria-expanded", "true");
-    if (positionFloatingPanel(panel, button, true)) panel.firstElementChild.focus({preventScroll: true});
+    if (positionFloatingPanel(panel, button, {alignEnd: true})) panel.firstElementChild.focus({preventScroll: true});
     else closeTransactionActions();
   });
   cell.append(button);
@@ -2137,27 +2444,24 @@ function appendRowActions(cell, name, getActions) {
 function renderRecentTransactions(rows) {
   document.querySelector("#recentEmptyState").hidden = rows.length > 0;
   document.querySelector("#recentEntryGuidance").hidden = rows.length > 0 || activeAccountsWith().length === 0 || selectableCategoriesWith().length === 0 || browserSession?.role === "auditor";
-  const body = document.querySelector("#recentTransactionRows");
-  closeTransactionActionsIn(body);
-  body.replaceChildren();
-  for (const transaction of rows) {
-    const row = body.insertRow();
-    for (const value of [friendlyCalendarDate(transaction.date), transaction.accountName, transaction.description, transaction.categoryName || "—"]) row.insertCell().textContent = value;
-    const amount = row.insertCell(); amount.className = "amount"; amount.textContent = dollars(transaction.displayAmountCents ?? transaction.amountCents, !transaction.categoryId && !transaction.combinedTransfer);
-    appendTransactionActions(row.insertCell(), transaction);
-  }
+  renderDashboardTransactions(document.querySelector("#recentTransactionRows"), rows);
 }
 
 function renderQuickUpdates(rows) {
-  const section = document.querySelector("#quickUpdatesSection");
-  section.hidden = rows.length === 0;
-  const body = document.querySelector("#quickUpdateRows");
+  document.querySelector("#quickUpdatesSection").hidden = rows.length === 0;
+  renderDashboardTransactions(document.querySelector("#quickUpdateRows"), rows, true);
+}
+
+function renderDashboardTransactions(body, rows, pinned = false) {
   closeTransactionActionsIn(body);
   body.replaceChildren();
   for (const transaction of rows) {
     const row = body.insertRow();
     for (const value of [friendlyCalendarDate(transaction.date), transaction.accountName, transaction.description, transaction.categoryName || "—"]) row.insertCell().textContent = value;
-    const amount = row.insertCell(); amount.className = "amount"; amount.textContent = dollars(transaction.displayAmountCents ?? transaction.amountCents, !transaction.categoryId);
+    const signed = !transaction.categoryId && (pinned || !transaction.combinedTransfer);
+    const amount = row.insertCell();
+    amount.className = "amount";
+    amount.textContent = dollars(transaction.displayAmountCents ?? transaction.amountCents, signed);
     appendTransactionActions(row.insertCell(), transaction);
   }
 }
@@ -2373,7 +2677,7 @@ function renderAccounts() {
     const minimum = row.insertCell(); minimum.className = "amount minimumColumn"; minimum.textContent = account.minimumBalanceCents !== null ? dollars(account.minimumBalanceCents) : "—";
     row.insertCell().textContent = account.pinnedForSelection ? "Yes" : "No";
     const actions = row.insertCell(); actions.className = "rowActions";
-    const edit = document.createElement("button"); edit.textContent = "Edit"; edit.addEventListener("click", () => editAccount(account)); actions.append(edit);
+    actions.append(actionButton("Edit", () => editAccount(account)));
   }
   for (const account of accounts.filter((item) => item.accountClass === "credit")) {
     const row = creditBody.insertRow();
@@ -2383,7 +2687,7 @@ function renderAccounts() {
     const warning = row.insertCell(); warning.className = "amount"; warning.textContent = account.utilizationWarningBasisPoints === null ? "—" : `${Math.floor(account.utilizationWarningBasisPoints / 100)}.${String(account.utilizationWarningBasisPoints % 100).padStart(2, "0")}%`;
     row.insertCell().textContent = account.pinnedForSelection ? "Yes" : "No";
     const actions = row.insertCell(); actions.className = "rowActions";
-    const edit = document.createElement("button"); edit.textContent = "Edit"; edit.addEventListener("click", () => editAccount(account)); actions.append(edit);
+    actions.append(actionButton("Edit", () => editAccount(account)));
   }
   for (const account of accounts.filter((item) => item.accountClass === "system")) {
     const row = systemBody.insertRow();
@@ -2529,7 +2833,7 @@ async function saveReconciliation() {
       })
     });
     document.querySelector("#actualBalance").value = "";
-    const account = accounts.find((item) => item.id === Number(id));
+    const account = accounts.find((item) => String(item.id) === String(id));
     account.balanceCents = result.balanceCents;
     setReconciliationBalance(account);
     document.querySelector("#reconciliationStatus").textContent = "Balance reconciled.";
@@ -2569,13 +2873,11 @@ function renderCategories() {
     const row = body.insertRow();
     for (const value of [category.displayOrder, category.name, names.get(category.parentCategoryId) || "—", category.reportingRole === "income" ? "Income" : "Expense", category.active ? "Active" : "Archived"]) row.insertCell().textContent = value;
     const actions = row.insertCell();
-    const edit = document.createElement("button");
-    edit.textContent = "Edit";
-    edit.addEventListener("click", () => editCategory(category));
+    const edit = actionButton("Edit", () => editCategory(category));
     actions.append(edit);
   }
 }
-function categoryParents(currentId = null) { return categories.filter((category) => category.parentCategoryId === null && category.id !== Number(currentId)); }
+function categoryParents(currentId = null) { return categories.filter((category) => category.parentCategoryId === null && String(category.id) !== String(currentId)); }
 function newCategory() {
   const form = document.querySelector("#categoryForm");
   form.reset();
@@ -2626,7 +2928,7 @@ async function saveCategory(event) {
   }
 }
 async function removeEditedCategory() {
-  const category = categories.find((item) => item.id === Number(document.querySelector("#categoryId").value));
+  const category = categories.find((item) => String(item.id) === document.querySelector("#categoryId").value);
   if (!category || !window.confirm(`Permanently delete category "${category.name}"? This cannot be undone.`)) return;
   try {
     await api(`/api/categories/${category.id}`, {
@@ -2667,9 +2969,7 @@ function renderTemplates() {
     amount.textContent = template.enteredAmountCents === null ? "—" : dollars(template.enteredAmountCents);
     const actions = row.insertCell();
     actions.className = "rowActions";
-    const edit = document.createElement("button");
-    edit.textContent = "Edit";
-    edit.addEventListener("click", () => editTemplate(template));
+    const edit = actionButton("Edit", () => editTemplate(template));
     actions.append(edit);
   }
 }
@@ -2748,7 +3048,7 @@ async function saveTemplate(event) {
   }
 }
 async function removeEditedTemplate() {
-  const template = templates.find((item) => item.id === Number(document.querySelector("#templateId").value));
+  const template = templates.find((item) => String(item.id) === String(document.querySelector("#templateId").value));
   if (!template || !window.confirm(`Permanently delete template "${template.name}"? Existing transactions are unaffected.`)) return;
   try {
     await api(`/api/templates/${template.id}`, {
@@ -2768,7 +3068,7 @@ async function loadSettings() {
   renderCategories();
   renderTemplates();
   const [settings, databaseStatus] = await Promise.all([api("/api/settings"), api("/api/system/database-status")]);
-  const selected = categories.find((category) => category.id === Number(settings.reimbursementCategoryId));
+  const selected = categories.find((category) => String(category.id) === String(settings.reimbursementCategoryId));
   document.querySelector("#reimbursementCategoryName").textContent = selected?.name || "Not selected";
   setOptions(document.querySelector("#reimbursementCategorySetting"), categories.filter((category) => category.active && category.reportingRole === "income" && !category.parentCategoryId && !category.hasChildren), "Select category", settings.reimbursementCategoryId);
   document.querySelector("#paychecksPerYear").value = settings.paychecksPerYear || "";
@@ -2784,19 +3084,26 @@ async function loadSettings() {
   rememberLedgerForms();
 }
 
-function completeExpenseTemplates() {
+function completeBudgetTemplates(role) {
   return templates.filter((template) => template.active && template.description
     && template.categoryId && template.enteredAmountCents > 0
     && (!template.accountId || accounts.some((account) => account.id === template.accountId && account.active))
-    && categories.some((category) => category.id === template.categoryId && category.active && category.reportingRole === "expense" && !category.hasChildren));
+    && categories.some((category) => category.id === template.categoryId && category.active && category.reportingRole === role && !category.hasChildren));
 }
 
-async function loadBudget() {
-  await loadReferenceData({budgetEditor: true});
+let budgetLoadId = 0;
+let budgetBackgroundRequest = null;
+
+async function loadBudget({background = false} = {}) {
+  const requestId = ++budgetLoadId;
+  const ledgerId = browserSession?.ledgerId;
+  if (!background) await loadReferenceData({budgetEditor: true});
   const asOf=document.querySelector("#sinkingFundAsOfDate");if(!asOf.value)asOf.value=today;
   const selectedDate = asOf.value;
-  const loadedBudget = await api(`/api/budget?date=${encodeURIComponent(selectedDate)}&includeSavingsGoals=true`);
-  if (asOf.value !== selectedDate) return;
+  const loadedBudget = await api(`/api/budget?date=${encodeURIComponent(selectedDate)}&includeSavingsGoals=true`,
+    {background});
+  if (requestId !== budgetLoadId || asOf.value !== selectedDate || browserSession?.ledgerId !== ledgerId) return;
+  if (background && JSON.stringify(budget) === JSON.stringify(loadedBudget)) return;
   budget = loadedBudget;
   loadedSinkingFundDate = selectedDate;
   document.getElementById("sinkingFundPrintDate").textContent = `As of date: ${loadedSinkingFundDate}`;
@@ -2821,6 +3128,7 @@ async function loadBudget() {
   renderExpectedIncome();
   renderPlannedPayments();
   renderSavingsGoals();
+  if (background) refreshOpenSavingsGoalForms();
   renderComingUp();
   showBudgetSection();
   document.getElementById("printBudgetButton").disabled = false;
@@ -2830,29 +3138,15 @@ function savingsGoalMoney(cents) {
   return cents === null ? "Unavailable" : dollars(cents);
 }
 
-function savingsGoalAction(label, action, className = "") {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.textContent = label;
-  button.className = className;
-  button.addEventListener("click", action);
-  return button;
-}
-
-function savingsGoalAmount(goal, account, dashboard = false) {
+function savingsGoalAmount(goal, account) {
   const canAllocate = browserSession?.role !== "auditor" && !offlineMode;
   const amount = canAllocate
-    ? savingsGoalAction(dollars(goal.savedCents), () => openSavingsAllocation(goal, account), "linkButton")
+    ? actionButton(dollars(goal.savedCents), () => openSavingsAllocation(goal, account), "linkButton")
     : document.createTextNode(dollars(goal.savedCents));
   if (canAllocate) amount.setAttribute("aria-label", `Allocate money for ${goal.name}, ${dollars(goal.savedCents)} saved`);
   const line = document.createElement("span");
   line.append(amount, goal.targetCents === null ? " · Target unavailable" : ` of ${dollars(goal.targetCents)}`);
-  if (goal.completed) {
-    if (dashboard) line.className = "savingsGoalFundedLine statusGreen";
-    line.append(goal.aboveTargetCents
-      ? ` · Funded (${dollars(goal.aboveTargetCents)} above target)`
-      : " · Funded");
-  }
+  if (goal.aboveTargetCents) line.append(` · ${dollars(goal.aboveTargetCents)} above target`);
   return line;
 }
 
@@ -2860,6 +3154,47 @@ function savingsGoalPace(goal) {
   if (goal.pastDue) return `Past due · ${dollars(goal.remainingCents)} needed`;
   if (goal.contributions === 1) return `${dollars(goal.paceCents)} needed by ${friendlyCalendarDate(goal.targetDate)}`;
   return goal.paceCents === null ? "—" : `${dollars(goal.paceCents)} / month`;
+}
+
+function savingsGoalProgressElement(goal) {
+  if (goal.progressPercent == null) return null;
+  const progress = document.createElement("div");
+  progress.className = "savingsGoalProgressWrap";
+  const percentage = `${goal.progressPercent}%`;
+  progress.style.setProperty("--savings-goal-progress", percentage);
+  const bar = document.createElement("progress");
+  bar.className = "savingsGoalProgress";
+  bar.max = 100;
+  bar.value = goal.progressPercent;
+  bar.setAttribute("aria-label", `${goal.name} progress`);
+  const label = document.createElement("span");
+  label.className = "savingsGoalProgressLabel";
+  label.setAttribute("aria-hidden", "true");
+  label.textContent = percentage;
+  label.dataset.percentage = percentage;
+  progress.append(bar, label);
+  return progress;
+}
+
+const savingsSort = {
+  goal: {key: "name", direction: 1}, account: {key: "accountName", direction: 1},
+};
+
+function sortedSavingsRows(rows, group) {
+  const {key, direction} = savingsSort[group];
+  for (const button of document.querySelectorAll(`[data-savings-sort^="${group}:"]`)) {
+    const active = button.dataset.savingsSort === `${group}:${key}`;
+    button.querySelector("span").textContent = active ? (direction > 0 ? " ▲" : " ▼") : "";
+    const heading = button.closest("th");
+    if (active) heading.setAttribute("aria-sort", direction > 0 ? "ascending" : "descending");
+    else heading.removeAttribute("aria-sort");
+  }
+  return [...rows].sort((left, right) => {
+    const a = left[key], b = right[key];
+    if (a == null || b == null) return Number(a == null) - Number(b == null) || String(left.id ?? left.accountId).localeCompare(String(right.id ?? right.accountId), undefined, {numeric: true});
+    const compare = typeof a === "string" ? a.localeCompare(b, undefined, {sensitivity: "base"}) : Number(a) - Number(b);
+    return compare * direction || String(left.id ?? left.accountId).localeCompare(String(right.id ?? right.accountId), undefined, {numeric: true});
+  });
 }
 
 function renderSavingsGoals() {
@@ -2870,7 +3205,7 @@ function renderSavingsGoals() {
   document.querySelector("#savingsGoalSaved").textContent = dollars(summary.savedCents);
   document.querySelector("#savingsGoalRemaining").textContent = savingsGoalMoney(summary.remainingCents);
   const hideCompleted = document.querySelector("#hideCompletedGoals").checked;
-  const goals = summary.goals.filter((goal) => !(hideCompleted && goal.completed));
+  const goals = sortedSavingsRows(summary.goals.filter((goal) => !(hideCompleted && goal.completed)), "goal");
   const empty = document.querySelector("#savingsGoalsEmpty");
   empty.hidden = goals.length > 0;
   empty.textContent = summary.count ? "All goals are funded." : "No savings goals yet.";
@@ -2881,6 +3216,7 @@ function renderSavingsGoals() {
   const accountTotals = new Map(summary.accounts.map((account) => [account.accountId, account]));
   for (const goal of goals) {
     const row = body.insertRow();
+    row.classList.toggle("savingsGoalCompleted", goal.completed);
     const name = row.insertCell();
     name.textContent = goal.name;
     if (goal.missingBudgetItems?.length) {
@@ -2893,26 +3229,21 @@ function renderSavingsGoals() {
     const saved = row.insertCell();
     saved.className = "amount";
     saved.append(savingsGoalAmount(goal, accountTotals.get(goal.accountId)));
-    if (goal.progressPercent !== null) {
-      const progress = document.createElement("div");
-      progress.className = "savingsGoalProgressWrap";
-      const percentage = `${goal.progressPercent}%`;
-      progress.style.setProperty("--savings-goal-progress", percentage);
-      const bar = document.createElement("progress");
-      bar.className = "savingsGoalProgress";
-      bar.max = 100;
-      bar.value = goal.progressPercent;
-      bar.setAttribute("aria-label", `${goal.name} progress`);
-      const label = document.createElement("span");
-      label.className = "savingsGoalProgressLabel";
-      label.setAttribute("aria-hidden", "true");
-      label.textContent = percentage;
-      label.dataset.percentage = percentage;
-      progress.append(bar, label);
-      saved.append(progress);
-    }
+    const progress = savingsGoalProgressElement(goal);
+    if (progress) saved.append(progress);
     row.insertCell().textContent = goal.targetDate ? friendlyCalendarDate(goal.targetDate) : "—";
     row.insertCell().textContent = savingsGoalPace(goal);
+    for (const enabled of [goal.autoIncoming, goal.coverShortfalls]) {
+      const status = row.insertCell();
+      status.className = "savingsAutomationState";
+      const mark = document.createElement("span");
+      mark.setAttribute("aria-hidden", "true");
+      mark.textContent = enabled ? "✓" : "—";
+      const label = document.createElement("span");
+      label.className = "visuallyHidden";
+      label.textContent = enabled ? "Enabled" : "Off";
+      status.append(mark, label);
+    }
     const actions = row.insertCell();
     actions.className = "rowActions goalActionsCell";
     appendRowActions(actions, goal.name, () => [
@@ -2922,40 +3253,46 @@ function renderSavingsGoals() {
   }
   const accountBody = document.querySelector("#savingsGoalAccountRows");
   accountBody.replaceChildren();
-  for (const account of summary.accounts) {
+  for (const account of sortedSavingsRows(summary.accounts, "account")) {
     const row = accountBody.insertRow();
     if (account.overAllocated) row.className = "savingsGoalShortfall";
     row.insertCell().textContent = account.accountName;
     for (const value of [account.count, dollars(account.balanceCents), dollars(account.savedCents),
-      dollars(account.unassignedCents) + (account.overAllocated ? " · Over-allocated" : "")]) {
+      savingsGoalMoney(account.targetCents), dollars(account.unassignedCents)]) {
       const cell = row.insertCell();
       cell.className = "amount";
       cell.textContent = value;
+    }
+    if (account.overAllocated) {
+      const status = document.createElement("div");
+      status.textContent = "Over-allocated";
+      row.lastElementChild.append(status);
     }
   }
 }
 
 const expandedSavingsAccounts = new Set();
+const expandedSimulatorSavingsAccounts = new Set();
 let savingsGoalDraft = null;
 let savingsAllocationDraft = null;
 let savingsTargetPreviewRevision = 0;
 let savingsAllocationPreviewRevision = 0;
 
-function renderSavingsAccountDetails(row, account, goals) {
+function appendSavingsAccountDisclosure(row, accountId, accountName, expandedAccounts, idPrefix) {
   const details = document.createElement("tr");
-  details.id = `savingsAccountDetails-${account.accountId}`;
+  details.id = `${idPrefix}-${accountId}`;
   details.className = "savingsGoalAccountDetail";
-  details.hidden = !expandedSavingsAccounts.has(account.accountId);
+  details.hidden = !expandedAccounts.has(accountId);
   const cell = details.insertCell();
   cell.colSpan = 2;
   const lines = document.createElement("div");
   lines.className = "savingsGoalDetailLines";
   cell.append(lines);
 
-  const disclosure = savingsGoalAction(account.accountName, () => {
+  const disclosure = actionButton(accountName, () => {
     details.hidden = !details.hidden;
-    if (details.hidden) expandedSavingsAccounts.delete(account.accountId);
-    else expandedSavingsAccounts.add(account.accountId);
+    if (details.hidden) expandedAccounts.delete(accountId);
+    else expandedAccounts.add(accountId);
     disclosure.setAttribute("aria-expanded", !details.hidden);
   }, "linkButton savingsGoalDisclosure");
   disclosure.dataset.viewControl = "";
@@ -2963,25 +3300,49 @@ function renderSavingsAccountDetails(row, account, goals) {
   disclosure.setAttribute("aria-expanded", !details.hidden);
   row.cells[0].append(disclosure);
   row.after(details);
+  return lines;
+}
 
-  const addLine = (label, amount, className = "") => {
-    const line = document.createElement("div");
-    line.className = `savingsGoalDetailLine ${className}`.trim();
+function appendSavingsDetailLine(lines, label, amount, className = "") {
+  const line = document.createElement("div");
+  line.className = `savingsGoalDetailLine ${className}`.trim();
+  const name = document.createElement("span");
+  name.append(label);
+  const value = document.createElement("span");
+  value.className = "amount";
+  value.append(amount);
+  line.append(name, value);
+  lines.append(line);
+}
+
+function renderSavingsAccountDetails(row, account, goals) {
+  const lines = appendSavingsAccountDisclosure(row, account.accountId, account.accountName,
+    expandedSavingsAccounts, "savingsAccountDetails");
+  for (const goal of goals) {
     const name = document.createElement("span");
-    name.textContent = label;
-    const value = document.createElement("span");
-    value.className = "amount";
-    value.append(amount);
-    line.append(name, value);
-    lines.append(line);
-  };
-  for (const goal of goals) addLine(goal.name, savingsGoalAmount(goal, account, true));
-  addLine(account.overAllocated ? "Unallocated · Over-allocated" : "Unallocated",
+    name.textContent = goal.name;
+    const enabled = [goal.autoIncoming && "Auto-add incoming", goal.coverShortfalls && "Cover shortfalls"].filter(Boolean);
+    if (enabled.length) {
+      const enabledSettings = enabled.join(" and ");
+      const marker = document.createElement("span");
+      marker.title = `${enabledSettings} enabled\n\n^ = Auto-add incoming\n* = Cover shortfalls`;
+      marker.textContent = `${goal.autoIncoming ? "^" : ""}${goal.coverShortfalls ? "*" : ""}`;
+      marker.setAttribute("aria-hidden", "true");
+      const announcement = document.createElement("span");
+      announcement.className = "visuallyHidden";
+      announcement.textContent = ` Automation enabled. ${enabledSettings}`;
+      name.append(marker, announcement);
+    }
+    appendSavingsDetailLine(lines, name, savingsGoalAmount(goal, account), goal.completed ? "statusGreen" : "");
+  }
+  appendSavingsDetailLine(lines, account.overAllocated ? "Unallocated · Over-allocated" : "Unallocated",
     dollars(account.unassignedCents), account.overAllocated ? "statusRed" : "");
-  if (offlineMode) return;
   const link = document.createElement("a");
   link.className = "savingsGoalDetailLink";
-  link.href = ledgerUrl("/budget#savings-goals");
+  if (offlineMode) {
+    link.setAttribute("role", "link");
+    link.setAttribute("aria-disabled", "true");
+  } else link.href = ledgerUrl("/budget#savings-goals");
   link.textContent = "Configure goals in Budget";
   lines.append(link);
 }
@@ -3121,7 +3482,7 @@ async function previewSavingsTarget({targetChanged = true} = {}) {
   roundingInput.required = customRounding;
   const preview = document.querySelector("#savingsGoalTargetPreview");
   const submit = document.querySelector("#savingsGoalSubmit");
-  if (submit.form.dataset.saving) return;
+  if (submit.form.dataset.saving || submit.form.dataset.goalUnavailable) return;
   showSavingsUnassignedHelper("savingsGoalUseUnassigned");
   const hasCashAccounts = Boolean(document.querySelector("#savingsGoalAccount").options.length);
   if (targetChanged) {
@@ -3157,8 +3518,12 @@ async function previewSavingsTarget({targetChanged = true} = {}) {
   }
 }
 
-function openSavingsGoal(goal = null) {
-  savingsGoalDraft = goal;
+function savingsFormValues(form) {
+  const fields = [...form.querySelectorAll("input[id], select[id]")].filter((field) => field.id !== "savingsGoalBudgetGroupBy");
+  return Object.fromEntries(fields.map((field) => [field.id, field.type === "checkbox" ? field.checked : field.value]));
+}
+
+function populateSavingsGoalForm(goal) {
   const form = document.querySelector("#savingsGoalForm");
   const grouping = document.querySelector("#savingsGoalBudgetGroupBy");
   const previousGrouping = grouping.value;
@@ -3182,6 +3547,8 @@ function openSavingsGoal(goal = null) {
   }
   document.querySelector("#savingsGoalAlreadySaved").value = goal?.savedValue ?? "";
   document.querySelector("#savingsGoalDate").value = goal?.targetDate ?? "";
+  document.querySelector("#savingsGoalAutoIncoming").checked = Boolean(goal?.autoIncoming);
+  document.querySelector("#savingsGoalCoverShortfalls").checked = Boolean(goal?.coverShortfalls);
   const cashAccounts = accounts.filter((account) => account.active && account.accountClass === "cash");
   const accountInput = document.querySelector("#savingsGoalAccount");
   accountInput.replaceChildren();
@@ -3191,18 +3558,78 @@ function openSavingsGoal(goal = null) {
   document.querySelector("#savingsGoalAccountHelp").hidden = cashAccounts.length !== 0;
   document.querySelector("#savingsGoalTitle").textContent = goal ? "Edit Goal" : "New Goal";
   document.querySelector("#savingsGoalSubmit").textContent = goal ? "Save Changes" : "Create Goal";
+  form.goalBaseline = savingsFormValues(form);
+  form.roundingBaseline = roundingOptions.value;
+  form.budgetKeysBaseline = selectedSavingsBudgetKeys().sort().join("|");
+}
+
+function openSavingsGoal(goal = null) {
+  savingsGoalDraft = goal;
+  const form = document.querySelector("#savingsGoalForm");
+  form.querySelector("[data-goal-refresh]").textContent = "";
+  delete form.dataset.goalUnavailable;
+  populateSavingsGoalForm(goal);
   openDialog(document.querySelector("#savingsGoalDialog"), form);
   previewSavingsTarget();
 }
 
+function refreshOpenSavingsGoalForms() {
+  for (const [form, draft] of [[document.querySelector("#savingsGoalForm"), savingsGoalDraft],
+    [document.querySelector("#savingsGoalAllocationForm"), savingsAllocationDraft]]) {
+    if (!form.closest("dialog").open || !draft?.id || form.dataset.saving) continue;
+    const latest = budget.savingsGoals?.goals.find((goal) => goal.id === draft.id);
+    const status = form.querySelector("[data-goal-refresh]");
+    if (!latest) {
+      ++savingsTargetPreviewRevision;
+      ++savingsAllocationPreviewRevision;
+      form.dataset.goalUnavailable = "true";
+      status.textContent = "This goal was deleted.";
+      form.querySelector('[type="submit"]').disabled = true;
+      continue;
+    }
+    if (form.id === "savingsGoalAllocationForm") {
+      const already = document.querySelector("#allocationAlready");
+      if (latest.revision !== draft.revision) {
+        if (already.value === draft.savedValue) already.value = latest.savedValue;
+        status.textContent = `Currently saved: ${dollars(latest.savedCents)}.`;
+      }
+      savingsAllocationDraft = latest;
+      previewSavingsAllocation();
+    } else {
+      if (latest.revision !== draft.revision) {
+        const userValues = savingsFormValues(form);
+        const changed = Object.entries(userValues).filter(([key, value]) => form.goalBaseline[key] !== value);
+        const rounding = form.elements.savingsGoalRoundingOption.value;
+        const roundingChanged = rounding !== form.roundingBaseline;
+        const budgetKeys = selectedSavingsBudgetKeys().sort();
+        const budgetKeysChanged = budgetKeys.join("|") !== form.budgetKeysBaseline;
+        populateSavingsGoalForm(latest);
+        for (const [key, value] of changed) {
+          const field = document.getElementById(key);
+          if (field.type === "checkbox") field.checked = value;
+          else field.value = value;
+        }
+        if (roundingChanged) form.elements.savingsGoalRoundingOption.value = rounding;
+        if (budgetKeysChanged) renderSavingsGoalBudgetChoices(latest, budgetKeys);
+        status.textContent = `Currently saved: ${dollars(latest.savedCents)}.`;
+      }
+      savingsGoalDraft = latest;
+      previewSavingsTarget();
+    }
+  }
+}
+
 async function saveSavingsGoal(event) {
   event.preventDefault();
+  if (event.currentTarget.dataset.goalUnavailable) return;
   const goal = savingsGoalDraft;
   const request = {
     ...savingsTargetPayload(), name: document.querySelector("#savingsGoalName").value,
     saved: document.querySelector("#savingsGoalAlreadySaved").value,
     targetDate: document.querySelector("#savingsGoalDate").value,
     accountId: document.querySelector("#savingsGoalAccount").value, revision: goal?.revision,
+    autoIncoming: document.querySelector("#savingsGoalAutoIncoming").checked,
+    coverShortfalls: document.querySelector("#savingsGoalCoverShortfalls").checked,
   };
   await submitSavingsGoal(event.currentTarget, goal ? `/api/savings-goals/${goal.id}` : "/api/savings-goals",
     goal ? "PUT" : "POST", request, goal ? "Goal saved." : "Goal created.");
@@ -3217,19 +3644,26 @@ function savingsAllocationPayload() {
 }
 
 function showSavingsAllocation(values) {
+  document.querySelector("#allocationGoalName").textContent = savingsAllocationDraft.name;
+  document.querySelector("#allocationAutoIncoming").hidden = !savingsAllocationDraft.autoIncoming;
+  document.querySelector("#allocationCoverShortfalls").hidden = !savingsAllocationDraft.coverShortfalls;
+  document.querySelector("#allocationAccountName").textContent = savingsAllocationDraft.accountName;
   document.querySelector("#allocationBalance").textContent = dollars(values.balanceCents);
   document.querySelector("#allocationUnassigned").textContent = dollars(values.unassignedCents);
   const target = values.targetCents === null ? " · Target unavailable" : ` of ${dollars(values.targetCents)}`;
   document.querySelector("#allocationTotal").textContent = dollars(values.savedCents) + target;
 }
 
-function openSavingsAllocation(goal, account) {
+function openSavingsAllocation(goal, account, simulatorRow = null) {
   savingsAllocationPreviewRevision++;
   savingsAllocationDraft = goal;
   const form = document.querySelector("#savingsGoalAllocationForm");
   form.reset();
-  document.querySelector("#allocationGoalName").textContent = goal.name;
+  delete form.dataset.goalUnavailable;
+  form.querySelector("[data-goal-refresh]").textContent = "";
+  form.simulatorRow = simulatorRow;
   document.querySelector("#allocationAlready").value = goal.savedValue;
+  document.querySelector("#allocationChange").value = simulatorRow?.amount ?? "";
   showSavingsAllocation({...account, targetCents: goal.targetCents, savedCents: goal.savedCents});
   form.querySelector('[type="submit"]').disabled = false;
   openDialog(document.querySelector("#savingsGoalAllocationDialog"), form);
@@ -3241,7 +3675,7 @@ async function previewSavingsAllocation() {
   const form = document.querySelector("#savingsGoalAllocationForm");
   const dialog = form.closest("dialog");
   const button = form.querySelector('[type="submit"]');
-  if (form.dataset.saving) return;
+  if (form.dataset.saving || form.dataset.goalUnavailable) return;
   showSavingsUnassignedHelper("allocationUseUnassigned");
   button.disabled = true;
   try {
@@ -3259,26 +3693,37 @@ async function previewSavingsAllocation() {
 
 async function saveSavingsAllocation(event) {
   event.preventDefault();
-  await submitSavingsGoal(event.currentTarget, `/api/savings-goals/${savingsAllocationDraft.id}/allocation`,
-    "PUT", savingsAllocationPayload(), "Allocation saved.");
+  const form = event.currentTarget;
+  const payload = savingsAllocationPayload();
+  if (form.simulatorRow) {
+    const {planId, rowId} = form.simulatorRow;
+    await submitSavingsGoal(form, `/api/simulator/plans/${planId}/rows/${rowId}/savings-goal-allocation`, "PUT",
+      {...payload, goalId: savingsAllocationDraft.id},
+      (result) => result.executed ? "Allocation saved." : "No change to the goal. Row stays Planned.");
+  } else await submitSavingsGoal(form, `/api/savings-goals/${savingsAllocationDraft.id}/allocation`,
+    "PUT", payload, "Allocation saved.");
 }
 
 async function submitSavingsGoal(form, url, method, payload, message) {
-  if (form.dataset.saving) return;
+  if (form.dataset.saving || form.dataset.goalUnavailable) return;
   form.dataset.saving = "true";
   const button = form.querySelector('[type="submit"]');
   button.disabled = true;
   try {
-    await api(url, {method, body: JSON.stringify(payload)});
+    const result = await api(url, {method, body: JSON.stringify(payload)});
     form.closest("dialog").close();
-    sendNotification(message);
-    await (currentPath === "/budget" ? loadBudget() : loadDashboard());
+    sendNotification(typeof message === "function" ? message(result) : message);
+    if (currentPath === "/simulator") await loadSimulator(simulator.plan.id, preservedSimulatorDrafts());
+    else await (currentPath === "/budget" ? loadBudget() : loadDashboard());
   } catch (error) {
     if (form.closest("dialog").open) showFormError(form, error);
     else sendNotification(error.message, "error");
   } finally {
     delete form.dataset.saving;
-    button.disabled = false;
+    button.disabled = Boolean(form.dataset.goalUnavailable);
+    if (currentPath === "/budget" && form.closest("dialog").open) {
+      try { await loadBudget({background: true}); } catch {}
+    }
   }
 }
 
@@ -3298,23 +3743,13 @@ function renderComingUp() {
   for (const item of budget.comingUp) {
     const row = body.insertRow(); row.insertCell().textContent = friendlyCalendarDate(item.date);
     row.insertCell().textContent = item.item; row.insertCell().textContent = item.type;
-    const amount = row.insertCell(); amount.className = "amount"; amount.textContent = dollars(item.amountCents);
+    appendBudgetAmount(row, item.amountCents);
     const actions = row.insertCell(); actions.className = "rowActions";
-    const action = document.createElement("button"); action.type = "button";
-    if (item.id.startsWith("payment-")) {
-      action.textContent = "+ Transfer";
-      const plan = budget.plannedCreditPayments.find((candidate) => candidate.id === Number(item.id.slice(8)));
-      action.addEventListener("click", () => makePlannedPayment(plan));
-    } else {
-      action.textContent = "+ Transaction";
-      const planId = Number(item.id.slice(item.id.indexOf("-") + 1));
-      const plan = item.id.startsWith("income-")
-        ? budget.expectedIncomePlans.find((candidate) => candidate.id === planId)
-        : budget.plans.find((candidate) => candidate.id === planId);
-      action.addEventListener("click", () => createTransactionFromPlan(plan));
-    }
-    action.className = "positiveAction";
-    actions.append(action);
+    const payment = item.id.startsWith("payment-");
+    const plans = payment ? budget.plannedCreditPayments : item.id.startsWith("income-") ? budget.expectedIncomePlans : budget.plans;
+    const planId = item.id.slice(item.id.indexOf("-") + 1);
+    const plan = plans.find((candidate) => String(candidate.id) === planId);
+    actions.append(budgetEntryButton(plan, payment));
   }
   document.querySelector("#comingUpEmpty").hidden = budget.comingUp.length !== 0;
 }
@@ -3391,7 +3826,7 @@ function prepareBudgetSort(table) {
       : String(nullsLast ? leftValue ?? "" : leftValue).localeCompare(
         String(nullsLast ? rightValue ?? "" : rightValue), undefined, {sensitivity: "base"}
       );
-    const order = comparison === 0 ? left.id - right.id : comparison;
+    const order = comparison === 0 ? String(left.id).localeCompare(String(right.id), undefined, {numeric: true}) : comparison;
     return direction === "asc" ? order : -order;
   });
 }
@@ -3416,12 +3851,12 @@ function renderBudget() {
     const nextDate = row.insertCell(); nextDate.textContent = friendlyCalendarDate(plan.upcomingExpectedDate);
     const frequency = document.createElement("div"); frequency.className = "secondaryText"; frequency.textContent = plan.frequency === "quarterly" ? "Quarterly" : "Yearly"; nextDate.append(frequency);
     row.insertCell().textContent = plan.name + (plan.active ? "" : " (archived)");
-    const amount = row.insertCell(); amount.className = "amount"; amount.textContent = dollars(plan.enteredAmountCents);
+    appendBudgetAmount(row, plan.enteredAmountCents);
     const setAside = row.insertCell(); setAside.className = "amount setAsideValues";
     const monthly = document.createElement("div"); monthly.textContent = `Monthly ${dollars(plan.monthlyContributionCents)}`;
     const perPaycheck = document.createElement("div"); perPaycheck.textContent = `Per paycheck ${plan.perPaycheckContributionCents === null ? "—" : dollars(plan.perPaycheckContributionCents)}`;
     setAside.append(monthly, perPaycheck);
-    const target = row.insertCell(); target.className = "amount"; target.textContent = dollars(plan.reserveTargetCents);
+    appendBudgetAmount(row, plan.reserveTargetCents);
     appendBudgetPlanActions(row, plan);
   }
 }
@@ -3434,13 +3869,13 @@ function renderMonthlyRecurring() {
     for (const group of groups) {
       const row = body.insertRow(); row.className = "monthlyRecurringAggregateRow";
       const label = row.insertCell(); label.colSpan = 2; label.textContent = labelFor(group);
-      const amount = row.insertCell(); amount.className = "amount"; amount.textContent = dollars(group.amountCents);
+      appendBudgetAmount(row, group.amountCents);
       row.insertCell();
       for (const item of sortMonthlyItems(group.items)) {
         const detail = body.insertRow(); detail.className = "monthlyRecurringDetailRow";
         detail.insertCell().textContent = friendlyCalendarDate(item.upcomingExpectedDate);
         detail.insertCell().textContent = item.name;
-        const detailAmount = detail.insertCell(); detailAmount.className = "amount"; detailAmount.textContent = dollars(item.amountCents);
+        appendBudgetAmount(detail, item.amountCents);
         const plan = budget.plans.find((candidate) => candidate.id === item.id);
         appendBudgetPlanActions(detail, plan);
       }
@@ -3454,24 +3889,49 @@ function renderMonthlyRecurring() {
   const categoryBody = document.querySelector("#monthlyRecurringCategoryRows");
   appendAggregateRows(categoryBody, budget.monthlyRecurringByCategory, (item) => `Category: ${item.parentCategoryName ? `${item.parentCategoryName} › ` : ""}${item.categoryName}`);
   const plans = sortMonthlyItems(budget.plans.filter((plan) => plan.frequency === "monthly"));
-  const body = document.querySelector("#monthlyRecurringRows"); body.replaceChildren();
+  renderTemplatePlans("#monthlyRecurringRows", plans, "expense");
+}
+
+function appendBudgetAmount(row, cents) {
+  const cell = row.insertCell();
+  cell.className = "amount";
+  cell.textContent = dollars(cents);
+}
+
+function renderTemplatePlans(selector, plans, kind) {
+  const body = document.querySelector(selector);
+  body.replaceChildren();
   for (const plan of plans) {
     const row = body.insertRow();
     if (!plan.active) row.className = "archivedRow";
     row.insertCell().textContent = friendlyCalendarDate(plan.upcomingExpectedDate);
-    const expense = row.insertCell(); expense.textContent = plan.name + (plan.active ? "" : " (archived)");
+    const name = row.insertCell();
+    name.textContent = plan.name + (plan.active ? "" : " (archived)");
     const details = [plan.accountName, plan.categoryName].filter(Boolean).join(" · ");
-    if (details) { const secondary = document.createElement("div"); secondary.className = "secondaryText"; secondary.textContent = details; expense.append(secondary); }
-    const amount = row.insertCell(); amount.className = "amount"; amount.textContent = dollars(plan.enteredAmountCents);
-    appendBudgetPlanActions(row, plan);
+    if (details) {
+      const secondary = document.createElement("div");
+      secondary.className = "secondaryText";
+      secondary.textContent = details;
+      name.append(secondary);
+    }
+    appendBudgetAmount(row, plan.enteredAmountCents);
+    appendBudgetPlanActions(row, plan, kind);
   }
 }
 
-function appendBudgetPlanActions(row, plan) {
-  const actions = row.insertCell(); actions.className = "rowActions";
-  const create = document.createElement("button"); create.type = "button"; create.className = "positiveAction"; create.textContent = "+ Transaction"; create.disabled = !plan.active; create.addEventListener("click", () => createTransactionFromPlan(plan));
-  const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Edit"; edit.addEventListener("click", () => editSinkingFund(plan));
-  actions.append(create, edit);
+function budgetEntryButton(plan, payment) {
+  return payment
+    ? actionButton("+ Transfer", () => makePlannedPayment(plan), "positiveAction")
+    : actionButton("+ Transaction", () => createTransactionFromPlan(plan), "positiveAction");
+}
+
+function appendBudgetPlanActions(row, plan, kind = "expense") {
+  const editPlan = kind === "payment" ? openPlannedPayment : kind === "income" ? openExpectedIncome : openSinkingFund;
+  const actions = row.insertCell();
+  if (kind === "expense") actions.className = "rowActions";
+  const create = budgetEntryButton(plan, kind === "payment");
+  create.disabled = !plan.active;
+  actions.append(create, actionButton("Edit", () => editPlan(plan)));
 }
 
 async function createTransactionFromPlan(plan) { await newTransaction(plan.templateId); }
@@ -3498,7 +3958,7 @@ function refreshBudgetTemplateDetails(form) {
   const host = form.querySelector("[data-budget-template-editor]");
   const editor = host.firstElementChild;
   const creating = selection === "new";
-  const template = templates.find((item) => item.id === Number(selection));
+  const template = templates.find((item) => String(item.id) === String(selection));
   editor.hidden = !creating && !template;
   editor.disabled = !creating && (!template?.active || !template.budgetEditVersion);
   if (editor.hidden) return;
@@ -3534,26 +3994,24 @@ function budgetPlanTemplatePayload(form) {
   return payload;
 }
 
-function newSinkingFund() {
-  const form = document.querySelector("#sinkingFundForm"); form.reset();
-  document.querySelector("#sinkingFundId").value = ""; document.querySelector("#sinkingFundExpectedDate").value = today;
-  document.querySelector("#sinkingFundDialogTitle").textContent = "New Budget Plan"; document.querySelector("#sinkingFundActiveLabel").hidden = true;
-  document.querySelector("#sinkingFundSubmitButton").textContent = "Create Plan";
-  document.querySelector("#deleteSinkingFundButton").hidden = true;
-  const usedTemplateIds = new Set(budget.plans.filter((plan) => plan.active).map((plan) => plan.templateId));
-  setBudgetTemplateOptions(form, completeExpenseTemplates().filter((template) => !usedTemplateIds.has(template.id)));
-  openDialog(document.querySelector("#sinkingFundDialog"), form);
-}
-
-function editSinkingFund(plan) {
-  const form = document.querySelector("#sinkingFundForm"); form.reset();
-  document.querySelector("#sinkingFundId").value = plan.id; document.querySelector("#sinkingFundFrequency").value = plan.frequency;
-  document.querySelector("#sinkingFundExpectedDate").value = plan.expectedDate;
-  document.querySelector("#sinkingFundActive").checked = Boolean(plan.active); document.querySelector("#sinkingFundActiveLabel").hidden = false;
-  document.querySelector("#deleteSinkingFundButton").hidden = false;
-  document.querySelector("#sinkingFundDialogTitle").textContent = "Edit Budget Plan";
-  document.querySelector("#sinkingFundSubmitButton").textContent = "Save";
-  setBudgetTemplateOptions(form, completeExpenseTemplates(), plan.templateId);
+function openSinkingFund(plan = null) {
+  const form = document.querySelector("#sinkingFundForm");
+  form.reset();
+  document.querySelector("#sinkingFundId").value = plan?.id ?? "";
+  document.querySelector("#sinkingFundExpectedDate").value = plan?.expectedDate ?? today;
+  document.querySelector("#sinkingFundDialogTitle").textContent = plan ? "Edit Budget Plan" : "New Budget Plan";
+  document.querySelector("#sinkingFundSubmitButton").textContent = plan ? "Save" : "Create Plan";
+  document.querySelector("#sinkingFundActiveLabel").hidden = !plan;
+  document.querySelector("#deleteSinkingFundButton").hidden = !plan;
+  let choices = completeBudgetTemplates("expense");
+  if (plan) {
+    document.querySelector("#sinkingFundFrequency").value = plan.frequency;
+    document.querySelector("#sinkingFundActive").checked = Boolean(plan.active);
+  } else {
+    const used = new Set(budget.plans.filter((item) => item.active).map((item) => item.templateId));
+    choices = choices.filter((template) => !used.has(template.id));
+  }
+  setBudgetTemplateOptions(form, choices, plan?.templateId);
   openDialog(document.querySelector("#sinkingFundDialog"), form);
 }
 
@@ -3600,7 +4058,7 @@ function saveSinkingFund(event) {
 }
 
 function removeEditedSinkingFund() {
-  const plan = budget.plans.find((item) => item.id === Number(document.querySelector("#sinkingFundId").value));
+  const plan = budget.plans.find((item) => String(item.id) === String(document.querySelector("#sinkingFundId").value));
   return deleteBudgetItem("/api/sinking-funds", document.querySelector("#sinkingFundDialog"), plan?.id,
     `Permanently delete Budget plan "${plan?.name}"?`);
 }
@@ -3610,9 +4068,9 @@ function renderFlexibleBudgets() {
   for (const item of budget.flexibleBudgets) {
     const row = body.insertRow(); if (!item.active) row.className = "archivedRow";
     row.insertCell().textContent = item.categoryName + (item.active ? "" : " (archived)");
-    const target = row.insertCell(); target.className = "amount"; target.textContent = dollars(item.monthlyTargetCents);
-    const suggestion = row.insertCell(); suggestion.className = "amount"; suggestion.textContent = dollars(item.suggestionCents);
-    const actions = row.insertCell(); const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Edit"; edit.addEventListener("click", () => editFlexibleBudget(item)); actions.append(edit);
+    appendBudgetAmount(row, item.monthlyTargetCents);
+    appendBudgetAmount(row, item.suggestionCents);
+    row.insertCell().append(actionButton("Edit", () => openFlexibleBudget(item)));
   }
 }
 
@@ -3622,22 +4080,20 @@ function flexibleCategoryOptions(currentId = null) {
 }
 
 function updateFlexibleSuggestion() {
-  const category = budget.flexibleCategories.find((item) => item.id === Number(document.querySelector("#flexibleBudgetCategory").value));
+  const category = budget.flexibleCategories.find((item) => String(item.id) === String(document.querySelector("#flexibleBudgetCategory").value));
   document.querySelector("#flexibleBudgetSuggestion").textContent = category ? `Three-month suggestion: ${dollars(category.suggestionCents)}` : "";
 }
 
-function newFlexibleBudget() {
-  const form = document.querySelector("#flexibleBudgetForm"); form.reset(); document.querySelector("#flexibleBudgetId").value = "";
-  document.querySelector("#flexibleBudgetDialogTitle").textContent = "New Category Budget"; document.querySelector("#deleteFlexibleBudgetButton").hidden = true;
-  setOptions(document.querySelector("#flexibleBudgetCategory"), flexibleCategoryOptions(), "Select category"); updateFlexibleSuggestion();
+function openFlexibleBudget(item = null) {
+  const form = document.querySelector("#flexibleBudgetForm");
+  form.reset();
+  document.querySelector("#flexibleBudgetId").value = item?.id ?? "";
+  document.querySelector("#flexibleBudgetDialogTitle").textContent = item ? "Edit Category Budget" : "New Category Budget";
+  document.querySelector("#deleteFlexibleBudgetButton").hidden = !item;
+  setOptions(document.querySelector("#flexibleBudgetCategory"), flexibleCategoryOptions(item?.categoryId), "Select category", item?.categoryId);
+  if (item) document.querySelector("#flexibleBudgetTarget").value = (item.monthlyTargetCents / 100).toFixed(2);
+  updateFlexibleSuggestion();
   openDialog(document.querySelector("#flexibleBudgetDialog"), form);
-}
-
-function editFlexibleBudget(item) {
-  const form = document.querySelector("#flexibleBudgetForm"); form.reset(); document.querySelector("#flexibleBudgetId").value = item.id;
-  document.querySelector("#flexibleBudgetDialogTitle").textContent = "Edit Category Budget"; document.querySelector("#deleteFlexibleBudgetButton").hidden = false;
-  setOptions(document.querySelector("#flexibleBudgetCategory"), flexibleCategoryOptions(item.categoryId), "Select category", item.categoryId);
-  document.querySelector("#flexibleBudgetTarget").value = (item.monthlyTargetCents / 100).toFixed(2); updateFlexibleSuggestion(); openDialog(document.querySelector("#flexibleBudgetDialog"), form);
 }
 
 function saveFlexibleBudget(event) {
@@ -3649,44 +4105,29 @@ function saveFlexibleBudget(event) {
 }
 
 function removeFlexibleBudget() {
-  const item = budget.flexibleBudgets.find((row) => row.id === Number(document.querySelector("#flexibleBudgetId").value));
+  const item = budget.flexibleBudgets.find((row) => String(row.id) === String(document.querySelector("#flexibleBudgetId").value));
   return deleteBudgetItem("/api/flexible-budgets", document.querySelector("#flexibleBudgetDialog"), item?.id,
     `Permanently delete category budget "${item?.categoryName}"?`);
 }
 
-function incomeTemplates() {
-  return templates.filter((template) => template.active && template.description && template.categoryId && template.enteredAmountCents > 0 && (!template.accountId || accounts.some((account) => account.id === template.accountId && account.active)) && categories.some((category) => category.id === template.categoryId && category.active && category.reportingRole === "income" && !category.hasChildren));
-}
-
 function renderExpectedIncome() {
   const sortIncome = prepareBudgetSort("income");
-  const body = document.querySelector("#expectedIncomeRows"); body.replaceChildren();
-  for (const item of sortIncome(budget.expectedIncomePlans)) { const row = body.insertRow(); if (!item.active) row.className = "archivedRow"; row.insertCell().textContent = friendlyCalendarDate(item.upcomingExpectedDate); const income = row.insertCell(); income.textContent = item.name + (item.active ? "" : " (archived)"); const details = [item.accountName, item.categoryName].filter(Boolean).join(" · "); if (details) { const secondary = document.createElement("div"); secondary.className = "secondaryText"; secondary.textContent = details; income.append(secondary); } const amount = row.insertCell(); amount.className = "amount"; amount.textContent = dollars(item.enteredAmountCents); const actions = row.insertCell(); const create = document.createElement("button"); create.type = "button"; create.className = "positiveAction"; create.textContent = "+ Transaction"; create.disabled = !item.active; create.addEventListener("click", () => createTransactionFromPlan(item)); const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Edit"; edit.addEventListener("click", () => editExpectedIncome(item)); actions.append(create, edit); }
+  renderTemplatePlans("#expectedIncomeRows", sortIncome(budget.expectedIncomePlans), "income");
 }
 
-function newExpectedIncome() {
+function openExpectedIncome(item = null) {
   const form = document.querySelector("#expectedIncomeForm");
   form.reset();
-  document.querySelector("#expectedIncomeId").value = "";
-  document.querySelector("#expectedIncomeDate").value = today;
-  document.querySelector("#expectedIncomeDialogTitle").textContent = "New Expected Monthly Income";
-  document.querySelector("#expectedIncomeActiveLabel").hidden = true;
-  document.querySelector("#deleteExpectedIncomeButton").hidden = true;
-  setBudgetTemplateOptions(form, incomeTemplates());
+  document.querySelector("#expectedIncomeId").value = item?.id ?? "";
+  document.querySelector("#expectedIncomeDate").value = item?.expectedDate ?? today;
+  document.querySelector("#expectedIncomeDialogTitle").textContent = item ? "Edit Expected Income" : "New Expected Monthly Income";
+  if (item) document.querySelector("#expectedIncomeActive").checked = Boolean(item.active);
+  document.querySelector("#expectedIncomeActiveLabel").hidden = !item;
+  document.querySelector("#deleteExpectedIncomeButton").hidden = !item;
+  setBudgetTemplateOptions(form, completeBudgetTemplates("income"), item?.templateId);
   openDialog(document.querySelector("#expectedIncomeDialog"), form);
 }
-function editExpectedIncome(item) {
-  const form = document.querySelector("#expectedIncomeForm");
-  form.reset();
-  document.querySelector("#expectedIncomeId").value = item.id;
-  document.querySelector("#expectedIncomeDate").value = item.expectedDate;
-  document.querySelector("#expectedIncomeActive").checked = Boolean(item.active);
-  document.querySelector("#expectedIncomeActiveLabel").hidden = false;
-  document.querySelector("#deleteExpectedIncomeButton").hidden = false;
-  document.querySelector("#expectedIncomeDialogTitle").textContent = "Edit Expected Income";
-  setBudgetTemplateOptions(form, incomeTemplates(), item.templateId);
-  openDialog(document.querySelector("#expectedIncomeDialog"), form);
-}
+
 function saveExpectedIncome(event) {
   const id = document.querySelector("#expectedIncomeId").value;
   return saveBudgetItem(event, "/api/expected-income-plans", document.querySelector("#expectedIncomeDialog"), id, {
@@ -3697,43 +4138,48 @@ function saveExpectedIncome(event) {
 }
 
 function removeExpectedIncome() {
-  const item = budget.expectedIncomePlans.find((row) => row.id === Number(document.querySelector("#expectedIncomeId").value));
+  const item = budget.expectedIncomePlans.find((row) => String(row.id) === String(document.querySelector("#expectedIncomeId").value));
   return deleteBudgetItem("/api/expected-income-plans", document.querySelector("#expectedIncomeDialog"), item?.id,
     `Permanently delete expected income "${item?.name}"?`);
 }
 
 function renderPlannedPayments() {
   const sortPayments = prepareBudgetSort("payment");
-  const body = document.querySelector("#plannedPaymentRows"); body.replaceChildren();
-  for (const item of sortPayments(budget.plannedCreditPayments)) { const row = body.insertRow(); if (!item.active) row.className = "archivedRow"; row.insertCell().textContent = friendlyCalendarDate(item.upcomingExpectedDate); const payment = row.insertCell(); payment.textContent = item.description; const account = document.createElement("div"); account.className = "secondaryText"; account.textContent = item.accountName + (item.active ? "" : " (archived)"); payment.append(account); const amount = row.insertCell(); amount.className = "amount"; amount.textContent = dollars(item.amountCents); const actions = row.insertCell(); const make = document.createElement("button"); make.type = "button"; make.className = "positiveAction"; make.textContent = "+ Transfer"; make.disabled = !item.active; make.addEventListener("click", () => makePlannedPayment(item)); const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Edit"; edit.addEventListener("click", () => editPlannedPayment(item)); actions.append(make, edit); }
+  const body = document.querySelector("#plannedPaymentRows");
+  body.replaceChildren();
+  for (const item of sortPayments(budget.plannedCreditPayments)) {
+    const row = body.insertRow();
+    if (!item.active) row.className = "archivedRow";
+    row.insertCell().textContent = friendlyCalendarDate(item.upcomingExpectedDate);
+    const payment = row.insertCell();
+    payment.textContent = item.description;
+    const account = document.createElement("div");
+    account.className = "secondaryText";
+    account.textContent = item.accountName + (item.active ? "" : " (archived)");
+    payment.append(account);
+    appendBudgetAmount(row, item.amountCents);
+    appendBudgetPlanActions(row, item, "payment");
+  }
 }
 
 function creditPaymentAccounts() { return accounts.filter((account) => account.active && account.accountClass === "credit" && ["Credit Card", "Personal Loan"].includes(account.accountSubtype)); }
-function newPlannedPayment() {
+function openPlannedPayment(item = null) {
   const form = document.querySelector("#plannedPaymentForm");
   form.reset();
-  document.querySelector("#plannedPaymentId").value = "";
-  document.querySelector("#plannedPaymentDate").value = today;
-  document.querySelector("#plannedPaymentDialogTitle").textContent = "New Planned Monthly Debt Payment";
-  document.querySelector("#plannedPaymentActiveLabel").hidden = true;
-  document.querySelector("#deletePlannedPaymentButton").hidden = true;
-  setAccountOptions(document.querySelector("#plannedPaymentAccount"), creditPaymentAccounts(), "Select account");
+  document.querySelector("#plannedPaymentId").value = item?.id ?? "";
+  document.querySelector("#plannedPaymentDate").value = item?.expectedDate ?? today;
+  document.querySelector("#plannedPaymentDialogTitle").textContent = item ? "Edit Planned Monthly Debt Payment" : "New Planned Monthly Debt Payment";
+  setAccountOptions(document.querySelector("#plannedPaymentAccount"), creditPaymentAccounts(), "Select account", item?.accountId);
+  if (item) {
+    document.querySelector("#plannedPaymentDescription").value = item.description;
+    document.querySelector("#plannedPaymentAmount").value = (item.amountCents / 100).toFixed(2);
+    document.querySelector("#plannedPaymentActive").checked = Boolean(item.active);
+  }
+  document.querySelector("#plannedPaymentActiveLabel").hidden = !item;
+  document.querySelector("#deletePlannedPaymentButton").hidden = !item;
   openDialog(document.querySelector("#plannedPaymentDialog"), form);
 }
-function editPlannedPayment(item) {
-  const form = document.querySelector("#plannedPaymentForm");
-  form.reset();
-  document.querySelector("#plannedPaymentId").value = item.id;
-  document.querySelector("#plannedPaymentDate").value = item.expectedDate;
-  setAccountOptions(document.querySelector("#plannedPaymentAccount"), creditPaymentAccounts(), "Select account", item.accountId);
-  document.querySelector("#plannedPaymentDescription").value = item.description;
-  document.querySelector("#plannedPaymentAmount").value = (item.amountCents / 100).toFixed(2);
-  document.querySelector("#plannedPaymentActive").checked = Boolean(item.active);
-  document.querySelector("#plannedPaymentActiveLabel").hidden = false;
-  document.querySelector("#deletePlannedPaymentButton").hidden = false;
-  document.querySelector("#plannedPaymentDialogTitle").textContent = "Edit Planned Monthly Debt Payment";
-  openDialog(document.querySelector("#plannedPaymentDialog"), form);
-}
+
 function savePlannedPayment(event) {
   const id = document.querySelector("#plannedPaymentId").value;
   return saveBudgetItem(event, "/api/planned-credit-payments", document.querySelector("#plannedPaymentDialog"), id, {
@@ -3746,7 +4192,7 @@ function savePlannedPayment(event) {
 }
 
 function removePlannedPayment() {
-  const item = budget.plannedCreditPayments.find((row) => row.id === Number(document.querySelector("#plannedPaymentId").value));
+  const item = budget.plannedCreditPayments.find((row) => String(row.id) === String(document.querySelector("#plannedPaymentId").value));
   return deleteBudgetItem("/api/planned-credit-payments", document.querySelector("#plannedPaymentDialog"), item?.id,
     `Permanently delete planned payment "${item?.description}"?`);
 }
@@ -3898,11 +4344,8 @@ function renderDeviceClient(cell, device, currentLabel) {
 }
 
 function appendDeviceLabelButton(cell, device, section) {
-  const edit = document.createElement("button");
-  edit.type = "button";
+  const edit = actionButton("Edit Label", () => openDeviceLabelDialog(device, section));
   edit.dataset.viewControl = "true";
-  edit.textContent = "Edit Label";
-  edit.addEventListener("click", () => openDeviceLabelDialog(device, section));
   cell.append(" ", edit);
 }
 
@@ -3928,9 +4371,8 @@ async function loadAccountSessions() {
       row.insertCell().textContent = session.lastIp || "Unknown";
       row.insertCell().textContent = accountSessionTime(session.signedInAt);
       row.insertCell().textContent = accountSessionTime(session.lastActiveAt);
-      const button = document.createElement("button");
-      button.type = "button"; button.dataset.viewControl = "true"; button.textContent = "Log out"; button.className = "destructiveButton";
-      button.addEventListener("click", () => logoutAccountSessions({id: session.id}, button, session));
+      const button = actionButton("Log out", () => logoutAccountSessions({id: session.id}, button, session), "destructiveButton");
+      button.dataset.viewControl = "true";
       const actions = row.insertCell();
       actions.append(button);
       appendDeviceLabelButton(actions, session, "sessions");
@@ -3978,9 +4420,8 @@ async function loadAccountNotifications(background = false) {
       renderDeviceClient(row.insertCell(), enrollment, "This device");
       row.insertCell().textContent = enrollment.ledgerName;
       row.insertCell().textContent = {"signed-in": "Signed in", "no-active-session": "No active session"}[enrollment.sessionStatus] || "Unknown";
-      const button = document.createElement("button");
-      button.type = "button"; button.dataset.viewControl = "true"; button.textContent = "Disable notifications"; button.className = "destructiveButton";
-      button.addEventListener("click", () => disableAccountNotifications({id: enrollment.id}, button, enrollment));
+      const button = actionButton("Disable notifications", () => disableAccountNotifications({id: enrollment.id}, button, enrollment), "destructiveButton");
+      button.dataset.viewControl = "true";
       const actions = row.insertCell();
       actions.append(button);
       appendDeviceLabelButton(actions, enrollment, "notifications");
@@ -4121,17 +4562,20 @@ function useSettingsFragmentNavigation(event) {
   showSettingsSection();
 }
 
-async function start() {
-  await OfflineFinance.ready;
-  browserSession = await api("/api/session");
+function bindOverlayEvents() {
   const repositionOverlays = (event) => {
     repositionOpenDescriptionList(event);
     repositionTransactionActions(event);
+    positionMoneyKeyboardToolbar(event.type === "resize");
   };
   window.addEventListener("scroll", repositionOverlays, true);
   window.addEventListener("resize", repositionOverlays);
+  window.addEventListener("pointerup", (event) => finishDescriptionPress?.(event));
+  window.addEventListener("pointercancel", (event) => finishDescriptionPress?.(event));
   window.visualViewport?.addEventListener("scroll", repositionOverlays);
   window.visualViewport?.addEventListener("resize", repositionOverlays);
+  document.addEventListener("focusin", () => positionMoneyKeyboardToolbar());
+  document.addEventListener("focusout", () => requestAnimationFrame(() => positionMoneyKeyboardToolbar()));
   const dismissTransactionActions = (event) => {
     const actions = openTransactionActions;
     if (actions && !actions.button.contains(event.target) && !actions.panel.contains(event.target)) closeTransactionActions();
@@ -4146,6 +4590,26 @@ async function start() {
   for (const input of document.querySelectorAll("[data-description-type-ahead]")) {
     attachDescriptionTypeAhead(input);
   }
+}
+
+function bindDialogEvents() {
+  for (const dialog of document.querySelectorAll("dialog")) {
+    const form = dialog.querySelector("form");
+    const isSaving = () => form?.pendingBusy || form?.writeBusy;
+    for (const button of dialog.querySelectorAll("[data-close]")) {
+      button.addEventListener("click", () => { if (!isSaving()) dialog.close(); });
+    }
+    dialog.addEventListener("cancel", (event) => { if (isSaving()) event.preventDefault(); });
+    let pointerStartedOnBackdrop = false;
+    dialog.addEventListener("pointerdown", (event) => { pointerStartedOnBackdrop = event.target === dialog; });
+    dialog.addEventListener("pointerup", (event) => { if (pointerStartedOnBackdrop && event.target === dialog && !isSaving()) dialog.close(); pointerStartedOnBackdrop = false; });
+  }
+}
+
+async function start() {
+  await OfflineFinance.ready;
+  browserSession = await api("/api/session");
+  bindOverlayEvents();
   await reconcileNotificationPermission();
   try {
     const {snapshots} = await OfflineFinance.available(browserSession.userId);
@@ -4164,17 +4628,7 @@ async function start() {
   const path = currentPath;
   document.querySelector(path === "/pending" ? "#pendingPage" : path === "/transactions" ? "#transactionsPage" : path === "/settings" ? "#settingsPage" : path === "/budget" ? "#budgetPage" : path === "/simulator" ? "#simulatorPage" : "#dashboardPage").hidden = false;
   for (const link of document.querySelectorAll("header a")) if (link.getAttribute("href") === path) link.setAttribute("aria-current", "page");
-  for (const dialog of document.querySelectorAll("dialog")) {
-    const form = dialog.querySelector("form");
-    const isSaving = () => form?.pendingBusy || form?.writeBusy;
-    for (const button of dialog.querySelectorAll("[data-close]")) {
-      button.addEventListener("click", () => { if (!isSaving()) dialog.close(); });
-    }
-    dialog.addEventListener("cancel", (event) => { if (isSaving()) event.preventDefault(); });
-    let pointerStartedOnBackdrop = false;
-    dialog.addEventListener("pointerdown", (event) => { pointerStartedOnBackdrop = event.target === dialog; });
-    dialog.addEventListener("pointerup", (event) => { if (pointerStartedOnBackdrop && event.target === dialog && !isSaving()) dialog.close(); pointerStartedOnBackdrop = false; });
-  }
+  bindDialogEvents();
   await showCachedDashboardBalances();
   await initializeLedgerNavigation();
   await loadRecipientInvitations();
@@ -4229,6 +4683,20 @@ async function start() {
 }
 
 document.querySelector("#newTransactionButton").addEventListener("click", () => newTransaction()); document.querySelector("#newTransferButton").addEventListener("click", newTransfer); document.querySelector("#transactionForm").addEventListener("submit", saveTransaction); document.querySelector("#transferForm").addEventListener("submit", saveTransfer);
+for (const form of [document.querySelector("#transactionForm"), document.querySelector("#transferForm")]) {
+  form.addEventListener("change", (event) => {
+    if (event.target.matches("select[id$='Goal']")) event.target.goalChoiceExplicit = event.target.value !== "automatic";
+    queueMicrotask(() => {
+      refreshEntryGoalChoices(form);
+      if (form.id === "transactionForm") updateEntryGoalDirection(form);
+    });
+  });
+}
+document.querySelector("#transactionAmount").addEventListener("input", (event) => {
+  const form = event.currentTarget.form;
+  clearTimeout(form.postingAmountTimer);
+  form.postingAmountTimer = setTimeout(() => updateEntryGoalDirection(form), 160);
+});
 document.querySelector("#sendToSimulatorForm").addEventListener("submit", sendToSimulator);
 document.querySelector("#transactionDate").addEventListener("change", () => { if (!document.querySelector("#transactionId").value) refreshTemplateSuggestions(); });
 document.querySelector("#showAllTemplates").addEventListener("change", () => refreshTemplateSuggestions());
@@ -4266,6 +4734,12 @@ document.querySelector("#changeReimbursementCategoryButton").addEventListener("c
 document.querySelector("#reimbursementCategoryForm").addEventListener("submit", saveReimbursementCategory);
 document.querySelector("#newSavingsGoalButton").addEventListener("click", () => openSavingsGoal());
 document.querySelector("#hideCompletedGoals").addEventListener("change", renderSavingsGoals);
+for (const button of document.querySelectorAll("[data-savings-sort]")) button.addEventListener("click", () => {
+  const [group, key] = button.dataset.savingsSort.split(":");
+  const sort = savingsSort[group];
+  savingsSort[group] = {key, direction: sort.key === key ? -sort.direction : 1};
+  renderSavingsGoals();
+});
 document.querySelector("#savingsGoalForm").addEventListener("submit", saveSavingsGoal);
 document.querySelector("#savingsGoalBasis").addEventListener("change", previewSavingsTarget);
 const savingsGoalBudgetGroupBy = document.querySelector("#savingsGoalBudgetGroupBy");
@@ -4290,18 +4764,18 @@ for (const button of document.querySelectorAll("[data-savings-fill-input]")) {
 document.querySelector("#savingsGoalAllocationForm").addEventListener("submit", saveSavingsAllocation);
 document.querySelector("#allocationAlready").addEventListener("input", previewSavingsAllocation);
 document.querySelector("#allocationChange").addEventListener("input", previewSavingsAllocation);
-document.querySelector("#newSinkingFundButton").addEventListener("click", newSinkingFund);
+document.querySelector("#newSinkingFundButton").addEventListener("click", () => openSinkingFund());
 document.querySelector("#monthlyRecurringGroupBy").addEventListener("change", renderMonthlyRecurring);
 document.querySelector("#sinkingFundForm").addEventListener("submit", saveSinkingFund);
 document.querySelector("#deleteSinkingFundButton").addEventListener("click", removeEditedSinkingFund);
-document.querySelector("#newFlexibleBudgetButton").addEventListener("click", newFlexibleBudget);
+document.querySelector("#newFlexibleBudgetButton").addEventListener("click", () => openFlexibleBudget());
 document.querySelector("#flexibleBudgetCategory").addEventListener("change", updateFlexibleSuggestion);
 document.querySelector("#flexibleBudgetForm").addEventListener("submit", saveFlexibleBudget);
 document.querySelector("#deleteFlexibleBudgetButton").addEventListener("click", removeFlexibleBudget);
-document.querySelector("#newExpectedIncomeButton").addEventListener("click", newExpectedIncome);
+document.querySelector("#newExpectedIncomeButton").addEventListener("click", () => openExpectedIncome());
 document.querySelector("#expectedIncomeForm").addEventListener("submit", saveExpectedIncome);
 document.querySelector("#deleteExpectedIncomeButton").addEventListener("click", removeExpectedIncome);
-document.querySelector("#newPlannedPaymentButton").addEventListener("click", newPlannedPayment);
+document.querySelector("#newPlannedPaymentButton").addEventListener("click", () => openPlannedPayment());
 document.querySelector("#plannedPaymentForm").addEventListener("submit", savePlannedPayment);
 document.querySelector("#deletePlannedPaymentButton").addEventListener("click", removePlannedPayment);
 document.querySelector("#budgetSettingsForm").addEventListener("submit", saveBudgetSettings);
@@ -4387,7 +4861,11 @@ function renderAuditorWorksheet() {
     const row = body.insertRow();
     const accountName = (id) => accounts.find((account) => account.id === id)?.name || "—";
     const accountNames = savedRow.fromAccountId && savedRow.toAccountId ? `${accountName(savedRow.fromAccountId)} → ${accountName(savedRow.toAccountId)}` : accountName(savedRow.fromAccountId || savedRow.toAccountId);
-    for (const value of [savedRow.rowType + (savedRow.executed ? " (Executed)" : ""), "—", accountNames, savedRow.label || "—", dollars(savedRow.effectiveAmountCents ?? savedRow.amountCents ?? 0), "—"]) row.insertCell().textContent = value;
+    const goalAllocation = savedRow.rowType === "goalAllocation";
+    const type = goalAllocation ? "Goal Allocation" : savedRow.rowType;
+    for (const value of [type + (savedRow.executed ? " (Executed)" : ""), "—",
+      goalAllocation ? savedRow.goalAccountName || "Goal unavailable" : accountNames,
+      savedRow.label || "—", dollars(savedRow.effectiveAmountCents ?? savedRow.amountCents ?? 0), "—"]) row.insertCell().textContent = value;
   }
 }
 
@@ -4402,15 +4880,13 @@ async function loadIntegrationSecrets() {
     const value = row.insertCell(); value.textContent = "••••••••"; value.className = "integrationSecretValue";
     row.insertCell().textContent = secret.status;
     const actions = row.insertCell();
-    const reveal = document.createElement("button"); reveal.type = "button"; reveal.textContent = "Reveal";
-    reveal.addEventListener("click", async () => {
+    const reveal = actionButton("Reveal", async () => {
       try {
         if (reveal.textContent === "Hide") { value.textContent = "••••••••"; reveal.textContent = "Reveal"; }
         else { value.textContent = (await api(`/api/integration-secrets/${secret.id}/reveal`, {method: "POST"})).secret; reveal.textContent = "Hide"; }
       } catch (error) { document.querySelector("#integrationSecretStatus").textContent = error.message; }
     });
-    const copy = document.createElement("button"); copy.type = "button"; copy.textContent = "Copy";
-    copy.addEventListener("click", async () => {
+    const copy = actionButton("Copy", async () => {
       try {
         const result = await api(`/api/integration-secrets/${secret.id}/reveal`, {method: "POST"});
         if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(result.secret);
@@ -4423,8 +4899,7 @@ async function loadIntegrationSecrets() {
         document.querySelector("#integrationSecretStatus").textContent = "Secret copied.";
       } catch (error) { document.querySelector("#integrationSecretStatus").textContent = error.message; }
     });
-    const editLabel = document.createElement("button"); editLabel.type = "button"; editLabel.textContent = "Edit Label";
-    editLabel.addEventListener("click", async () => {
+    const editLabel = actionButton("Edit Label", async () => {
       const label = window.prompt("Integration label:", secret.label);
       if (label === null) return;
       try {
@@ -4435,8 +4910,7 @@ async function loadIntegrationSecrets() {
     });
     actions.append(editLabel, " ", reveal, " ", copy);
     if (!secret.revoked) {
-      const toggle = document.createElement("button"); toggle.type = "button"; toggle.textContent = secret.active ? "Disable" : "Enable";
-      toggle.addEventListener("click", async () => {
+      const toggle = actionButton(secret.active ? "Disable" : "Enable", async () => {
         toggle.disabled = true;
         try {
           await api(`/api/integration-secrets/${secret.id}/state`, {method: "POST", body: JSON.stringify({enabled: !secret.active})});
@@ -4444,8 +4918,7 @@ async function loadIntegrationSecrets() {
         } catch (error) { document.querySelector("#integrationSecretStatus").textContent = error.message; toggle.disabled = false; }
       });
       actions.append(" ", toggle);
-      const revoke = document.createElement("button"); revoke.type = "button"; revoke.textContent = "Revoke";
-      revoke.addEventListener("click", async () => {
+      const revoke = actionButton("Revoke", async () => {
         if (!confirm(`Revoke "${secret.label}"? Existing proposals remain reviewable.`)) return;
         try { await api(`/api/integration-secrets/${secret.id}`, {method: "DELETE"}); await loadIntegrationSecrets(); }
         catch (error) { document.querySelector("#integrationSecretStatus").textContent = error.message; }
@@ -4468,12 +4941,15 @@ async function refreshPendingCount() {
       reviewButton.disabled = result.count === 0;
     }
     const storageKey = `npfPending:${browserSession.userId}:${ledgerId}`;
-    if (pendingLatestId === null) {
-      try { const saved = sessionStorage.getItem(storageKey); if (saved !== null) pendingLatestId = Number(saved); } catch {}
+    if (knownPendingIds === null) {
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(storageKey));
+        if (Array.isArray(saved)) knownPendingIds = new Set(saved);
+      } catch {}
     }
-    const hasNew = pendingLatestId !== null && result.ids.some((id) => id > pendingLatestId);
-    pendingLatestId = Math.max(pendingLatestId || 0, result.latestId);
-    try { sessionStorage.setItem(storageKey, String(pendingLatestId)); } catch {}
+    const hasNew = knownPendingIds !== null && result.ids.some((id) => !knownPendingIds.has(id));
+    knownPendingIds = new Set(result.ids);
+    try { sessionStorage.setItem(storageKey, JSON.stringify(result.ids)); } catch {}
     if (hasNew) {
       pendingToastVisible = true;
       sendNotification(currentPath === "/pending" ? "New Pending items received. Refresh to view." : "New Pending items received.", {color: "yellow", pending: true});
@@ -4511,6 +4987,9 @@ async function checkVisiblePage(returned = false) {
   }
   await checkOwnershipTransfers();
   try { await refreshPendingCount(); } catch { /* Keep the last confirmed count until the next check. */ }
+  if (currentPath === "/budget" && browserSession?.ledgerId && !budgetBackgroundRequest) {
+    budgetBackgroundRequest = loadBudget({background: true}).catch(() => {}).finally(() => { budgetBackgroundRequest = null; });
+  }
   if (currentPath === "/") {
     try {
       const calendar = await api("/api/calendar", {background: true});
@@ -4545,18 +5024,25 @@ document.querySelector("#pendingNotificationAction").addEventListener("click", a
   catch (error) { sendNotification(error.message, {pending: true, color: "yellow"}); }
 });
 
+let pendingGoalCatalogue = [];
+let pendingGoalPreviewId = 0;
+
 function pendingDraft(row) {
+  if (row.dataset.kind === "goal") {
+    return {id: row.dataset.id, goalId: row.querySelector("[data-pending-field=goalId]").value || null,
+      amount: row.querySelector("[data-pending-field=amount]").value};
+  }
   const fields = row.dataset.kind === "transfer" ? ["date", "fromAccountId", "toAccountId", "description", "amount"] : ["date", "accountId", "description", "categoryId", "amount"];
-  const draft = {id: Number(row.dataset.id)};
+  const draft = {id: row.dataset.id};
   for (const name of fields) {
     const value = row.querySelector(`[data-pending-field="${name}"]`).value;
-    draft[name] = name.endsWith("Id") ? Number(value) || null : value;
+    draft[name] = name.endsWith("Id") ? value || null : value;
   }
   return draft;
 }
 
 function pendingReviewElements() {
-  return [...document.querySelectorAll("#pendingRows tr, #pendingTransferRows tr")];
+  return [...document.querySelectorAll("#pendingRows tr, #pendingTransferRows tr, #pendingGoalRows tr")];
 }
 
 function updatePendingTableSelection(table) {
@@ -4569,13 +5055,13 @@ function updatePendingTableSelection(table) {
 }
 
 async function refreshPendingSummary() {
-  await Promise.all([refreshPendingSummaryGroup(false), refreshPendingSummaryGroup(true)]);
+  await Promise.all([refreshPendingSummaryGroup(false), refreshPendingSummaryGroup(true), refreshPendingGoalProjection()]);
 }
 
 async function refreshPendingSummaryGroup(selectedOnly) {
   const state = pendingSummaryState[selectedOnly ? "selected" : "all"];
   const rows = pendingReviewElements()
-    .filter((row) => !selectedOnly || row.querySelector("[data-pending-selected]").checked)
+    .filter((row) => row.dataset.kind !== "goal" && (!selectedOnly || row.querySelector("[data-pending-selected]").checked))
     .map((row) => ({kind: row.dataset.kind, amount: row.querySelector("[data-pending-field=amount]").value}));
   const signature = JSON.stringify(rows);
   if (signature === state.signature) return;
@@ -4606,7 +5092,7 @@ async function refreshPendingSummaryGroup(selectedOnly) {
 function updatePendingRowActions(row) {
   const dirty = JSON.stringify(pendingDraft(row)) !== JSON.stringify(row.savedDraft);
   row.classList.toggle("unsavedRow", dirty);
-  row.querySelector("[data-pending-save]").hidden = !dirty;
+  row.querySelector("[data-pending-save]").hidden = !dirty && !row.goalStale;
   row.querySelector("[data-pending-cancel]").hidden = !dirty;
   const defaultButton = row.querySelector("[data-pending-default-description]");
   if (defaultButton) {
@@ -4621,7 +5107,7 @@ function updatePendingRowActions(row) {
 function showPendingRowError(row, error, focus = false) {
   const status = row.querySelector("[data-pending-status]");
   status.textContent = error.message;
-  status.hidden = false;
+  status.hidden = row.dataset.kind === "goal";
   const control = error.field ? row.querySelector(`[data-pending-field="${error.field}"]`) : null;
   markInvalidField(control, status);
   if (focus) (control || row.querySelector("[data-pending-selected]"))?.focus();
@@ -4647,6 +5133,19 @@ async function savePendingRow(row) {
     });
     amount.value = formatted.inputValue;
     const draft = pendingDraft(row);
+    if (row.dataset.kind === "goal") {
+      const goal = pendingGoalCatalogue.find((entry) => entry.id === draft.goalId);
+      const result = await api(`/api/pending/${draft.id}`, {method: "PATCH", body: JSON.stringify({
+        goalId: draft.goalId, goalRevision: goal?.revision, amount: draft.amount, reviewVersion: row.reviewVersion
+      })});
+      row.reviewVersion = result.reviewVersion;
+      row.savedDraft = draft;
+      row.savedGoalRevision = goal.revision;
+      row.goalStale = false;
+      await refreshPendingGoalProjection();
+      sendNotification("Row saved. Item remains Pending.");
+      return;
+    }
     await previewPendingRow(row);
     if (!row.previewValid || row.previewSignature !== JSON.stringify(draft)) {
       if (row.previewError) row.querySelector(`[data-pending-field="${row.previewError.field}"]`)?.scrollIntoView({block: "nearest"});
@@ -4662,6 +5161,10 @@ async function savePendingRow(row) {
     row.previewError = error;
     showPendingRowError(row, error);
     if (error.code === "pendingStale") showPendingRefresh();
+    if (row.dataset.kind === "goal") {
+      showFormError(document.querySelector("#pendingForm"), error, false);
+      refreshPendingGoalProjection();
+    }
   } finally {
     row.saving = false;
     controls.forEach((control) => { control.disabled = false; });
@@ -4671,7 +5174,7 @@ async function savePendingRow(row) {
 }
 
 function pendingTransferDefaultDescription(row) {
-  const destination = accounts.find((account) => account.id === Number(row.querySelector("[data-pending-field=toAccountId]").value));
+  const destination = accounts.find((account) => String(account.id) === String(row.querySelector("[data-pending-field=toAccountId]").value));
   return destination?.defaultTransferDescription ?? null;
 }
 
@@ -4687,12 +5190,17 @@ function usePendingTransferDescription(row) {
 function cancelPendingRowChanges(row) {
   if (row.saving) return;
   for (const control of row.querySelectorAll("[data-pending-field]")) control.value = row.savedDraft[control.dataset.pendingField];
+  if (row.dataset.kind === "goal") {
+    setPendingGoalOptions(row.querySelector("[data-pending-field=goalId]"), row.savedDraft.goalId);
+    showPendingGoalCurrent(row, pendingGoalCatalogue.find((goal) => goal.id === row.savedDraft.goalId));
+  }
   updatePendingRowActions(row);
   previewPendingRow(row);
 }
 
 async function previewPendingRow(row, refreshSummary = true) {
   if (refreshSummary) refreshPendingSummary();
+  if (row.dataset.kind === "goal") return;
   const requestId = (row.previewRequestId || 0) + 1;
   row.previewRequestId = requestId;
   row.reviewedRole = null; row.previewValid = false; row.previewSignature = null;
@@ -4719,7 +5227,125 @@ async function previewPendingRow(row, refreshSummary = true) {
   }
 }
 
+function setPendingGoalOptions(control, selectedId) {
+  control.replaceChildren();
+  const accounts = new Map();
+  for (const goal of pendingGoalCatalogue) {
+    if (!accounts.has(goal.accountId)) {
+      const group = document.createElement("optgroup");
+      group.label = goal.accountName;
+      control.append(group);
+      accounts.set(goal.accountId, group);
+    }
+    option(accounts.get(goal.accountId), goal.id, goal.name);
+  }
+  if (!pendingGoalCatalogue.some((goal) => String(goal.id) === String(selectedId))) {
+    option(control, selectedId ?? "", "Unavailable");
+  }
+  control.value = selectedId ?? "";
+}
+
+function showPendingGoalCurrent(row, goal) {
+  const cell = row.cells[3];
+  cell.replaceChildren();
+  if (!goal) { cell.textContent = "Unavailable"; return; }
+  const saved = actionButton(dollars(goal.savedCents), () => row.querySelector("[data-pending-field=amount]").focus(), "pendingGoalSaved");
+  cell.append(saved, ` of ${savingsGoalMoney(goal.targetCents)}`);
+  const progress = savingsGoalProgressElement(goal);
+  if (progress) cell.append(progress);
+}
+
+function renderPendingGoalFields(row, proposal) {
+  const select = document.createElement("select");
+  select.dataset.pendingField = "goalId";
+  select.setAttribute("aria-label", `Savings Fund for proposal ${proposal.id}`);
+  setPendingGoalOptions(select, proposal.goalId);
+  row.insertCell().append(select);
+  row.insertCell();
+  const amount = document.createElement("input");
+  amount.type = "text"; amount.inputMode = "decimal"; amount.dataset.money = "true";
+  amount.dataset.pendingField = "amount"; amount.value = proposal.amount;
+  amount.setAttribute("aria-label", `Proposed amount for proposal ${proposal.id}`);
+  row.insertCell().append(amount);
+  row.insertCell().className = "pendingGoalUnassigned";
+  row.savedGoalRevision = proposal.goalRevision;
+  showPendingGoalCurrent(row, pendingGoalCatalogue.find((goal) => goal.id === proposal.goalId));
+  select.addEventListener("change", () => {
+    showPendingGoalCurrent(row, pendingGoalCatalogue.find((goal) => String(goal.id) === String(select.value)));
+    updatePendingRowActions(row);
+    refreshPendingGoalProjection();
+  });
+  const amountChanged = () => {
+    updatePendingRowActions(row);
+    refreshPendingGoalProjection();
+  };
+  amount.addEventListener("input", amountChanged);
+  amount.addEventListener("change", amountChanged);
+  amount.addEventListener("keydown", (event) => {
+    if (!event.defaultPrevented && !event.isComposing && event.key === "Enter" && !row.querySelector("[data-pending-save]").hidden) {
+      event.preventDefault();
+      if (!event.repeat) savePendingRow(row);
+    }
+  });
+}
+
+async function refreshPendingGoalProjection() {
+  const requestId = ++pendingGoalPreviewId;
+  const goalRows = [...document.querySelectorAll("#pendingGoalRows tr")];
+  if (!goalRows.length) return;
+  const rows = pendingReviewElements().map((row) => ({...pendingDraft(row),
+    kind: row.dataset.kind, selected: row.querySelector("[data-pending-selected]").checked}));
+  try {
+    const projection = await api("/api/pending/goals-preview", {method: "POST", readOnly: true, body: JSON.stringify({rows})});
+    if (requestId !== pendingGoalPreviewId || !goalRows[0]?.isConnected) return;
+    const goals = projection.savingsGoals.goals;
+    const catalogueChanged = JSON.stringify(goals) !== JSON.stringify(pendingGoalCatalogue);
+    pendingGoalCatalogue = goals;
+    for (const row of goalRows) {
+      const select = row.querySelector("[data-pending-field=goalId]");
+      const goal = goals.find((entry) => String(entry.id) === String(select.value));
+      const savedGoal = goals.find((entry) => entry.id === row.savedDraft.goalId);
+      row.goalStale = savedGoal?.revision !== row.savedGoalRevision;
+      if (catalogueChanged) setPendingGoalOptions(select, select.value);
+      const amount = row.querySelector("[data-pending-field=amount]");
+      const invalid = Boolean(projection.invalid[row.dataset.id]);
+      amount.setAttribute("aria-invalid", String(invalid));
+      const unassigned = goal ? projection.unassigned[goal.accountId] : null;
+      row.cells[5].textContent = unassigned == null ? "Unavailable" : dollars(unassigned);
+      row.cells[5].classList.toggle("negativeAmount", unassigned < 0);
+      row.classList.toggle("pendingGoalOverallocated", unassigned < 0);
+      if (catalogueChanged || !row.cells[3].hasChildNodes()) showPendingGoalCurrent(row, goal);
+      updatePendingRowActions(row);
+    }
+  } catch {
+    if (requestId !== pendingGoalPreviewId) return;
+    for (const row of goalRows) {
+      row.cells[5].textContent = "Unavailable";
+      row.cells[5].classList.remove("negativeAmount");
+      row.classList.remove("pendingGoalOverallocated");
+    }
+  }
+}
+
+function appendPendingActions(row, proposal) {
+  const actions = row.insertCell();
+  const save = actionButton("Save Row", () => savePendingRow(row));
+  save.dataset.pendingSave = "true";
+  const cancel = actionButton("Cancel Changes", () => cancelPendingRowChanges(row));
+  cancel.dataset.pendingCancel = "true";
+  save.hidden = cancel.hidden = true;
+  const saveActions = document.createElement("span"); saveActions.className = "pendingSaveActions";
+  saveActions.append(save, cancel); actions.append(saveActions, " ");
+  if (proposal.kind === "transfer") {
+    const defaultDescription = actionButton("Use default description", () => usePendingTransferDescription(row));
+    defaultDescription.dataset.pendingDefaultDescription = "true";
+    defaultDescription.setAttribute("aria-label", `Use default description for proposal ${proposal.id}`);
+    actions.append(defaultDescription, " ");
+  }
+}
+
 async function loadPendingReview() {
+  ++pendingGoalPreviewId;
   for (const state of Object.values(pendingSummaryState)) { ++state.requestId; state.signature = null; }
   document.querySelector("#pendingSelectedTransactionTotal").textContent = dollars(0);
   document.querySelector("#pendingSelectedTransferTotal").textContent = dollars(0);
@@ -4728,7 +5354,10 @@ async function loadPendingReview() {
   const review = await api("/api/pending");
   document.querySelector("#refreshPendingButton").hidden = true;
   const transactionBody = document.querySelector("#pendingRows"), transferBody = document.querySelector("#pendingTransferRows");
-  transactionBody.replaceChildren(); transferBody.replaceChildren();
+  const goalBody = document.querySelector("#pendingGoalRows");
+  transactionBody.replaceChildren(); transferBody.replaceChildren(); goalBody.replaceChildren();
+  pendingGoalCatalogue = review.savingsGoals?.goals ?? [];
+  document.querySelector("#pendingGoalsHeading").textContent = `Savings Goals (${review.goalCount ?? 0})`;
   document.querySelector("#pendingTransactionsHeading").textContent = `Transactions (${review.transactionCount})`;
   document.querySelector("#pendingTransfersHeading").textContent = `Transfers (${review.transferCount})`;
   document.querySelector("#pendingEmpty").hidden = Boolean(review.count);
@@ -4737,11 +5366,12 @@ async function loadPendingReview() {
   document.querySelector("#rejectPendingButton").hidden = !review.count;
   const previews = [];
   for (const proposal of review.rows) {
-    const body = proposal.kind === "transfer" ? transferBody : transactionBody;
+    const body = proposal.kind === "goal" ? goalBody : proposal.kind === "transfer" ? transferBody : transactionBody;
     const row = body.insertRow(); row.dataset.kind = proposal.kind; row.dataset.id = proposal.id; row.dataset.originalRole = proposal.originalRole; row.reviewVersion = proposal.reviewVersion;
     const selected = document.createElement("input"); selected.type = "checkbox"; selected.setAttribute("aria-label", `Select proposal ${proposal.id} from ${proposal.label}`); selected.dataset.pendingSelected = "true"; row.insertCell().append(selected);
     row.insertCell().textContent = proposal.label;
-    for (const [name, label] of (proposal.kind === "transfer" ? [["date", "Date"], ["fromAccountId", "From Account"], ["toAccountId", "To Account"], ["description", "Description"], ["amount", "Positive Amount"]] : [["date", "Date"], ["accountId", "Account"], ["description", "Description"], ["categoryId", "Category"], ["amount", "Entered Amount"]])) {
+    if (proposal.kind === "goal") renderPendingGoalFields(row, proposal);
+    else for (const [name, label] of (proposal.kind === "transfer" ? [["date", "Date"], ["fromAccountId", "From Account"], ["toAccountId", "To Account"], ["description", "Description"], ["amount", "Positive Amount"]] : [["date", "Date"], ["accountId", "Account"], ["description", "Description"], ["categoryId", "Category"], ["amount", "Entered Amount"]])) {
       const control = document.createElement(["accountId", "categoryId", "fromAccountId", "toAccountId"].includes(name) ? "select" : "input");
       control.dataset.pendingField = name; control.setAttribute("aria-label", `${label} for proposal ${proposal.id}`);
       if (["fromAccountId", "toAccountId"].includes(name)) setAccountOptions(control, transferAccountsWith(proposal[name]), "Select account", proposal[name]);
@@ -4763,28 +5393,17 @@ async function loadPendingReview() {
         }
       });
     }
-    const status = document.createElement("div"); status.id = `pending-error-${proposal.id}`; status.dataset.pendingStatus = "true"; status.className = "formHint"; status.setAttribute("role", "status"); status.hidden = true; row.lastElementChild.append(status);
+    const status = document.createElement("div"); status.id = `pending-error-${proposal.id}`; status.dataset.pendingStatus = "true"; status.className = "formHint"; status.setAttribute("role", "status"); status.hidden = true; row.cells[proposal.kind === "goal" ? 4 : row.cells.length - 1].append(status);
     row.savedDraft = pendingDraft(row);
-    const actions = row.insertCell();
-    const save = document.createElement("button"); save.type = "button"; save.textContent = "Save Row"; save.dataset.pendingSave = "true"; save.hidden = true;
-    save.addEventListener("click", () => savePendingRow(row));
-    const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = "Cancel Changes"; cancel.dataset.pendingCancel = "true"; cancel.hidden = true;
-    cancel.addEventListener("click", () => cancelPendingRowChanges(row));
-    const saveActions = document.createElement("span"); saveActions.className = "pendingSaveActions";
-    saveActions.append(save, cancel); actions.append(saveActions, " ");
-    if (proposal.kind === "transfer") {
-      const defaultDescription = document.createElement("button"); defaultDescription.type = "button"; defaultDescription.textContent = "Use default description";
-      defaultDescription.dataset.pendingDefaultDescription = "true";
-      defaultDescription.setAttribute("aria-label", `Use default description for proposal ${proposal.id}`);
-      defaultDescription.addEventListener("click", () => usePendingTransferDescription(row));
-      actions.append(defaultDescription, " ");
-    }
+    row.goalStale = Boolean(proposal.goalStale);
+    appendPendingActions(row, proposal);
     updatePendingRowActions(row);
     previews.push(previewPendingRow(row, false));
   }
   updatePendingTableSelection(transactionBody.parentElement);
   updatePendingTableSelection(transferBody.parentElement);
-  enhanceMoneyInputs(transactionBody); enhanceMoneyInputs(transferBody);
+  updatePendingTableSelection(goalBody.parentElement);
+  enhanceMoneyInputs(transactionBody); enhanceMoneyInputs(transferBody); enhanceMoneyInputs(goalBody);
   await Promise.all(previews);
   await refreshPendingSummary();
 }
@@ -4800,12 +5419,18 @@ async function decidePendingSelection(decision, approveAll = false) {
   const rows = [];
   for (const row of selected) {
     const draft = pendingDraft(row);
+    const goalRow = row.dataset.kind === "goal";
+    if (decision === "approve" && goalRow && row.goalStale) {
+      showFormError(form, {message: "Save Row to confirm the current Savings Goal before approval."});
+      row.querySelector("[data-pending-save]").focus();
+      return;
+    }
     if (approveAll && JSON.stringify(draft) !== JSON.stringify(row.savedDraft)) {
       showPendingRowError(row, {message: "Save or cancel this row’s edits."}, true);
       showFormError(form, {message: "Save or cancel the marked row’s edits."});
       return;
     }
-    if (decision === "approve" && (!row.previewValid || row.previewSignature !== JSON.stringify(draft))) {
+    if (decision === "approve" && !goalRow && (!row.previewValid || row.previewSignature !== JSON.stringify(draft))) {
       if (row.previewChecking) {
         showFormError(form, {message: "Checking selected items. Try again shortly."});
       } else {
@@ -4817,21 +5442,27 @@ async function decidePendingSelection(decision, approveAll = false) {
       }
       return;
     }
-    rows.push(decision === "approve" ? {...draft, reviewedRole: row.reviewedRole, reviewVersion: row.reviewVersion} : {id: draft.id, reviewVersion: row.reviewVersion});
+    const goal = goalRow ? pendingGoalCatalogue.find((entry) => entry.id === draft.goalId) : null;
+    const reviewFields = goalRow ? {goalRevision: goal?.revision} : {reviewedRole: row.reviewedRole};
+    rows.push(decision === "approve" ? {...draft, ...reviewFields, reviewVersion: row.reviewVersion} : {id: draft.id, reviewVersion: row.reviewVersion});
   }
   const transactionCount = selected.filter((row) => row.dataset.kind === "transaction").length;
-  if (approveAll && !window.confirm(`Approve all ${rows.length} pending items — ${transactionCount} transactions and ${rows.length - transactionCount} transfers? This will add them to your ledger.`)) return;
-  if (decision === "reject" && selected.some((row) => row.dataset.kind === "transfer") && !window.confirm(`Reject ${rows.length} selected pending item${rows.length === 1 ? "" : "s"} - ${transactionCount} transactions and ${rows.length - transactionCount} transfers? This cannot be undone.`)) return;
+  const transferCount = selected.filter((row) => row.dataset.kind === "transfer").length;
+  const goalCount = selected.length - transactionCount - transferCount;
+  const totals = goalCount ? `${transactionCount} transactions, ${transferCount} transfers, and ${goalCount} Savings Goal proposals` : `${transactionCount} transactions and ${transferCount} transfers`;
+  if (approveAll && !window.confirm(`Approve all ${rows.length} pending items — ${totals}? This will apply them to your ledger.`)) return;
+  if (decision === "reject" && (transferCount || goalCount) && !window.confirm(`Reject ${rows.length} selected pending item${rows.length === 1 ? "" : "s"} - ${totals}? This cannot be undone.`)) return;
   pendingDecisionBusy = true;
   try {
     let result;
     try { result = await api("/api/pending/decision", {method: "POST", body: JSON.stringify({decision, rows, approveAll})}); }
     catch (error) {
       showFormError(form, error);
-      const row = selected.find((item) => Number(item.dataset.id) === error.rowId);
+      const row = selected.find((item) => item.dataset.id === String(error.rowId));
       if (row) showPendingRowError(row, error, true);
       if (error.code === "pendingStale" || error.unconfirmed) showPendingRefresh();
       if (error.code === "pendingRoleChanged" && row) await previewPendingRow(row);
+      if (error.code === "pendingGoalStale") await refreshPendingGoalProjection();
       return;
     }
     const action = decision === "approve" ? "Approved" : "Rejected";
@@ -4846,6 +5477,7 @@ async function decidePendingSelection(decision, approveAll = false) {
         if (!row) continue;
         for (const control of row.querySelectorAll("[data-pending-field]")) control.value = saved.draft[control.dataset.pendingField];
         updatePendingRowActions(row);
+        if (row.dataset.kind === "goal") showPendingGoalCurrent(row, pendingGoalCatalogue.find((goal) => goal.id === saved.draft.goalId));
         await previewPendingRow(row);
       }
     } catch {
@@ -4854,7 +5486,7 @@ async function decidePendingSelection(decision, approveAll = false) {
       sendNotification(confirmed);
       return;
     }
-    if (decision === "approve" && result.count === 1 && rows.length === 1) {
+    if (decision === "approve" && result.count === 1 && rows.length === 1 && !goalCount) {
       const approved = rows[0];
       const transfer = selected[0].dataset.kind === "transfer";
       await ledgerNotification(transfer ? "Approved - Transfer added" : "Approved - Transaction added", transfer ? [approved.fromAccountId, approved.toAccountId] : [approved.accountId]);
@@ -4913,12 +5545,20 @@ function entryRequestId() {
 
 function configurePendingEntry(kind, editing, ledgerPath = null) {
   const form = document.querySelector(`#${kind.toLowerCase()}Form`);
+  form.postingGoalRequest = null;
+  form.postingGoals = [];
+  form.postingGoalsLoading = false;
+  form.querySelector('[type="submit"]').disabled = false;
+  for (const select of form.querySelectorAll("select[id$='Goal']")) {
+    select.goalChoiceExplicit = false;
+    select.closest("label").hidden = true;
+  }
   form.pendingRequestId = entryRequestId(); form.pendingBusy = false;
   form.pendingSubmissionBody = null;
   form.movePath = ledgerPath;
   form.moveSnapshot = ledgerPath ? api(`${ledgerPath}/pending-snapshot`).then((result) => {
     const original = JSON.parse(form.dataset.originalValues), first = result.snapshot[0];
-    const matches = original.date === first.date && original.description === first.description && (kind === "Transfer" ? Number(original.fromAccountId) === first.accountId && Number(original.toAccountId) === result.snapshot[1].accountId && original.amount === first.enteredAmount : Number(original.accountId) === first.accountId && Number(original.categoryId) === first.categoryId && original.pinned === Boolean(first.pinned) && original.amount === first.enteredAmount);
+    const matches = original.date === first.date && original.description === first.description && (kind === "Transfer" ? String(original.fromAccountId || '') === String(first.accountId || '') && String(original.toAccountId || '') === String(result.snapshot[1].accountId || '') && original.amount === first.enteredAmount : String(original.accountId || '') === String(first.accountId || '') && String(original.categoryId || '') === String(first.categoryId || '') && original.pinned === Boolean(first.pinned) && original.amount === first.enteredAmount);
     return matches ? {snapshot: result.snapshot} : {error: new Error("This entry changed. Reopen it before moving to Pending.")};
   }).catch((error) => ({error})) : null;
   document.querySelector(`#save${kind}PendingButton`).hidden = editing;
@@ -4929,26 +5569,32 @@ function configurePendingEntry(kind, editing, ledgerPath = null) {
 function updatePendingEntryAvailability() {
   const button = document.querySelector("#saveTransactionPendingButton");
   const paired = document.querySelector("#alsoLogReimbursement").checked;
-  button.disabled = paired;
-  let hint = document.querySelector("#pendingReimbursementHint");
-  if (!hint) { hint = document.createElement("p"); hint.id = "pendingReimbursementHint"; hint.className = "formHint"; button.closest(".dialogActions").before(hint); }
-  hint.hidden = !paired || button.hidden;
-  hint.textContent = "Uncheck Also log reimbursement to save as Pending.";
+  const transactionForm = button.form;
+  const transferButton = document.querySelector("#saveTransferPendingButton");
+  button.disabled = transactionForm.postingGoalsLoading ||
+    Boolean(entryGoalChoice("transactionGoal", transactionForm) || (paired && entryGoalChoice("reimbursementGoal", transactionForm)));
+  transferButton.disabled = transferButton.form.postingGoalsLoading ||
+    Boolean(entryGoalChoice("transferFromGoal", transferButton.form) || entryGoalChoice("transferToGoal", transferButton.form));
 }
 
-function entryPayload(kind) {
-  if (kind === "Transfer") return {type: "transfer", date: document.querySelector("#transferDate").value, fromAccountId: Number(document.querySelector("#transferFromAccount").value), toAccountId: Number(document.querySelector("#transferToAccount").value), description: document.querySelector("#transferDescription").value, amount: document.querySelector("#transferAmount").value};
-  return {date: document.querySelector("#transactionDate").value, accountId: Number(document.querySelector("#transactionAccount").value), description: document.querySelector("#transactionDescription").value, categoryId: Number(document.querySelector("#transactionCategory").value), amount: document.querySelector("#transactionAmount").value, pinned: document.querySelector("#transactionPinned").checked};
+function pendingEntryFields(kind) {
+  const fields = entryFields(kind);
+  if (kind === "Transfer") {
+    const {date, fromAccountId, toAccountId, description, amount} = fields;
+    return {type: "transfer", date, fromAccountId: fromAccountId || null, toAccountId: toAccountId || null, description, amount};
+  }
+  return {...fields, accountId: fields.accountId || null, categoryId: fields.categoryId || null};
 }
 
 async function saveEntryPending(kind) {
   const form = document.querySelector(`#${kind.toLowerCase()}Form`);
+  if (document.querySelector(`#save${kind}PendingButton`).disabled) return;
   if (form.pendingBusy || !form.reportValidity()) return;
+  const payload = {submissionId: form.pendingRequestId, ...pendingEntryFields(kind)};
   if (kind === "Transaction" && document.querySelector("#alsoLogReimbursement").checked) {
-    showFormError(form, {message: "Uncheck Also log reimbursement to save as Pending."});
-    return;
+    payload.reimbursement = entryReimbursementPayload();
   }
-  const body = JSON.stringify({submissionId: form.pendingRequestId, ...entryPayload(kind)});
+  const body = JSON.stringify(payload);
   const retrying = Boolean(form.pendingSubmissionBody);
   if (retrying && form.pendingSubmissionBody !== body) {
     showFormError(form, {message: "Check Pending before saving a changed draft."});
@@ -4980,7 +5626,7 @@ async function moveEntryPending(kind) {
   showFormError(form, {message: ""});
   form.pendingBusy = true;
   try {
-    const payload = entryPayload(kind), {type, ...ordinaryFields} = payload;
+    const payload = pendingEntryFields(kind), {type, ...ordinaryFields} = payload;
     const comparison = kind === "Transfer" ? {...ordinaryFields, fromAccountId: String(payload.fromAccountId), toAccountId: String(payload.toAccountId), amount: submittedMoneyValue(payload.amount)} : {...payload, accountId: String(payload.accountId), categoryId: String(payload.categoryId || ""), amount: submittedMoneyValue(payload.amount), alsoLogReimbursement: false};
     // Compare fields by value; object property order is not draft state.
     const original = JSON.parse(form.dataset.originalValues);
@@ -5003,7 +5649,6 @@ for (const kind of ["Transaction", "Transfer"]) {
   document.querySelector(`#save${kind}PendingButton`).addEventListener("click", () => saveEntryPending(kind));
   document.querySelector(`#move${kind}PendingButton`).addEventListener("click", () => moveEntryPending(kind));
 }
-document.querySelector("#alsoLogReimbursement").addEventListener("change", updatePendingEntryAvailability);
 document.querySelector("#accountActive").addEventListener("change", () => {
   const active = document.querySelector("#accountActive").checked, pin = document.querySelector("#accountPinnedForSelection");
   pin.disabled = !active; if (!active) pin.checked = false;
@@ -5011,8 +5656,8 @@ document.querySelector("#accountActive").addEventListener("change", () => {
 
 function highlightSettingsTemplate() {
   const value = new URLSearchParams(location.search).get("highlightTemplate");
-  if (!/^[1-9]\d*$/.test(value || "") || location.hash !== "#templates") return;
-  const target = [...completeExpenseTemplates(), ...incomeTemplates()].find((template) => String(template.id) === value);
+  if (!value || location.hash !== "#templates") return;
+  const target = [...completeBudgetTemplates("expense"), ...completeBudgetTemplates("income")].find((template) => String(template.id) === value);
   const row = target && document.querySelector(`#templateRows tr[data-template-id="${target.id}"]`);
   if (!row) return;
   row.scrollIntoView({block: "center"}); row.classList.add("templateHighlight");
@@ -5172,9 +5817,10 @@ async function initializeLedgerNavigation() {
 }
 
 function sharingAction(cell, label, action) {
-  const button = document.createElement("button"); button.type = "button"; button.textContent = label;
+  const button = actionButton(label, action);
   button.dataset.viewControl = "true";
-  button.addEventListener("click", action); cell.append(button); return button;
+  cell.append(button);
+  return button;
 }
 
 async function loadSharing() {
@@ -5301,7 +5947,7 @@ ownershipTransferForm?.addEventListener("submit", async (event) => {
     showFormError(form, {message: "The selected ledger changed. Reopen the transfer form."});
     return;
   }
-  const recipientUserId = Number(document.querySelector("#ownershipTransferRecipient").value);
+  const recipientUserId = document.querySelector("#ownershipTransferRecipient").value;
   const button = form.querySelector("button[type='submit']");
   const status = document.querySelector("#ownershipTransferStatus");
   button.disabled = form.writeBusy = true;
@@ -5410,10 +6056,10 @@ async function checkOwnershipTransfers() {
 }
 
 for (const button of document.querySelectorAll("[data-create-ledger]")) button.addEventListener("click", () => {
-  const form = document.querySelector("#createLedgerForm"); form.reset(); showFormError(form, {message: ""});
+  const form = document.querySelector("#createLedgerForm"); form.reset();
   document.querySelector("#newLedgerName").disabled = false;
   document.querySelector("#newLedgerName").value = browserSession.defaultLedgerName || "";
-  document.querySelector("#createLedgerDialog").showModal();
+  openDialog(document.querySelector("#createLedgerDialog"), form);
 });
 document.querySelector("#createLedgerForm").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -5561,7 +6207,7 @@ function disableOfflineControls() {
     }
   }
   for (const control of document.querySelectorAll("input, select, textarea, button")) {
-    if (["ledgerSelect", "clearOfflineButton", "dashboardSpendingToggle", "printDashboardButton"].includes(control.id) || control.hasAttribute("data-close")) continue;
+    if (["ledgerSelect", "clearOfflineButton", "dashboardSpendingToggle", "printDashboardButton"].includes(control.id) || control.hasAttribute("data-close") || control.matches(".savingsGoalDisclosure")) continue;
     if (!offlineDisabledControls.has(control)) offlineDisabledControls.set(control, control.disabled);
     control.disabled = true;
   }

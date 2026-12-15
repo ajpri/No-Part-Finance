@@ -1,17 +1,16 @@
 from tests.test_support import ownerClient
-import sqlite3
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 import tests  # Activates production-database isolation before importing the application.
 from app import createApp, databasePath as configuredApplicationDatabasePath
 from database import (
-    connectDatabase,
     createAccount,
     createCategory,
     createTransaction,
@@ -34,8 +33,7 @@ class HardeningTests(unittest.TestCase):
         self.temporaryDirectory.cleanup()
 
     def seedTransaction(self):
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             accountId = createAccount(
                 connection, "Checking", "cash", "checking", openingBalance="100.00"
             )
@@ -44,8 +42,6 @@ class HardeningTests(unittest.TestCase):
                 connection, accountId, "2026-08-19", "Purchase", categoryId, "12.34"
             )
             return accountId, categoryId
-        finally:
-            connection.close()
 
     def testNonObjectJsonBodiesFailClearlyWithoutWritesOrServerErrors(self):
         import json
@@ -100,8 +96,7 @@ class HardeningTests(unittest.TestCase):
         backupPath = Path(self.temporaryDirectory.name) / "downloaded.db"
         backupPath.write_bytes(response.get_data())
         response.close()
-        connection = connectDatabase(backupPath)
-        try:
+        with closing(connectDatabase(backupPath)) as connection:
             self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
             self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
@@ -115,8 +110,6 @@ class HardeningTests(unittest.TestCase):
                 (accountId,),
             ).fetchone()[0]
             self.assertEqual(8766, balance)
-        finally:
-            connection.close()
 
     def testDatabaseSurvivesApplicationRestart(self):
         self.seedTransaction()
@@ -128,22 +121,16 @@ class HardeningTests(unittest.TestCase):
         secondResponse = restartedClient.get("/api/accounts")
         self.assertEqual(firstAccounts, secondResponse.get_json())
         secondResponse.close()
-        connection = connectDatabase(self.databasePath)
-        try:
-            self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
+        with closing(connectDatabase(self.databasePath)) as connection:
+            self.assertEqual(33, connection.execute("PRAGMA user_version").fetchone()[0])
             self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-        finally:
-            connection.close()
 
     def testInvalidWritesFailWithoutPartialFinancialChanges(self):
         accountId, categoryId = self.seedTransaction()
-        beforeConnection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as beforeConnection:
             beforeRows = beforeConnection.execute(
                 "SELECT accountId, date, description, amountCents, categoryId, transferId FROM transactions"
             ).fetchall()
-        finally:
-            beforeConnection.close()
         invalidTransfer = self.client.post("/api/transfers", json={
             "date": "2026-08-19",
             "fromAccountId": accountId,
@@ -162,18 +149,14 @@ class HardeningTests(unittest.TestCase):
         })
         self.assertEqual(400, invalidTransaction.status_code)
         invalidTransaction.close()
-        afterConnection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as afterConnection:
             afterRows = afterConnection.execute(
                 "SELECT accountId, date, description, amountCents, categoryId, transferId FROM transactions"
             ).fetchall()
             self.assertEqual([tuple(row) for row in beforeRows], [tuple(row) for row in afterRows])
-        finally:
-            afterConnection.close()
 
     def testTotalCreditBalanceNetsPositiveCreditAndExcludesCash(self):
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             createAccount(connection, "Card Owed", "credit", "Credit Card", openingBalance="100.00", creditLimit="100.00")
             creditAccountId = createAccount(connection, "Overpaid Card", "credit", "Credit Card", creditLimit="200.00")
             cashAccountId = createAccount(
@@ -188,8 +171,6 @@ class HardeningTests(unittest.TestCase):
                 connection, cashAccountId, "2026-08-19", "Cash activity",
                 categoryId, "10.00",
             )
-        finally:
-            connection.close()
         response = self.client.get("/api/dashboard?period=thisMonth")
         self.assertEqual(200, response.status_code)
         dashboard = response.get_json()
@@ -204,8 +185,7 @@ class RealDatabaseIntegrityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporaryDirectory:
             databasePath = Path(temporaryDirectory) / "real-data-copy.db"
             copyProductionDatabase(self, databasePath)
-            connection = connectDatabase(databasePath)
-            try:
+            with closing(connectDatabase(databasePath)) as connection:
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
                 self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
                 invalidTransfers = connection.execute(
@@ -224,8 +204,6 @@ class RealDatabaseIntegrityTests(unittest.TestCase):
                     "SELECT id FROM accounts WHERE typeof(balanceOffsetCents) != 'integer'"
                 ).fetchall()
                 self.assertEqual([], invalidOffsets)
-            finally:
-                connection.close()
 
 
 class ProductionDatabaseIsolationTests(unittest.TestCase):
@@ -269,12 +247,9 @@ class ProductionDatabaseIsolationTests(unittest.TestCase):
             copiedPath = Path(temporaryDirectory) / "copied-production.db"
             copyProductionDatabase(self, copiedPath)
             self.assertTrue(copiedPath.exists())
-            writableCopy = connectDatabase(copiedPath)
-            try:
+            with closing(connectDatabase(copiedPath)) as writableCopy:
                 writableCopy.execute("CREATE TABLE isolationProof (id INTEGER)")
                 writableCopy.commit()
-            finally:
-                writableCopy.close()
 
 
 if __name__ == "__main__":

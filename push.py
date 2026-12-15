@@ -26,13 +26,13 @@ def migratePush(connection):
 
 def applicationKey(connection):
     with connection:
-        row = connection.execute("SELECT privateKey FROM pushConfiguration WHERE id = 1").fetchone()
+        row = connection.execute("SELECT privateKey FROM pushConfiguration").fetchone()
         if not row:
             vapid = Vapid()
             vapid.generate_keys()
             privateKey = vapid.private_pem().decode()
-            connection.execute("INSERT OR IGNORE INTO pushConfiguration VALUES (1, ?)", (privateKey,))
-            row = connection.execute("SELECT privateKey FROM pushConfiguration WHERE id = 1").fetchone()
+            connection.execute("INSERT OR IGNORE INTO pushConfiguration(privateKey) VALUES (?)", (privateKey,))
+            row = connection.execute("SELECT privateKey FROM pushConfiguration").fetchone()
     private = serialization.load_pem_private_key(row[0].encode(), password=None)
     public = private.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
     return row[0], base64.urlsafe_b64encode(public).decode().rstrip("=")
@@ -98,9 +98,14 @@ def enroll(connection, userId, ledgerId, submitted, subject=None, installationId
         if refreshOnly and not connection.execute("SELECT 1 FROM pushSubscriptions WHERE endpoint = ? AND ledgerId = ? AND userId = ?", (subscription["endpoint"], ledgerId, userId)).fetchone():
             return
         existing = connection.execute("""SELECT installationId, subscription FROM pushSubscriptions
-            WHERE endpoint = ? AND userId = ? ORDER BY id""", (subscription["endpoint"], userId)).fetchall()
+            WHERE endpoint = ? AND userId = ? ORDER BY rowid""", (subscription["endpoint"], userId)).fetchall()
         subscriptions = [(row["installationId"], json.loads(row["subscription"])) for row in existing]
-        subscription["lastInvitationId"] = max((saved.get("lastInvitationId", 0) for _, saved in subscriptions), default=0)
+        lastInvitation = connection.execute("""SELECT i.id FROM pushSubscriptions p
+            JOIN sharingInvitations i ON i.id = json_extract(p.subscription, '$.lastInvitationId')
+            WHERE p.endpoint = ? AND p.userId = ? ORDER BY i.rowid DESC LIMIT 1""",
+            (subscription["endpoint"], userId)).fetchone()
+        if lastInvitation:
+            subscription["lastInvitationId"] = lastInvitation["id"]
         for existingInstallation, saved in subscriptions:
             legacyLabel = saved.get("deviceLabel")
             if existingInstallation or not isinstance(legacyLabel, str) or not legacyLabel:
@@ -110,7 +115,8 @@ def enroll(connection, userId, ledgerId, submitted, subject=None, installationId
             else:
                 subscription["deviceLabel"] = legacyLabel
             break
-        baseline = connection.execute("SELECT COALESCE(MAX(id), 0) FROM pendingSubmissions WHERE ledgerId = ?", (ledgerId,)).fetchone()[0]
+        latest = connection.execute("SELECT id FROM pendingSubmissions WHERE ledgerId = ? ORDER BY rowid DESC LIMIT 1", (ledgerId,)).fetchone()
+        baseline = latest["id"] if latest else None
         connection.execute("""INSERT INTO pushSubscriptions (userId, ledgerId, endpoint, subscription, lastProposalId, installationId, client) VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(endpoint, ledgerId) DO UPDATE SET subscription = excluded.subscription,
                 installationId = COALESCE(excluded.installationId, pushSubscriptions.installationId), client = excluded.client""", (userId, ledgerId, subscription["endpoint"], json.dumps(subscription), baseline, installationId, client))
@@ -124,19 +130,21 @@ class NoRedirectSession(Session):
 
 def deliverPending(connection, ledgerId, proposalId, subject):
     """Claim once after commit. Failures never retry or undo an accepted proposal."""
-    privateRow = connection.execute("SELECT privateKey FROM pushConfiguration WHERE id = 1").fetchone()
+    privateRow = connection.execute("SELECT privateKey FROM pushConfiguration").fetchone()
     if not privateRow:
         return
     private = Vapid.from_pem(privateRow[0].encode())
-    subscriptions = connection.execute("SELECT id FROM pushSubscriptions WHERE ledgerId = ? AND lastProposalId < ?", (ledgerId, proposalId)).fetchall()
+    subscriptions = connection.execute("SELECT id FROM pushSubscriptions WHERE ledgerId = ?", (ledgerId,)).fetchall()
     for subscriptionId in subscriptions:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             subscription = connection.execute("""SELECT p.* FROM pushSubscriptions p JOIN users u ON u.id = p.userId
                 JOIN ledgerAccess a ON a.userId = p.userId AND a.ledgerId = p.ledgerId
-                WHERE p.id = ? AND p.lastProposalId < ? AND u.enabled = 1 AND u.passwordSetupRequired = 0
-                AND a.enabled = 1 AND a.role IN ('owner', 'member')
-                AND EXISTS(SELECT 1 FROM pendingSubmissions s WHERE s.id = ? AND s.ledgerId = p.ledgerId AND s.status = 'Pending')""", (subscriptionId[0], proposalId, proposalId)).fetchone()
+                JOIN pendingSubmissions s ON s.id = ? AND s.ledgerId = p.ledgerId AND s.status = 'Pending'
+                LEFT JOIN pendingSubmissions previous ON previous.id = p.lastProposalId AND previous.ledgerId = p.ledgerId
+                WHERE p.id = ? AND s.rowid > COALESCE(previous.rowid, 0)
+                AND u.enabled = 1 AND u.passwordSetupRequired = 0
+                AND a.enabled = 1 AND a.role IN ('owner', 'member')""", (proposalId, subscriptionId[0])).fetchone()
             if not subscription:
                 continue
             connection.execute("UPDATE pushSubscriptions SET lastProposalId = ? WHERE id = ?", (proposalId, subscription["id"]))
@@ -145,7 +153,7 @@ def deliverPending(connection, ledgerId, proposalId, subject):
 
 def deliverInvitation(connection, invitationId, subject):
     """Notify only the recipient's already enrolled installations after invite commit."""
-    privateRow = connection.execute("SELECT privateKey FROM pushConfiguration WHERE id = 1").fetchone()
+    privateRow = connection.execute("SELECT privateKey FROM pushConfiguration").fetchone()
     if not privateRow:
         return
     private = Vapid.from_pem(privateRow[0].encode())
@@ -155,16 +163,18 @@ def deliverInvitation(connection, invitationId, subject):
     for endpoint in endpoints:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
-            subscriptions = connection.execute("""SELECT p.* FROM pushSubscriptions p
+            subscriptions = connection.execute("""SELECT p.*, i.rowid AS invitationOrder, previous.rowid AS previousOrder
+                FROM pushSubscriptions p
                 JOIN users u ON u.id = p.userId
                 JOIN ledgerAccess a ON a.userId = p.userId AND a.ledgerId = p.ledgerId
                 JOIN sharingInvitations i ON i.recipientUserId = p.userId
+                LEFT JOIN sharingInvitations previous ON previous.id = json_extract(p.subscription, '$.lastInvitationId')
                 WHERE i.id = ? AND i.status = 'Pending' AND i.expiresAt > ? AND p.endpoint = ?
                 AND u.enabled = 1 AND u.passwordSetupRequired = 0
-                AND a.enabled = 1 AND a.role IN ('owner', 'member') ORDER BY p.id""", (invitationId, int(time.time()), endpoint[0])).fetchall()
+                AND a.enabled = 1 AND a.role IN ('owner', 'member') ORDER BY p.rowid""", (invitationId, int(time.time()), endpoint[0])).fetchall()
             if not subscriptions:
                 continue
-            if any(json.loads(row["subscription"]).get("lastInvitationId", 0) >= invitationId for row in subscriptions):
+            if any(row["previousOrder"] is not None and row["previousOrder"] >= row["invitationOrder"] for row in subscriptions):
                 continue
             for row in subscriptions:
                 saved = json.loads(row["subscription"])

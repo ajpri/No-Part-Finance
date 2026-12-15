@@ -2,6 +2,7 @@
 from datetime import datetime
 from pathlib import Path
 import sqlite3
+from contextlib import closing
 from uuid import uuid4
 
 from database import ValidationError, bindLedger, connectDatabase
@@ -24,8 +25,9 @@ def databaseBackup(databasePath, backupsDirectory):
     # Exclusive creation prevents overwriting an administrator's recovery file.
     backupPath.touch(exist_ok=False)
     try:
-        with sqlite3.connect(Path(databasePath).resolve().as_uri() + "?mode=ro", uri=True) as source:
-            with sqlite3.connect(backupPath) as destination:
+        sourceUri = Path(databasePath).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(sourceUri, uri=True)) as source:
+            with closing(sqlite3.connect(backupPath)) as destination, destination:
                 source.backup(destination)
                 from database import clearBrowserSessionsFromBackup
                 clearBrowserSessionsFromBackup(destination)

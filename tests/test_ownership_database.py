@@ -112,7 +112,7 @@ class OwnershipDatabaseTests(SharingFixture, unittest.TestCase):
         destination = self.path.with_name("portable.db")
         ledger.exportLedgerDatabase(self.connection, destination)
         with closing(sqlite3.connect(destination)) as portable:
-            self.assertEqual(32, portable.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual(33, portable.execute("PRAGMA user_version").fetchone()[0])
             self.assertEqual(0, portable.execute("SELECT count(*) FROM ownershipTransfers").fetchone()[0])
         self.assertEqual("Pending", self.connection.execute("SELECT status FROM ownershipTransfers WHERE id = ?", (transferId,)).fetchone()[0])
 
@@ -121,16 +121,16 @@ class OwnershipDatabaseTests(SharingFixture, unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as older, older:
             older.execute("DROP TABLE ownershipTransfers")
             older.execute("PRAGMA user_version = 33")
-        ledger.initializeDatabase(self.path, allowUnpublishedVersion33=True)
+        ledger.initializeDatabase(self.path)
         with closing(ledger.connectDatabase(self.path)) as upgraded:
-            self.assertEqual(32, upgraded.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual(33, upgraded.execute("PRAGMA user_version").fetchone()[0])
             self.assertEqual(self.owner, upgraded.execute(
                 "SELECT userId FROM ledgerAccess WHERE ledgerId = ? AND role = 'owner'", (self.ledgerId,)
             ).fetchone()[0])
             self.assertEqual(0, upgraded.execute("SELECT count(*) FROM ownershipTransfers").fetchone()[0])
             self.assertTrue(upgraded.execute("SELECT 1 FROM sqlite_master WHERE name = 'preserveOwnerAccess'").fetchone())
         ledger.initializeDatabase(self.path)
-        backupPath, = (self.path.parent / "backups").glob("pre-migration-v33-to-v32-*.db")
+        backupPath, = (self.path.parent / "backups").glob("pre-migration-v33-to-v33-*.db")
         with closing(sqlite3.connect(backupPath)) as backup:
             self.assertEqual(33, backup.execute("PRAGMA user_version").fetchone()[0])
             self.assertEqual(("ok",), backup.execute("PRAGMA integrity_check").fetchone())

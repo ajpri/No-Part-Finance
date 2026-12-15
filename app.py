@@ -10,11 +10,14 @@ import secrets
 import time
 import sys
 import threading
+from contextlib import closing
 from datetime import date, datetime, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
 
 from flask import Flask, Response, g, jsonify, request, send_file, send_from_directory, redirect, render_template_string
+from werkzeug.routing import BaseConverter
+from browserIds import legacyRecordUuid
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from waitress import create_server
 from waitress.task import ThreadedTaskDispatcher
@@ -33,7 +36,7 @@ from database import (
     ValidationError, testDatabaseGuardEnabled,
     renameLedger, accessibleLedgers, createPersonalLedger, sharingAccessList,
     ledgerPreferences, saveLedgerPreferences, ledgerCurrencyOptions, ledgerLocaleOptions,
-    formatLedgerMoney, formatLedgerNumber, formatLedgerDate,
+    formatLedgerMoney, formatLedgerNumber,
     sendSharingInvitation, recipientInvitations, decideSharingInvitation,
     startOwnershipTransfer, receivedOwnershipTransfers, sentOwnershipTransfer, decideOwnershipTransfer,
     changeSharingAccess, InvitationRateLimit,
@@ -42,6 +45,7 @@ from database import (
     reconcileAccountBalance,
     connectDatabase, dailyBackupFailure, saveDeviceLabel, validateDeviceLabel,
     accountBalances,
+    accountIdentifier, categoryIdentifier, isRecordUuid, uuidPattern,
     validTransferRows,
     simulatorTransferMapping,
     simulatorTransactionMapping,
@@ -80,6 +84,7 @@ from database import (
     savingsGoalAllocation,
     savingsGoalTargetPreview,
     savingsGoalsSummary,
+    pendingGoalProjection,
     saveSimulatorRow,
     sendLedgerEventToSimulator,
     simulatorLedgerMapping,
@@ -145,7 +150,7 @@ def combinedRecentEvents(rows, limit=5):
                 fromRow, toRow = sorted(linked, key=lambda item: item["amountCents"])
                 event = dict(fromRow)
                 event.update({
-                    "id": max(item["id"] for item in linked),
+                    "id": row["id"],
                     "accountName": f"{fromRow['accountName']} → {toRow['accountName']}",
                     "categoryName": "Transfer", "amountCents": -fromRow["amountCents"],
                     "combinedTransfer": True,
@@ -154,6 +159,8 @@ def combinedRecentEvents(rows, limit=5):
                     "fromAccountId": fromRow["accountId"], "toAccountId": toRow["accountId"],
                     "fromAccountName": fromRow["accountName"], "toAccountName": toRow["accountName"],
                 })
+                if "insertionOrder" in row.keys():
+                    event["insertionOrder"] = row["insertionOrder"]
                 events.append(event)
                 handledTransfers.add(transferId)
                 if len(events) == limit:
@@ -184,8 +191,16 @@ def accountEligibility(account):
     }
 
 
+class BrowserRecordConverter(BaseConverter):
+    regex = rf"(?:[0-9]{{1,19}}|{uuidPattern.pattern})"
+
+    def to_python(self, value):
+        return int(value) if value.isdecimal() else value
+
+
 def createApp(databasePathOverride=None, configurationDirectory=None, clearSavedSessions=True):
     app = Flask(__name__, static_folder=None)
+    app.url_map.converters["record"] = BrowserRecordConverter
     activeDatabasePath = Path(databasePathOverride or databasePath)
     configurationDirectory = Path(configurationDirectory or (activeDatabasePath.parent if databasePathOverride or testDatabaseGuardEnabled else projectDirectory))
     operationalLogs = OperationalLogs(configurationDirectory)
@@ -209,13 +224,10 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
     persistentLogins = configuration["persistLoginOnRestart"]
     if not persistentLogins and clearSavedSessions:
-        startupConnection = connectDatabase(activeDatabasePath, dailyBackups=True)
-        try:
+        with closing(connectDatabase(activeDatabasePath, dailyBackups=True)) as startupConnection:
             if startupConnection.execute("SELECT 1 FROM browserSessions LIMIT 1").fetchone():
                 with startupConnection:
                     startupConnection.execute("DELETE FROM browserSessions")
-        finally:
-            startupConnection.close()
     sessions = {}
     loginAttempts = {}
     usernameAttempts = {}
@@ -446,7 +458,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         isMutation = request.method not in {"GET", "HEAD", "OPTIONS"}
         identityEndpoints = {"sessionDetails", "ledgers", "invitations", "invitationDecision", "ownershipTransfers", "ownershipTransferDecision", "logOut", "completeProfile", "verifyCode", "resendCode", "registrationWelcome", "ownAccount", "saveOwnName", "saveOwnPassword", "ownSessions", "renameOwnSessionDevice", "revokeOwnSessions", "ownNotificationDevices", "disableOwnNotifications", "renameOwnNotificationDevice"}
         identityOnly = request.endpoint in identityEndpoints and not (request.endpoint == "invitations" and isMutation)
-        ledgerRead = request.path.startswith("/api/") or request.endpoint == "browserPrintReport"
+        ledgerRead = request.path.startswith("/api/")
         if ledgerRead and len(g.accessibleLedgers) > 1 and not (request.headers.get("X-Ledger-ID") or request.args.get("ledger")) and not identityOnly:
             return jsonify({"error": "Select a ledger for this request"}), 409
         if not g.user["ledgerId"] and ledgerRead and request.endpoint not in identityEndpoints:
@@ -712,7 +724,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def saveOwnAccount(passwordChange=False):
         if not configuration["allowAccountSelfService"]:
             return jsonify({"error": "Account self-service is disabled"}), 403
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         expectedFields = {"currentPassword", "newPassword", "confirmation"} if passwordChange else {"firstName", "lastName"}
         if not isinstance(submitted, dict) or set(submitted) != expectedFields:
             raise ValidationError("Submit the required account fields")
@@ -754,7 +766,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.post("/api/account/sessions/label")
     def renameOwnSessionDevice():
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict) or set(submitted) != {"id", "label"} or not isinstance(submitted["id"], str):
             raise ValidationError("Submit a session and device label")
         label = validateDeviceLabel(submitted["label"])
@@ -786,7 +798,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.post("/api/account/sessions/logout")
     def revokeOwnSessions():
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict) or not ((set(submitted) == {"others"} and submitted["others"] is True) or (set(submitted) == {"id"} and isinstance(submitted["id"], str))):
             raise ValidationError("Choose a session or Log out other sessions")
         currentToken = sessionKey(request.cookies.get("npfSession"))
@@ -833,8 +845,8 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.post("/api/account/notifications/label")
     def renameOwnNotificationDevice():
-        submitted = request.get_json(silent=True)
-        if not isinstance(submitted, dict) or set(submitted) != {"id", "label"} or type(submitted["id"]) is not int or submitted["id"] <= 0:
+        submitted = requestJson()
+        if not isinstance(submitted, dict) or set(submitted) != {"id", "label"} or not isRecordUuid(submitted["id"]):
             raise ValidationError("Submit a notification enrollment and device label")
         from push import renameNotificationDevice
         renameNotificationDevice(getDatabase(), g.user["id"], submitted["id"], submitted["label"])
@@ -842,8 +854,8 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.post("/api/account/notifications/disable")
     def disableOwnNotifications():
-        submitted = request.get_json(silent=True)
-        if not isinstance(submitted, dict) or not ((set(submitted) == {"all"} and submitted["all"] is True) or (set(submitted) == {"currentDevice"} and submitted["currentDevice"] is True) or (set(submitted) == {"id"} and type(submitted["id"]) is int and submitted["id"] > 0)):
+        submitted = requestJson()
+        if not isinstance(submitted, dict) or not ((set(submitted) == {"all"} and submitted["all"] is True) or (set(submitted) == {"currentDevice"} and submitted["currentDevice"] is True) or (set(submitted) == {"id"} and isRecordUuid(submitted["id"]))):
             raise ValidationError("Choose a notification enrollment or Disable all notifications")
         connection = getDatabase()
         with connection:
@@ -861,7 +873,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def ledgers():
         if request.method == "GET":
             return jsonify(g.accessibleLedgers)
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict) or set(submitted) != {"name"}:
             raise ValidationError("Submit the ledger name")
         ledgerId = createPersonalLedger(getDatabase(), g.user["id"], submitted["name"])
@@ -879,13 +891,13 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         }
         if owner:
             sharing["invitations"] = [dict(row) for row in connection.execute("""SELECT i.id, u.username, i.role, i.expiresAt FROM sharingInvitations i
-                JOIN users u ON u.id = i.recipientUserId WHERE i.ledgerId = currentLedgerId() AND i.status = 'Pending' AND i.expiresAt > ? ORDER BY i.id""", (int(time.time()),))]
+                JOIN users u ON u.id = i.recipientUserId WHERE i.ledgerId = currentLedgerId() AND i.status = 'Pending' AND i.expiresAt > ? ORDER BY i.rowid""", (int(time.time()),))]
             sharing["ownershipTransfer"] = sentOwnershipTransfer(connection)
         return jsonify(sharing)
 
-    @app.patch("/api/sharing/<int:userId>")
+    @app.patch("/api/sharing/<record:userId>")
     def sharingMember(userId):
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict) or (set(submitted) != {"role"} and submitted != {"revoke": True}):
             raise ValidationError("Submit a role or revoke access")
         changeSharingAccess(getDatabase(), userId, submitted.get("role"), submitted.get("revoke", False))
@@ -895,22 +907,22 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def invitations():
         if request.method == "GET":
             return jsonify(recipientInvitations(getDatabase(), g.user["id"]))
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict):
             raise ValidationError("Submit Username and role")
         invitationId = sendSharingInvitation(getDatabase(), submitted.get("username"), submitted.get("role"))
         g.pushInvitationId = invitationId
         return jsonify({"id": invitationId}), 201
 
-    @app.post("/api/invitations/<int:invitationId>/decision")
+    @app.post("/api/invitations/<record:invitationId>/decision")
     def invitationDecision(invitationId):
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict) or submitted.get("decision") not in {"accept", "decline"}:
             raise ValidationError("Choose Accept or Decline")
         ledgerId = decideSharingInvitation(getDatabase(), invitationId, g.user["id"], submitted["decision"])
         return jsonify({"ledgerId": ledgerId})
 
-    @app.post("/api/invitations/<int:invitationId>/cancel")
+    @app.post("/api/invitations/<record:invitationId>/cancel")
     def cancelInvitation(invitationId):
         decideSharingInvitation(getDatabase(), invitationId, g.user["id"], "cancel")
         return jsonify({"status": "ok"})
@@ -944,7 +956,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             usernameAttempts.pop(username, None)
         return jsonify({"id": transferId}), 201
 
-    @app.post("/api/sharing/ownership-transfer/<int:transferId>/cancel")
+    @app.post("/api/sharing/ownership-transfer/<record:transferId>/cancel")
     def cancelOwnershipTransfer(transferId):
         with authenticationLock:
             if sessions.get(sessionKey(request.cookies.get("npfSession"))) is not g.browserSession:
@@ -957,7 +969,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def ownershipTransfers():
         return jsonify(receivedOwnershipTransfers(getDatabase(), g.user["id"]))
 
-    @app.post("/api/ownership-transfers/<int:transferId>/decision")
+    @app.post("/api/ownership-transfers/<record:transferId>/decision")
     def ownershipTransferDecision(transferId):
         submitted = jsonObject()
         if set(submitted) != {"decision"} or submitted["decision"] not in ("accept", "decline"):
@@ -973,7 +985,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def saveLedgerName():
         connection = getDatabase()
         if request.method == "PUT":
-            submitted = request.get_json(silent=True)
+            submitted = requestJson()
             if not isinstance(submitted, dict):
                 raise ValidationError("Submit the ledger name")
             renameLedger(connection, submitted.get("name"))
@@ -997,8 +1009,11 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def robots():
         return Response("User-agent: *\nDisallow: /\n", content_type="text/plain; charset=utf-8")
 
+    def requestJson():
+        return request.get_json(silent=True)
+
     def jsonObject():
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict):
             raise ValidationError("Request body must be a JSON object")
         return submitted
@@ -1162,11 +1177,8 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.route("/health")
     def health():
-        connection = connectDatabase(app.config["DATABASE_PATH"])
-        try:
+        with closing(connectDatabase(app.config["DATABASE_PATH"])) as connection:
             connection.execute("SELECT 1").fetchone()
-        finally:
-            connection.close()
         return {"status": "ok", "schemaVersion": schemaVersion, "applicationVersion": applicationVersion}
 
     @app.get("/api/application")
@@ -1184,6 +1196,20 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         displayValue = formatLedgerMoney(amountCents, ledgerPreferences(getDatabase()))
         return {"amountCents": amountCents, "inputValue": inputValue, "displayValue": displayValue}
 
+    @app.get("/api/transaction-filter-records")
+    def transactionFilterRecords():
+        connection = getDatabase()
+        records = {}
+        for field, table in (("account", "accounts"), ("category", "categories")):
+            reference = request.args.get(field)
+            if reference and re.fullmatch(r"[1-9][0-9]{0,18}", reference) and int(reference) <= 9223372036854775807:
+                candidate = legacyRecordUuid(connection, table, int(reference))
+                if candidate and getDatabase().execute(
+                    f"SELECT 1 FROM scoped{table} WHERE id = ?", (candidate,)
+                ).fetchone():
+                    records[field] = candidate
+        return jsonify(records)
+
     @app.get("/api/accounts")
     def listAccounts():
         connection = getDatabase()
@@ -1194,13 +1220,13 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def transactionEventRows(connection):
         return connection.execute(
             """
-            SELECT t.*, a.name AS accountName, a.accountClass, a.active AS accountActive,
+            SELECT t.*, t.rowid AS insertionOrder, a.name AS accountName, a.accountClass, a.active AS accountActive,
                    c.name AS categoryName, c.reportingRole AS categoryRole, c.active AS categoryActive,
                    EXISTS(SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id) AS hasChildren
-            FROM scopedtransactions AS t
+            FROM transactions AS t
             JOIN scopedaccounts AS a ON a.id = t.accountId
             LEFT JOIN scopedcategories AS c ON c.id = t.categoryId
-            ORDER BY t.date DESC, t.id DESC
+            WHERE t.ledgerId = currentLedgerId() ORDER BY t.date DESC, t.rowid DESC
             """
         ).fetchall()
 
@@ -1219,7 +1245,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                 event["simulatorEligible"] = True
             except ValidationError:
                 event["simulatorEligible"] = False
-            for field in ("accountActive", "categoryActive", "hasChildren"):
+            for field in ("accountActive", "categoryActive", "hasChildren", "insertionOrder"):
                 event.pop(field, None)
 
     @app.get("/api/dashboard")
@@ -1237,9 +1263,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                 row for row in accountBalances(connection, activeOnly=True)
                 if row["accountClass"] in ("cash", "credit")
             ]
-            if connection.actorKind != "integration" and (
-                request.args.get("includeSavingsGoals") == "true" or request.endpoint == "browserPrintReport"
-            ):
+            if connection.actorKind != "integration" and request.args.get("includeSavingsGoals") == "true":
                 report["savingsGoals"] = savingsGoalsSummary(connection, accounts=accountRows, today=today)
         report["totalCreditBalanceCents"] = -sum(
             row["balanceCents"] for row in accountRows if row["accountClass"] == "credit"
@@ -1327,7 +1351,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"id": accountId}), 201
 
-    @app.patch("/api/accounts/<int:accountId>")
+    @app.patch("/api/accounts/<record:accountId>")
     def editAccount(accountId):
         accountRequest = jsonObject()
         existingAccount = getDatabase().execute(
@@ -1375,7 +1399,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                 f"Warning begins at a {formatLedgerMoney(warningBalanceCents, ledgerPreferences(getDatabase()))} balance.",
         })
 
-    @app.post("/api/accounts/<int:accountId>/reconciliation")
+    @app.post("/api/accounts/<record:accountId>/reconciliation")
     def reconcileBalance(accountId):
         reconciliationRequest = jsonObject()
         balanceOffsetCents, differenceCents = reconcileAccountBalance(
@@ -1414,7 +1438,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"id": categoryId}), 201
 
-    @app.patch("/api/categories/<int:categoryId>")
+    @app.patch("/api/categories/<record:categoryId>")
     def editCategory(categoryId):
         categoryRequest = jsonObject()
         updateCategory(
@@ -1426,7 +1450,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/categories/<int:categoryId>")
+    @app.delete("/api/categories/<record:categoryId>")
     def removeCategory(categoryId):
         deleteCategory(getDatabase(), categoryId)
         return jsonify({"status": "ok"})
@@ -1447,7 +1471,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.put("/api/settings/integration-transfers")
     def saveIntegrationTransferSettings():
-        settingsRequest = request.get_json(silent=True)
+        settingsRequest = requestJson()
         if not isinstance(settingsRequest, dict) or set(settingsRequest) != {"useDefaultDescription"} or type(settingsRequest["useDefaultDescription"]) is not bool:
             raise ValidationError("Submit useDefaultDescription as a Boolean")
         connection = getDatabase()
@@ -1456,38 +1480,33 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         return jsonify({"useDefaultDescription": settingsRequest["useDefaultDescription"]})
 
     @app.get("/api/simulator")
-    def getSimulator(repairMissingLinks=None):
+    def getSimulator():
         rawPlanId = request.args.get("plan")
-        try:
-            planId = int(rawPlanId) if rawPlanId else None
-        except ValueError:
-            planId = None
-        if repairMissingLinks is None:
-            repairMissingLinks = bool(g.user and g.user["role"] in {"owner", "member"})
+        planId = rawPlanId if isRecordUuid(rawPlanId) else None
+        repairMissingLinks = bool(g.user and g.user["role"] in {"owner", "member"})
         return jsonify(simulatorWorkspace(getDatabase(), planId, repairMissingLinks=repairMissingLinks))
 
     @app.get("/api/simulator/send-preview")
     def simulatorSendPreview():
         transactionId = request.args.get("transactionId")
         transferId = request.args.get("transferId")
-        try:
-            transactionId = int(transactionId) if transactionId else None
-        except ValueError as error:
-            raise ValidationError("Transaction does not exist") from error
+        if transactionId is not None and not isRecordUuid(transactionId):
+            raise ValidationError("Transaction does not exist")
         mapping = simulatorLedgerMapping(getDatabase(), transactionId, transferId)
         plans = getDatabase().execute(
-            "SELECT id, name, planDate FROM scopedsimulatorPlans ORDER BY planDate, id"
+            "SELECT id, name, planDate FROM simulatorPlans WHERE ledgerId = currentLedgerId() ORDER BY planDate, rowid"
         ).fetchall()
         return jsonify({"preview": mapping, "plans": [dict(plan) for plan in plans]})
 
     @app.post("/api/simulator/send")
     def sendTransactionToSimulator():
         sendRequest = jsonObject()
-        try:
-            planId = int(sendRequest.get("planId"))
-            transactionId = int(sendRequest["transactionId"]) if sendRequest.get("transactionId") else None
-        except (TypeError, ValueError) as error:
-            raise ValidationError("Simulator plan is required") from error
+        planId = sendRequest.get("planId")
+        transactionId = sendRequest.get("transactionId") or None
+        if not isRecordUuid(planId):
+            raise ValidationError("Simulator plan is required")
+        if transactionId is not None and not isRecordUuid(transactionId):
+            raise ValidationError("Transaction does not exist")
         rowId, planName = sendLedgerEventToSimulator(
             getDatabase(), planId, transactionId, sendRequest.get("transferId") or None
         )
@@ -1496,48 +1515,45 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     @app.post("/api/simulator/plans")
     def addSimulatorPlan():
         planRequest = jsonObject()
-        duplicatePlanId = planRequest.get("duplicatePlanId")
-        if duplicatePlanId not in (None, ""):
-            try:
-                duplicatePlanId = int(duplicatePlanId)
-            except (TypeError, ValueError) as error:
-                raise ValidationError("Source plan does not exist") from error
+        duplicatePlanId = planRequest.get("duplicatePlanId") or None
+        if duplicatePlanId is not None and not isRecordUuid(duplicatePlanId):
+            raise ValidationError("Source plan does not exist")
         planId = createSimulatorPlan(getDatabase(), planRequest.get("name"), planRequest.get("planDate"), duplicatePlanId)
         return jsonify({"id": planId}), 201
 
-    @app.patch("/api/simulator/plans/<int:planId>")
+    @app.patch("/api/simulator/plans/<record:planId>")
     def editSimulatorPlan(planId):
         planRequest = jsonObject()
         updateSimulatorPlan(getDatabase(), planId, planRequest.get("name"), planRequest.get("planDate"))
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/simulator/plans/<int:planId>")
+    @app.delete("/api/simulator/plans/<record:planId>")
     def removeSimulatorPlan(planId):
         deleteSimulatorPlan(getDatabase(), planId)
         return jsonify({"status": "ok"})
 
-    @app.post("/api/simulator/plans/<int:planId>/rows")
+    @app.post("/api/simulator/plans/<record:planId>/rows")
     def addSimulatorRow(planId):
         rowRequest = jsonObject()
         rowId = saveSimulatorRow(getDatabase(), planId, None, rowRequest.get("rowType"),
             rowRequest.get("fromAccountId"), rowRequest.get("toAccountId"), rowRequest.get("categoryId"),
-            rowRequest.get("label"), rowRequest.get("amount"))
+            rowRequest.get("label"), rowRequest.get("amount"), selectedTemplateId=rowRequest.get("selectedTemplateId"), goalId=rowRequest.get("goalId"))
         return jsonify({"id": rowId}), 201
 
-    @app.patch("/api/simulator/plans/<int:planId>/rows/<int:rowId>")
+    @app.patch("/api/simulator/plans/<record:planId>/rows/<record:rowId>")
     def editSimulatorRow(planId, rowId):
         rowRequest = jsonObject()
         saveSimulatorRow(getDatabase(), planId, rowId, rowRequest.get("rowType"),
             rowRequest.get("fromAccountId"), rowRequest.get("toAccountId"), rowRequest.get("categoryId"),
-            rowRequest.get("label"), rowRequest.get("amount"))
+            rowRequest.get("label"), rowRequest.get("amount"), selectedTemplateId=rowRequest.get("selectedTemplateId"), goalId=rowRequest.get("goalId"))
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/simulator/plans/<int:planId>/rows/<int:rowId>")
+    @app.delete("/api/simulator/plans/<record:planId>/rows/<record:rowId>")
     def removeSimulatorRow(planId, rowId):
         deleteSimulatorRow(getDatabase(), planId, rowId)
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/simulator/plans/<int:planId>/executed-rows")
+    @app.delete("/api/simulator/plans/<record:planId>/executed-rows")
     def removeExecutedSimulatorRows(planId):
         cleanupRequest = jsonObject()
         planName, deletedCount = deleteExecutedSimulatorRows(
@@ -1545,30 +1561,36 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"status": "ok", "planName": planName, "deletedCount": deletedCount})
 
-    @app.patch("/api/simulator/plans/<int:planId>/rows/<int:rowId>/execution")
+    @app.patch("/api/simulator/plans/<record:planId>/rows/<record:rowId>/execution")
     def editSimulatorExecution(planId, rowId):
         executionRequest = jsonObject()
         setSimulatorRowExecuted(getDatabase(), planId, rowId, bool(executionRequest.get("executed")))
         return jsonify({"status": "ok"})
 
-    @app.post("/api/simulator/plans/<int:planId>/rows/<int:rowId>/transaction")
+    @app.put("/api/simulator/plans/<record:planId>/rows/<record:rowId>/savings-goal-allocation")
+    def recordSimulatorSavingsGoal(planId, rowId):
+        payload = jsonObject()
+        return jsonify(savingsGoalAllocation(getDatabase(), payload.get("goalId"), payload, save=True, simulatorRow=(planId, rowId)))
+
+    @app.post("/api/simulator/plans/<record:planId>/rows/<record:rowId>/transaction")
     def recordSimulatorOrdinaryTransaction(planId, rowId):
         transactionRequest = jsonObject()
         transactionId = recordSimulatorTransaction(
             getDatabase(), planId, rowId, transactionRequest.get("accountId"),
             transactionRequest.get("date"), transactionRequest.get("description"),
             transactionRequest.get("categoryId"), transactionRequest.get("amount"),
-            transactionRequest.get("pinned", False),
+            transactionRequest.get("pinned", False), goalChoice=transactionRequest.get("goalChoice"),
         )
         return jsonify({"id": transactionId}), 201
 
-    @app.post("/api/simulator/plans/<int:planId>/rows/<int:rowId>/transfer")
+    @app.post("/api/simulator/plans/<record:planId>/rows/<record:rowId>/transfer")
     def recordSimulatorPaymentOrTransfer(planId, rowId):
         transferRequest = jsonObject()
         transferId, transactionId = recordSimulatorTransfer(
             getDatabase(), planId, rowId, transferRequest.get("date"),
             transferRequest.get("fromAccountId"), transferRequest.get("toAccountId"),
             transferRequest.get("amount"), transferRequest.get("description", "Transfer"),
+            fromGoalChoice=transferRequest.get("fromGoalChoice"), toGoalChoice=transferRequest.get("toGoalChoice"),
         )
         return jsonify({"transferId": transferId, "transactionId": transactionId}), 201
 
@@ -1637,16 +1659,10 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         if transactionType != "all":
             events = [event for event in events if bool(event["transferId"]) == (transactionType == "transfers")]
         if accountId:
-            try:
-                selectedAccountId = int(accountId)
-            except ValueError as error:
-                raise ValidationError("Account ID must be an integer") from error
+            selectedAccountId = accountIdentifier(getDatabase(), accountId)
             events = [event for event in events if selectedAccountId in {event["accountId"], event.get("toAccountId")}]
         if categoryId:
-            try:
-                selectedCategoryId = int(categoryId)
-            except ValueError as error:
-                raise ValidationError("Category ID must be an integer") from error
+            selectedCategoryId = categoryIdentifier(getDatabase(), categoryId)
             events = [event for event in events if not event["transferId"] and event["categoryId"] == selectedCategoryId]
         if description:
             events = [event for event in events if description.casefold() in event["description"].casefold()]
@@ -1660,7 +1676,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                 return (event["categoryName"] or "").casefold()
             return event[sort].casefold()
 
-        events.sort(key=lambda event: (eventSortValue(event), event["id"]), reverse=direction == "desc")
+        events.sort(key=lambda event: (eventSortValue(event), event["insertionOrder"]), reverse=direction == "desc")
         if sort == "category":
             events.sort(key=lambda event: event["categoryName"] is None)
         amountMode = request.args.get("amountMode", "any")
@@ -1717,7 +1733,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
         suggestions = []
         seen = set()
-        descriptions = getDatabase().execute("SELECT description FROM scopedtransactions ORDER BY date DESC, id DESC")
+        descriptions = getDatabase().execute("SELECT description FROM transactions WHERE ledgerId = currentLedgerId() ORDER BY date DESC, rowid DESC")
         for row in descriptions:
             description = row["description"]
             if description == typed:
@@ -1752,12 +1768,14 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                 transactionRequest.get("amount"), transactionRequest.get("pinned", False),
                 reimbursement.get("accountId"), reimbursement.get("date"),
                 reimbursement.get("description"), reimbursement.get("amount"),
+                goalChoice=transactionRequest.get("goalChoice"), reimbursementGoalChoice=reimbursement.get("goalChoice"),
             )
             return jsonify({"id": transactionId, "reimbursementId": reimbursementId}), 201
         transactionId = createTransaction(
             getDatabase(), transactionRequest.get("accountId"), transactionRequest.get("date"),
             transactionRequest.get("description"), transactionRequest.get("categoryId"),
             transactionRequest.get("amount"), transactionRequest.get("pinned", False),
+            goalChoice=transactionRequest.get("goalChoice"),
         )
         return jsonify({"id": transactionId}), 201
 
@@ -1767,7 +1785,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         createdCount = createBulkTransactions(getDatabase(), bulkRequest.get("rows"))
         return jsonify({"createdCount": createdCount}), 201
 
-    @app.patch("/api/transactions/<int:transactionId>")
+    @app.patch("/api/transactions/<record:transactionId>")
     def editTransaction(transactionId):
         transactionRequest = jsonObject()
         updateTransaction(
@@ -1778,7 +1796,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/transactions/<int:transactionId>")
+    @app.delete("/api/transactions/<record:transactionId>")
     def removeTransaction(transactionId):
         deleteTransaction(getDatabase(), transactionId)
         return jsonify({"status": "ok"})
@@ -1790,6 +1808,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             getDatabase(), transferRequest.get("date"), transferRequest.get("fromAccountId"),
             transferRequest.get("toAccountId"), transferRequest.get("amount"),
             transferRequest.get("description", "Transfer"),
+            fromGoalChoice=transferRequest.get("fromGoalChoice"), toGoalChoice=transferRequest.get("toGoalChoice"),
         )
         return jsonify({"transferId": transferId}), 201
 
@@ -1799,9 +1818,9 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             return jsonify({"eligible": False})
         connection = getDatabase()
         try:
-            fromId = int(request.args.get("fromAccountId", ""))
-            toId = int(request.args.get("toAccountId", ""))
-        except ValueError:
+            fromId = accountIdentifier(connection, request.args.get("fromAccountId"))
+            toId = accountIdentifier(connection, request.args.get("toAccountId"))
+        except ValidationError:
             return jsonify({"eligible": False})
         accountRows = accountBalances(connection, activeOnly=True, accountIds=(fromId, toId))
         accountMap = {row["id"]: row for row in accountRows}
@@ -1866,13 +1885,14 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                    a.active AS accountActive, a.accountClass, c.active AS categoryActive,
                    c.reportingRole AS categoryRole,
                    EXISTS(SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id) AS hasChildren
-            FROM scopedtransactionTemplates AS tt
+            FROM transactionTemplates AS tt
             LEFT JOIN scopedaccounts AS a ON a.id = tt.accountId
             LEFT JOIN scopedcategories AS c ON c.id = tt.categoryId
+            WHERE tt.ledgerId = currentLedgerId() ORDER BY tt.rowid
             """
         ).fetchall()
         templates = []
-        for row in sorted(rows, key=lambda row: (row["name"].casefold(), row["id"])):
+        for row in sorted(rows, key=lambda row: row["name"].casefold()):
             template = {key: row[key] for key in row.keys()
                         if key not in ("accountActive", "accountClass", "categoryActive", "categoryRole", "hasChildren")}
             if forBudgetEditor:
@@ -1898,7 +1918,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"id": templateId}), 201
 
-    @app.patch("/api/templates/<int:templateId>")
+    @app.patch("/api/templates/<record:templateId>")
     def editTemplate(templateId):
         templateRequest = jsonObject()
         updateTemplate(
@@ -1909,7 +1929,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/templates/<int:templateId>")
+    @app.delete("/api/templates/<record:templateId>")
     def removeTemplate(templateId):
         deleteTemplate(getDatabase(), templateId)
         return jsonify({"status": "ok"})
@@ -1933,11 +1953,16 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                         plan["reserveTargetCents"] = selectedPlan["reserveTargetCents"]
                         plan["upcomingExpectedDate"] = selectedPlan["upcomingExpectedDate"]
                 budgetSummary["totalReserveTargetCents"] = selectedDateSummary["totalReserveTargetCents"]
-            if connection.actorKind != "integration" and (
-                request.args.get("includeSavingsGoals") == "true" or request.endpoint == "browserPrintReport"
-            ):
-                budgetSummary["savingsGoals"] = savingsGoalsSummary(connection, budget=budgetSummary, includeBudgetItems=request.endpoint == "getBudget")
+            if connection.actorKind != "integration" and request.args.get("includeSavingsGoals") == "true":
+                budgetSummary["savingsGoals"] = savingsGoalsSummary(connection, budget=budgetSummary, includeBudgetItems=True)
         return jsonify(budgetSummary)
+
+    @app.get("/api/savings-goals")
+    def getSavingsGoals():
+        connection = getDatabase()
+        with connection:
+            connection.execute("BEGIN")
+            return jsonify(savingsGoalsSummary(connection))
 
     @app.post("/api/savings-goals/target-preview")
     def previewSavingsGoalTarget():
@@ -1947,20 +1972,20 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def addSavingsGoal():
         return jsonify({"id": saveSavingsGoal(getDatabase(), jsonObject())}), 201
 
-    @app.put("/api/savings-goals/<int:goalId>")
+    @app.put("/api/savings-goals/<record:goalId>")
     def editSavingsGoal(goalId):
         return jsonify({"id": saveSavingsGoal(getDatabase(), jsonObject(), goalId)})
 
-    @app.delete("/api/savings-goals/<int:goalId>")
+    @app.delete("/api/savings-goals/<record:goalId>")
     def removeSavingsGoal(goalId):
         deleteSavingsGoal(getDatabase(), goalId, jsonObject().get("revision"))
         return jsonify({"status": "ok"})
 
-    @app.post("/api/savings-goals/<int:goalId>/allocation-preview")
+    @app.post("/api/savings-goals/<record:goalId>/allocation-preview")
     def previewSavingsGoalAllocation(goalId):
         return jsonify(savingsGoalAllocation(getDatabase(), goalId, jsonObject()))
 
-    @app.put("/api/savings-goals/<int:goalId>/allocation")
+    @app.put("/api/savings-goals/<record:goalId>/allocation")
     def allocateSavingsGoal(goalId):
         return jsonify(savingsGoalAllocation(getDatabase(), goalId, jsonObject(), save=True))
 
@@ -2009,7 +2034,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"id": budgetId}), 201
 
-    @app.patch("/api/flexible-budgets/<int:budgetId>")
+    @app.patch("/api/flexible-budgets/<record:budgetId>")
     def editFlexibleBudget(budgetId):
         budgetRequest = jsonObject()
         updateFlexibleCategoryBudget(
@@ -2018,7 +2043,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/flexible-budgets/<int:budgetId>")
+    @app.delete("/api/flexible-budgets/<record:budgetId>")
     def removeFlexibleBudget(budgetId):
         deleteFlexibleCategoryBudget(getDatabase(), budgetId)
         return jsonify({"status": "ok"})
@@ -2032,7 +2057,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"id": planId}), 201
 
-    @app.patch("/api/expected-income-plans/<int:planId>")
+    @app.patch("/api/expected-income-plans/<record:planId>")
     def editExpectedIncome(planId):
         planRequest = jsonObject()
         updateExpectedIncomePlan(
@@ -2042,7 +2067,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/expected-income-plans/<int:planId>")
+    @app.delete("/api/expected-income-plans/<record:planId>")
     def removeExpectedIncome(planId):
         deleteExpectedIncomePlan(getDatabase(), planId)
         return jsonify({"status": "ok"})
@@ -2056,7 +2081,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"id": planId}), 201
 
-    @app.patch("/api/planned-credit-payments/<int:planId>")
+    @app.patch("/api/planned-credit-payments/<record:planId>")
     def editPlannedPayment(planId):
         planRequest = jsonObject()
         updatePlannedCreditPayment(
@@ -2065,7 +2090,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/planned-credit-payments/<int:planId>")
+    @app.delete("/api/planned-credit-payments/<record:planId>")
     def removePlannedPayment(planId):
         deletePlannedCreditPayment(getDatabase(), planId)
         return jsonify({"status": "ok"})
@@ -2080,7 +2105,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"id": planId}), 201
 
-    @app.patch("/api/sinking-funds/<int:planId>")
+    @app.patch("/api/sinking-funds/<record:planId>")
     def editSinkingFund(planId):
         planRequest = jsonObject()
         updateSinkingFundPlan(
@@ -2090,7 +2115,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         )
         return jsonify({"status": "ok"})
 
-    @app.delete("/api/sinking-funds/<int:planId>")
+    @app.delete("/api/sinking-funds/<record:planId>")
     def removeSinkingFund(planId):
         deleteSinkingFundPlan(getDatabase(), planId)
         return jsonify({"status": "ok"})
@@ -2109,29 +2134,29 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     def integrationSecrets():
         connection = getDatabase()
         if request.method == "POST":
-            secretRequest = request.get_json(silent=True)
+            secretRequest = requestJson()
             if not isinstance(secretRequest, dict) or not isinstance(secretRequest.get("label"), str):
                 raise ValidationError("Label must be text")
             secretId = createIntegrationSecret(connection, secretRequest["label"])
             return jsonify({"id": secretId}), 201
-        return jsonify([dict(row) for row in connection.execute("SELECT k.id, k.label, k.active, k.revoked, k.credentialAvailable, k.creatorMigrationAssigned, u.username AS creatorUsername, CASE WHEN credentialAvailable = 0 THEN 'Credential excluded' WHEN revoked = 1 THEN 'Revoked' WHEN active = 1 THEN 'Enabled' ELSE 'Disabled' END AS status FROM scopedintegrationSecrets k JOIN users u ON u.id = k.creatorUserId ORDER BY k.id")])
+        return jsonify([dict(row) for row in connection.execute("SELECT k.id, k.label, k.active, k.revoked, k.credentialAvailable, k.creatorMigrationAssigned, u.username AS creatorUsername, CASE WHEN credentialAvailable = 0 THEN 'Credential excluded' WHEN revoked = 1 THEN 'Revoked' WHEN active = 1 THEN 'Enabled' ELSE 'Disabled' END AS status FROM integrationSecrets k JOIN users u ON u.id = k.creatorUserId WHERE k.ledgerId = currentLedgerId() ORDER BY k.rowid")])
 
-    @app.patch("/api/integration-secrets/<int:secretId>")
+    @app.patch("/api/integration-secrets/<record:secretId>")
     def editIntegrationLabel(secretId):
-        secretRequest = request.get_json(silent=True)
+        secretRequest = requestJson()
         if not isinstance(secretRequest, dict) or set(secretRequest) != {"label"}:
             raise ValidationError("Submit only the integration label")
         updateIntegrationLabel(getDatabase(), secretId, secretRequest["label"])
         return jsonify({"status": "ok"})
 
-    @app.post("/api/integration-secrets/<int:secretId>/reveal")
+    @app.post("/api/integration-secrets/<record:secretId>/reveal")
     def revealIntegrationSecret(secretId):
         secret = getDatabase().execute("SELECT secret FROM scopedintegrationSecrets WHERE id = ?", (secretId,)).fetchone()
         if not secret or not secret["secret"]:
             raise ValidationError("Integration credential is unavailable; create a new key")
         return jsonify({"secret": secret["secret"]})
 
-    @app.delete("/api/integration-secrets/<int:secretId>")
+    @app.delete("/api/integration-secrets/<record:secretId>")
     def revokeIntegrationSecret(secretId):
         connection = getDatabase()
         with connection:
@@ -2139,9 +2164,9 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
                 raise ValidationError("Integration secret does not exist")
         return jsonify({"status": "ok"})
 
-    @app.post("/api/integration-secrets/<int:secretId>/state")
+    @app.post("/api/integration-secrets/<record:secretId>/state")
     def changeIntegrationState(secretId):
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict) or set(submitted) != {"enabled"} or type(submitted["enabled"]) is not bool:
             raise ValidationError("Submit enabled as a Boolean")
         setIntegrationState(getDatabase(), secretId, submitted["enabled"])
@@ -2157,7 +2182,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         connection = getDatabase()
         if request.method == "GET":
             return {"publicKey": applicationKey(connection)[1], "endpoints": [row[0] for row in connection.execute("SELECT endpoint FROM pushSubscriptions WHERE userId = ? AND ledgerId = ?", (g.user["id"], g.user["ledgerId"]))]}
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if request.method == "POST":
             with authenticationLock:
                 if sessions.get(sessionKey(request.cookies.get("npfSession"))) is not g.browserSession:
@@ -2193,9 +2218,10 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     @app.get("/api/pending/status")
     def pendingStatus():
         connection = getDatabase()
-        rows = connection.execute("SELECT id, kind FROM scopedpendingSubmissions WHERE status = 'Pending' ORDER BY id").fetchall()
-        latestId = connection.execute("SELECT COALESCE(MAX(id), 0) FROM scopedpendingSubmissions").fetchone()[0]
-        return jsonify({"count": len(rows), "ids": [row["id"] for row in rows], "latestId": latestId})
+        rows = connection.execute("SELECT id, status FROM pendingSubmissions WHERE ledgerId = currentLedgerId() ORDER BY rowid").fetchall()
+        pendingIds = [row["id"] for row in rows if row["status"] == "Pending"]
+        return jsonify({"count": len(pendingIds), "ids": pendingIds, "latestId": rows[-1]["id"] if rows else None})
+
 
     @app.get("/api/calendar")
     def calendarStatus():
@@ -2203,17 +2229,25 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.get("/api/pending")
     def reviewPending():
-        rows = pendingReviewRows(getDatabase())
-        return jsonify({**pendingCounts(rows), "rows": rows})
+        connection = getDatabase()
+        with connection:
+            connection.execute("BEGIN")
+            rows = pendingReviewRows(connection)
+            goals = savingsGoalsSummary(connection) if any(row["kind"] == "goal" for row in rows) else None
+            return jsonify({**pendingCounts(rows), "rows": rows, **({"savingsGoals": goals} if goals is not None else {})})
 
-    @app.patch("/api/pending/<int:proposalId>")
+    @app.post("/api/pending/goals-preview")
+    def previewPendingGoals():
+        return jsonify(pendingGoalProjection(getDatabase(), jsonObject().get("rows")))
+
+    @app.patch("/api/pending/<record:proposalId>")
     def savePendingRow(proposalId):
-        nextVersion = savePendingReview(getDatabase(), proposalId, request.get_json(silent=True))
+        nextVersion = savePendingReview(getDatabase(), proposalId, requestJson())
         return jsonify({"reviewVersion": nextVersion})
 
     @app.post("/api/pending/summary")
     def summarizePending():
-        submitted = request.get_json(silent=True)
+        submitted = requestJson()
         if not isinstance(submitted, dict) or set(submitted) != {"rows"}:
             raise ValidationError("Submit summary rows only")
         summary = pendingReviewSummary(submitted["rows"])
@@ -2225,22 +2259,22 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.post("/api/pending/preview")
     def previewPending():
-        row = request.get_json(silent=True)
+        row = requestJson()
         if not isinstance(row, dict):
             raise ValidationError("Review fields must be an object")
         kind = row.get("kind", "transaction")
-        if kind not in {"transaction", "transfer"}:
+        if kind not in {"transaction", "transfer", "goal"}:
             raise ValidationError("Invalid proposal kind")
         values, role = preparePending(getDatabase(), kind, row)
         return jsonify({"ledgerAmountCents": values[3] if kind == "transaction" else None, "reviewedRole": role, "valid": True})
 
     @app.post("/api/pending/manual")
     def createManualPending():
-        proposal, created = submitPendingEntry(getDatabase(), None, request.get_json(silent=True))
+        proposal, created = submitPendingEntry(getDatabase(), None, requestJson())
         if created: g.pushProposalId = proposal["id"]
         return jsonify(statusResult(proposal)), 201 if created else 200
 
-    @app.get("/api/transactions/<int:transactionId>/pending-snapshot")
+    @app.get("/api/transactions/<record:transactionId>/pending-snapshot")
     def transactionPendingSnapshot(transactionId):
         if g.user["role"] not in {"owner", "member"}:
             return jsonify({"error": "Owner or Member access required"}), 403
@@ -2260,7 +2294,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         if created: g.pushProposalId = proposal["id"]
         return jsonify(statusResult(proposal)), 201 if created else 200
 
-    @app.post("/api/transactions/<int:transactionId>/move-to-pending")
+    @app.post("/api/transactions/<record:transactionId>/move-to-pending")
     def moveTransactionPending(transactionId):
         return movePendingRequest(transactionId=transactionId)
 
@@ -2270,7 +2304,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
 
     @app.post("/api/pending/decision")
     def decidePending():
-        decision = request.get_json(silent=True)
+        decision = requestJson()
         if not isinstance(decision, dict):
             raise ValidationError("Decision must be an object")
         count = decidePendingTransactions(getDatabase(), decision.get("decision"), decision.get("rows"), decision.get("approveAll", False))
@@ -2296,11 +2330,11 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         rows = pendingReviewRows(getDatabase())
         return jsonify({**pendingCounts(rows), "rows": rows})
 
-    @app.put("/api/integration/submissions/<int:proposalId>")
+    @app.put("/api/integration/submissions/<record:proposalId>")
     def updateIntegrationPending(proposalId):
         if request.args:
             raise ValidationError("Pending update does not accept query parameters")
-        nextVersion = savePendingReview(getDatabase(), proposalId, request.get_json(silent=True), integrationUpdate=True)
+        nextVersion = savePendingReview(getDatabase(), proposalId, requestJson(), integrationUpdate=True)
         if nextVersion is None:
             return jsonify({"error": "Pending proposal does not exist"}), 404
         return jsonify({"reviewVersion": nextVersion})
@@ -2311,7 +2345,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         if request.method == "POST":
             if request.args:
                 raise ValidationError("Submission does not accept query parameters")
-            proposal, created = submitPendingEntry(connection, g.integration["id"], request.get_json(silent=True))
+            proposal, created = submitPendingEntry(connection, g.integration["id"], requestJson())
             if created: g.pushProposalId = proposal["id"]
             return jsonify(statusResult(proposal)), 201 if created else 200
         if set(request.args) - {"limit", "offset", "submissionId", "status"}:
@@ -2328,7 +2362,7 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
             where += " AND status = ?"
             queryValues.append(request.args["status"])
         total = connection.execute("SELECT COUNT(*) FROM scopedpendingSubmissions WHERE " + where, queryValues).fetchone()[0]
-        rows = connection.execute("SELECT * FROM scopedpendingSubmissions WHERE " + where + " ORDER BY id LIMIT ? OFFSET ?", [*queryValues, limit, offset]).fetchall()
+        rows = connection.execute("SELECT * FROM pendingSubmissions WHERE ledgerId = currentLedgerId() AND " + where + " ORDER BY rowid LIMIT ? OFFSET ?", [*queryValues, limit, offset]).fetchall()
         return jsonify({"submissions": [statusResult(row) for row in rows], "total": total, "offset": offset, "limit": limit, "nextOffset": offset + limit if offset + limit < total else None})
 
     integrationTransactionFilters = {
@@ -2337,28 +2371,19 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
     }
 
     def validateIntegrationTransactionIds():
-        for filterName, label in (("accountId", "Account"), ("categoryId", "Category")):
-            if filterName in request.args:
-                try:
-                    selectedId = int(request.args[filterName])
-                except ValueError as error:
-                    raise ValidationError(f"{label} ID must be a positive integer") from error
-                if selectedId < 1:
-                    raise ValidationError(f"{label} ID must be a positive integer")
-
-    def transactionExportHistory():
-        validateIntegrationTransactionIds()
-        limit, offset = pageBounds() if "limit" in request.args or "offset" in request.args else (None, 0)
-        today = date.today()
-        events = transactionHistoryEvents(today)
-        page = events if limit is None else events[offset:offset + limit]
-        return events, page, today
+        if "accountId" in request.args:
+            accountIdentifier(getDatabase(), request.args["accountId"])
+        if "categoryId" in request.args:
+            categoryIdentifier(getDatabase(), request.args["categoryId"])
 
     @app.get("/api/integration/read/transactions.csv")
     def integrationTransactionsCsv():
         if set(request.args) - integrationTransactionFilters:
             raise ValidationError("Unsupported read filter")
-        _, page, _ = transactionExportHistory()
+        validateIntegrationTransactionIds()
+        limit, offset = pageBounds() if "limit" in request.args or "offset" in request.args else (None, 0)
+        events = transactionHistoryEvents(date.today())
+        page = events if limit is None else events[offset:offset + limit]
 
         def csvText(value):
             text = value or ""
@@ -2395,83 +2420,6 @@ def createApp(databasePathOverride=None, configurationDirectory=None, clearSaved
         "savings-goals": (integrationSavingsGoals, set()),
         "transactions": (listTransactions, integrationTransactionFilters | {"includeSummary"}),
     }
-
-    printScreens = {
-        "dashboard": ("Dashboard", {"breakdown", "hideZeros"}),
-        "transactions": ("Transactions", set()),
-        "budget": ("Budget", set()),
-        "simulator": ("Simulator", set()),
-        "settings": ("Settings", set()),
-    }
-    dashboardBreakdowns = {
-        "expenseCategory": "Expense by Category",
-        "expenseCategoryAccount": "Expense Details by Category",
-        "expenseAccount": "Expense by Account",
-        "expenseAccountCategory": "Expense Details by Account",
-        "incomeAccount": "Income by Account",
-        "netChangeAccount": "Net Transactions by Account",
-        "balanceChangeAccount": "Balance Change by Account",
-    }
-
-    def renderPrintReport(screen, browser=False):
-        if screen not in printScreens:
-            return jsonify({"error": "Print report does not exist"}), 404
-        screenTitle, printFilters = printScreens[screen]
-        readView, readFilters = integrationReads[screen]
-        supportedFilters = integrationTransactionFilters if screen == "transactions" else readFilters | printFilters
-        if set(request.args) - supportedFilters - ({"ledger"} if browser else set()):
-            raise ValidationError("Unsupported print filter")
-        preferences = ledgerPreferences(getDatabase())
-        context = {}
-        if screen == "transactions":
-            events, page, today = transactionExportHistory()
-            if request.args.get("period", "last30Days") != "all":
-                context["periodStart"], context["periodEnd"], _ = reportingPeriod(
-                    request.args.get("period", "last30Days"), request.args.get("startDate"),
-                    request.args.get("endDate"), today, preferences["fiscalYearStartMonth"],
-                )
-            report = {"transactions": page, "summary": transactionHistorySummary(events), "total": len(events)}
-        elif screen == "simulator":
-            # Printable views are read-only, including when opened by an Owner.
-            report = getSimulator(repairMissingLinks=False).get_json()
-            context["accountNames"] = dict(getDatabase().execute("SELECT id, name FROM scopedaccounts").fetchall())
-        else:
-            if screen == "dashboard":
-                breakdown = request.args.get("breakdown", "expenseCategory")
-                hideZeros = request.args.get("hideZeros", "true")
-                if breakdown not in dashboardBreakdowns:
-                    raise ValidationError("Dashboard breakdown is invalid")
-                if hideZeros not in {"true", "false"}:
-                    raise ValidationError("hideZeros must be true or false")
-                context.update(breakdown=breakdown, breakdownTitle=dashboardBreakdowns[breakdown],
-                               hideZeros=hideZeros == "true")
-            report = readView().get_json()
-            if screen == "budget":
-                context["asOfDate"] = request.args.get("date") or date.today().isoformat()
-            if screen == "settings":
-                category = getDatabase().execute("SELECT name FROM scopedcategories WHERE id = ?",
-                                                 (report.get("reimbursementCategoryId"),)).fetchone()
-                context["reimbursementCategory"] = category["name"] if category else None
-        response = app.make_response(render_template_string(
-            (projectDirectory / "reportPrint.html").read_text(encoding="utf-8"),
-            screen=screen, screenTitle=screenTitle, report=report,
-            money=lambda cents, signed=False: formatLedgerMoney(cents, preferences, signed),
-            percent=lambda value: "Unavailable" if value is None else f"{formatLedgerNumber(value, preferences)}%",
-            calendarDate=lambda value: formatLedgerDate(value, preferences),
-            printStyles=printStylesPath.read_text(encoding="utf-8"), **context,
-        ))
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
-        )
-        return response
-
-    @app.get("/api/integration/read/<screen>.html")
-    def integrationPrintReport(screen):
-        return renderPrintReport(screen)
-
-    @app.get("/<screen>/print")
-    def browserPrintReport(screen):
-        return renderPrintReport(screen, browser=True)
 
     @app.get("/api/integration/read/<resource>")
     def integrationRead(resource):
@@ -2572,15 +2520,6 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--version"]:
         print(applicationVersion)
         sys.exit(0)
-    if sys.argv[1:] == ["--normalize-26.12-schema"]:
-        if not databasePath.is_file():
-            sys.exit("The configured database file does not exist.")
-        try:
-            initializeDatabase(databasePath, allowUnpublishedVersion33=True)
-        except (RuntimeError, sqlite3.Error, OSError) as error:
-            sys.exit(str(error))
-        print(f"Database verified at schema {schemaVersion}.")
-        sys.exit(0)
     try:
         app = createApp(clearSavedSessions=not sys.argv[1:])
     except ConfigurationError as error:
@@ -2589,5 +2528,5 @@ if __name__ == "__main__":
         manageUsers(app.config["DATABASE_PATH"], app.config["PLATFORM_CONFIGURATION"], app.config["OPERATIONAL_LOGS"])
         sys.exit(0)
     if sys.argv[1:]:
-        sys.exit("Usage: app.py [manage-users | --version | --normalize-26.12-schema]")
+        sys.exit("Usage: app.py [manage-users | --version]")
     runApplication(app)

@@ -6,6 +6,7 @@ import re
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -13,7 +14,6 @@ from urllib.parse import urlencode
 from waitress import wasyncore
 
 from app import createApp, createHttpServer, runApplication
-from database import connectDatabase
 from users import configureOnStartup
 from tests.test_support import connectFixtureDatabase as connectDatabase
 
@@ -82,13 +82,10 @@ class StartupServingTests(unittest.TestCase):
 
             with patch("app.createHttpServer", return_value=server), patch("users.input", side_effect=setupInput), patch("users.getpass.getpass", side_effect=protectedPassword), patch("builtins.print"):
                 runApplication(application)
-            connection = connectDatabase(path)
-            try:
+            with closing(connectDatabase(path)) as connection:
                 self.assertEqual(["owner"], [row[0] for row in connection.execute("SELECT role FROM scopedusers")])
                 self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-            finally:
-                connection.close()
 
     def testSkippedOrInterruptedSetupLeavesServerAvailable(self):
         for response in ["", EOFError(), KeyboardInterrupt(), OSError()]:
@@ -128,13 +125,10 @@ class StartupServingTests(unittest.TestCase):
                 backupsPath = Path(directory) / "backups"
                 backupsPath.mkdir()
                 application = createApp(databasePath)
-                connection = connectDatabase(databasePath)
-                try:
+                with closing(connectDatabase(databasePath)) as connection:
                     if ownerConfigured:
                         createUser(connection, "owner", "Example Owner", "startup password", firstName="Example Owner")
                     beforeStartup = "\n".join(connection.iterdump())
-                finally:
-                    connection.close()
                 with patch("app.createHttpServer"), patch("app.threading.Thread") as createThread, patch("app.configureOnStartup") as setup, self.assertLogs(level="INFO") as startupLogs:
                     createThread.return_value.is_alive.return_value = False
                     runApplication(application)
@@ -148,11 +142,8 @@ class StartupServingTests(unittest.TestCase):
                     self.assertNotIn("reload to sign in", messages)
                 else:
                     self.assertIn("Complete Owner setup below, then reload to sign in.", messages)
-                connection = connectDatabase(databasePath)
-                try:
+                with closing(connectDatabase(databasePath)) as connection:
                     self.assertEqual(beforeStartup, "\n".join(connection.iterdump()))
-                finally:
-                    connection.close()
 
     def testBindFailureDoesNotOfferSetup(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -228,11 +219,8 @@ class StartupServingTests(unittest.TestCase):
                 root = Path(directory)
                 (root / "platform.conf").write_text("trustedProxyAddresses = " + ("127.0.0.1" if trusted else "") + "\n")
                 application = createApp(root / "synthetic.db")
-                connection = connectDatabase(root / "synthetic.db")
-                try:
+                with closing(connectDatabase(root / "synthetic.db")) as connection:
                     createUser(connection, "owner", "Fixture Owner", "fixture password", firstName="Fixture")
-                finally:
-                    connection.close()
                 originalSignIn = application.view_functions["signIn"]
 
                 def echoPeer():
@@ -299,11 +287,8 @@ class StartupServingTests(unittest.TestCase):
             (root / "platform.conf").write_text(f"serverPort = {port}\nlistenAddress = localhost\n")
             databasePath = root / "synthetic.db"
             application = createApp(databasePath)
-            connection = connectDatabase(databasePath)
-            try:
+            with closing(connectDatabase(databasePath)) as connection:
                 createUser(connection, "owner", "Fixture Owner", "fixture password", firstName="Fixture")
-            finally:
-                connection.close()
             runner = "import tests; from app import createApp, runApplication; import sys; runApplication(createApp(sys.argv[1]))"
             process = subprocess.Popen([sys.executable, "-c", runner, str(databasePath)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:

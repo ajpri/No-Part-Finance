@@ -6,10 +6,9 @@ import json
 import re
 import smtplib
 import sqlite3
-import tempfile
+from tests.test_support import initializeLedgerFixture
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 import database as ledger
@@ -23,12 +22,7 @@ from werkzeug.security import check_password_hash
 
 class PasswordRecoveryTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "synthetic.db"
-        ledger.initializeDatabase(self.path)
-        self.connection = ledger.connectInitialLedgerDatabase(self.path)
-        self.addCleanup(self.connection.close)
+        initializeLedgerFixture(self)
         self.ownerId = createUser(self.connection, "owner", "owner@example.org", "owner password", firstName="Owner")
         self.ledgerId = self.connection.ledgerId
         self.configuration = {**configurationDefaults, "allowWebPasswordRecovery": True, "smtpEnabled": True,
@@ -196,7 +190,7 @@ class PasswordRecoveryTests(unittest.TestCase):
         with self.connection:
             # A user lacking a profile/ledger remains subject to existing login gates.
             self.connection.execute("UPDATE users SET firstName='' WHERE id=?", (self.ownerId,))
-            unattachedId = self.connection.execute("INSERT INTO users(username,usernameKey,passwordHash,firstName) VALUES ('unattached@example.org','unattached@example.org',?,'')", (passwordHash("unattached passphrase"),)).lastrowid
+            unattachedId = self.connection.execute("INSERT INTO users(username,usernameKey,passwordHash,firstName) VALUES ('unattached@example.org','unattached@example.org',?,'') RETURNING id", (passwordHash("unattached passphrase"),)).fetchone()[0]
         trustRecoveryEmail(self.connection, unattachedId)
         unattachedToken = self.issue("unattached@example.org", address="other-ip", now=self.now + 60)
         self.assertEqual(unattachedId, self.consume(unattachedToken, now=self.now + 61))
@@ -228,7 +222,7 @@ class PasswordRecoveryTests(unittest.TestCase):
             manageSelectedUser(self.connection, self.ownerId)
         self.assertEqual("cli-trust", self.connection.execute("SELECT method FROM recoveryEligibility").fetchone()[0])
         with self.connection:
-            unattachedId = self.connection.execute("INSERT INTO users(username,usernameKey,passwordHash,firstName) VALUES ('unattached@example.org','unattached@example.org',?,'Unattached')", (passwordHash("unattached passphrase"),)).lastrowid
+            unattachedId = self.connection.execute("INSERT INTO users(username,usernameKey,passwordHash,firstName) VALUES ('unattached@example.org','unattached@example.org',?,'Unattached') RETURNING id", (passwordHash("unattached passphrase"),)).fetchone()[0]
         with patch("users.input", side_effect=["7", "y", "0"]), patch("builtins.print"):
             manageIdentityWithoutLedger(self.connection, unattachedId)
         renameUser(self.connection, self.ownerId, "LocalUsername")

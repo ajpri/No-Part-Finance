@@ -4,7 +4,7 @@ import tests  # Enable the production-database guard before application imports.
 from tests.test_support import IdentityFixture
 import json
 import re
-import tempfile
+from tests.test_support import initializeLedgerFixture
 import unittest
 from pathlib import Path
 import database as ledger
@@ -18,12 +18,7 @@ import users
 
 class MyAccountTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "synthetic.db"
-        ledger.initializeDatabase(self.path)
-        self.connection = ledger.connectInitialLedgerDatabase(self.path)
-        self.addCleanup(self.connection.close)
+        initializeLedgerFixture(self)
         self.ledgerId = self.connection.ledgerId
         self.ownerId = createUser(self.connection, "owner", "Owner", "owner password", firstName="Original", lastName="Owner")
         self.auditorId = createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
@@ -114,9 +109,9 @@ class MyAccountTests(unittest.TestCase):
 
     def testAllRolesAndEnabledUserWithoutLedger(self):
         with self.connection:
-            memberId = self.connection.execute("INSERT INTO users (username,usernameKey,passwordHash,firstName) VALUES ('Member','member',?,'Member')", (passwordHash("member password"),)).lastrowid
+            memberId = self.connection.execute("INSERT INTO users (username,usernameKey,passwordHash,firstName) VALUES ('Member','member',?,'Member') RETURNING id", (passwordHash("member password"),)).fetchone()[0]
             self.connection.execute("INSERT INTO ledgerAccess (userId,ledgerId,role) VALUES (?,?,'member')", (memberId, self.ledgerId))
-            noLedgerId = self.connection.execute("INSERT INTO users (username,usernameKey,passwordHash,firstName) VALUES ('Unattached','unattached',?,'Unattached')", (passwordHash("unattached password"),)).lastrowid
+            noLedgerId = self.connection.execute("INSERT INTO users (username,usernameKey,passwordHash,firstName) VALUES ('Unattached','unattached',?,'Unattached') RETURNING id", (passwordHash("unattached password"),)).fetchone()[0]
         for username, password, userId in (("Owner", "owner password", self.ownerId), ("Auditor", "auditor password", self.auditorId), ("Member", "member password", memberId), ("Unattached", "unattached password", noLedgerId)):
             with self.subTest(username=username):
                 client = self.login(username, password)
@@ -159,12 +154,13 @@ class MyAccountTests(unittest.TestCase):
         accountId = ledger.createAccount(self.connection, "Cash", "cash", openingBalance="100")
         categoryId = ledger.createCategory(self.connection, "Expense")
         ledger.createTransaction(self.connection, accountId, "2026-10-01", "Historical entry", categoryId, "12.34")
-        preserved = {table: [tuple(row) for row in self.connection.execute(f"SELECT * FROM {table} ORDER BY 1")] for table in ("ledgers", "ledgerAccess", "accounts", "categories", "transactions", "auditEvents")}
+        preserved = {table: [tuple(row) for row in self.connection.execute(f"SELECT * FROM {table} ORDER BY 1")] for table in ("ledgers", "ledgerAccess", "accounts", "categories", "transactions")}
+        previousEvents = [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents ORDER BY rowid")]
         self.assertEqual(200, client.put("/api/account/name", json={"firstName": "Changed", "lastName": "Owner"}).status_code)
         for table in ("ledgers", "ledgerAccess", "accounts", "categories", "transactions"):
             self.assertEqual(preserved[table], [tuple(row) for row in self.connection.execute(f"SELECT * FROM {table} ORDER BY 1")])
-        currentEvents = [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents ORDER BY id")]
-        self.assertEqual(preserved["auditEvents"], currentEvents[:len(preserved["auditEvents"])])
+        currentEvents = [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents ORDER BY rowid")]
+        self.assertEqual(previousEvents, currentEvents[:len(previousEvents)])
 
     def testPendingAndDisabledUsersCannotUseAccountUpdates(self):
         client = self.login()

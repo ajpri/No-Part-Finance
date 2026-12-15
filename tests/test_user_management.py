@@ -1,10 +1,11 @@
 """Trusted CLI User setup, deletion, recovery backups, and migration preservation."""
 
 import tests  # Enable the production-database guard before application imports.
-from tests.test_support import useHistoricalSchema21
+from tests.test_support import expectMigratedUuidReferences, useHistoricalSchema21
 import getpass
 import runpy
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 import warnings
@@ -24,8 +25,7 @@ class UserManagementAndMigrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "explicit-users.db"
             initializeDatabase(path)
-            connection = connectDatabase(path)
-            try:
+            with closing(connectDatabase(path)) as connection:
                 for username in ["", "x" * 65, "bad\nname"]:
                     with self.assertRaises(ValidationError):
                         createUser(connection, "owner", username, "valid password", firstName="Test")
@@ -38,15 +38,12 @@ class UserManagementAndMigrationTests(unittest.TestCase):
                     createUser(connection, "auditor", "STRASSE", "valid password", firstName="STRASSE")
                 with self.assertRaises(ValidationError):
                     createUser(connection, "owner", "Other", "valid password", firstName="Other")
-            finally:
-                connection.close()
 
     def testStartupDeclineInterruptionAndOptionalAuditorFailure(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "explicit-setup.db"
             initializeDatabase(path)
-            connection = connectDatabase(path)
-            try:
+            with closing(connectDatabase(path)) as connection:
                 for response in ["", "n", EOFError(), KeyboardInterrupt(), OSError()]:
                     with patch("users.input", side_effect=[response]), patch("builtins.print") as output:
                         configureOnStartup(connection)
@@ -88,15 +85,12 @@ class UserManagementAndMigrationTests(unittest.TestCase):
                     self.assertIn("User management does not start the server", text)
                     self.assertIn("without manage-users", text)
                 self.assertEqual(["owner"], [row[0] for row in connection.execute("SELECT role FROM scopedusers")])
-            finally:
-                connection.close()
 
     def testProtectedInputFailureAndSuccessfulSetupRetry(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "explicit-protected-input.db"
             initializeDatabase(path)
-            connection = connectDatabase(path)
-            try:
+            with closing(connectDatabase(path)) as connection:
                 def unavailablePasswordInput(prompt):
                     warnings.warn("Password input may be echoed", getpass.GetPassWarning)
                     self.fail("Unprotected password input must never proceed")
@@ -131,8 +125,6 @@ class UserManagementAndMigrationTests(unittest.TestCase):
                     manageUsers(path)
                 self.assertEqual(302, signIn(client, "Example Auditor", "auditor password").status_code)
                 self.assertEqual(403, client.post("/api/accounts", json={}).status_code)
-            finally:
-                connection.close()
 
     def testStartupExplainsBrowserAccessAfterSkippedOrCompletedSetup(self):
         scenarios = (
@@ -158,20 +150,16 @@ class UserManagementAndMigrationTests(unittest.TestCase):
                 self.assertIn("open http://127.0.0.1:5000", logText)
                 self.assertIn("Keep this terminal open", logText)
                 self.assertNotIn("startup password", logText + str(output.call_args_list))
-                connection = connectDatabase(path)
-                try:
+                with closing(connectDatabase(path)) as connection:
                     self.assertEqual(expectedRoles, [row[0] for row in connection.execute("SELECT role FROM scopedusers ORDER BY role")])
                     self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
                     self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-                finally:
-                    connection.close()
 
     def testIntegrationMigrationPreservesPendingContentCredentialsAndLedger(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "explicit-v19-migration.db"
             initializeDatabase(path)
-            connection = connectDatabase(path)
-            try:
+            with closing(connectDatabase(path)) as connection:
                 createUser(connection, "owner", "Migration Owner", "owner password", firstName="Migration Owner")
                 cashId = createAccount(connection, "Migration Cash", "cash", openingBalance="100.00")
                 categoryId = createCategory(connection, "Migration Expense")
@@ -185,26 +173,19 @@ class UserManagementAndMigrationTests(unittest.TestCase):
                     useHistoricalSchema21(connection)
                     connection.execute("PRAGMA user_version = 19")
                 before = {row[0]: [dict(record) for record in connection.execute('SELECT * FROM "' + row[0] + '"')] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            finally:
-                connection.close()
             initializeDatabase(path)
-            connection = connectDatabase(path)
-            try:
+            with closing(connectDatabase(path)) as connection:
                 for table, records in before.items():
                     after = [dict(row) for row in connection.execute('SELECT * FROM ' + ('scopedusers' if table == 'users' else '"' + table + '"'))]
                     if table == "pendingSubmissions":
                         self.assertEqual(None, after[0].pop("reviewContent"))
                         self.assertEqual(0, after[0].pop("reviewVersion"))
                     after = [{key: row[key] for key in records[index]} for index, row in enumerate(after)]
-                    if table == "sqlite_sequence":
-                        records = sorted(records, key=lambda row: row["name"])
-                        after = sorted(after, key=lambda row: row["name"])
-                    self.assertEqual(records, after, table)
+                    expected = [] if table == "sqlite_sequence" else expectMigratedUuidReferences(connection, table, records)
+                    self.assertEqual(expected, after, table)
                 self.assertEqual(schemaVersion, connection.execute("PRAGMA user_version").fetchone()[0])
                 self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-            finally:
-                connection.close()
             backups = list((Path(directory) / "backups").glob(f"pre-migration-v19-to-v{schemaVersion}-*.db"))
             self.assertEqual(1, len(backups))
 
@@ -238,23 +219,18 @@ class UserManagementAndMigrationTests(unittest.TestCase):
                 connection.execute("PRAGMA user_version = 18")
             connection.close()
             initializeDatabase(path)
-            connection = connectDatabase(path)
-            try:
+            with closing(connectDatabase(path)) as connection:
                 self.assertEqual(schemaVersion, connection.execute("PRAGMA user_version").fetchone()[0])
                 for table, (columnNames, records) in before.items():
-                    self.assertEqual(records, [tuple(row) for row in connection.execute(f"SELECT {columnNames} FROM {table}")])
+                    expected = expectMigratedUuidReferences(connection, table, records, columnNames.split(", "))
+                    self.assertEqual(expected, [tuple(row) for row in connection.execute(f"SELECT {columnNames} FROM {table}")])
                 self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM users").fetchone()[0])
                 self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-            finally:
-                connection.close()
             backups = list((Path(directory) / "backups").glob(f"pre-migration-v18-to-v{schemaVersion}-*.db"))
             self.assertEqual(1, len(backups))
-            backup = sqlite3.connect(backups[0])
-            try:
+            with closing(sqlite3.connect(backups[0])) as backup:
                 self.assertEqual(18, backup.execute("PRAGMA user_version").fetchone()[0])
-            finally:
-                backup.close()
 
 class CliOwnershipRecoveryTests(PwaFixture, unittest.TestCase):
     def testRecoveryConfirmationAndFormerOwnerAccess(self):
@@ -318,7 +294,7 @@ class CliDeletionTests(PwaFixture, unittest.TestCase):
         self.assertFalse(backupDirectory.exists())
         auditorSession = self.login("Auditor", "auditor password")
         backup = deleteTarget(self.path, "user", self.auditorId, str(self.auditorId), backupDirectory)
-        with sqlite3.connect(backup) as saved:
+        with closing(sqlite3.connect(backup)) as saved:
             self.assertEqual("Auditor", saved.execute("SELECT username FROM users WHERE id = ?", (self.auditorId,)).fetchone()[0])
             self.assertEqual("ok", saved.execute("PRAGMA integrity_check").fetchone()[0])
         deleted = self.connection.execute("SELECT * FROM users WHERE id = ?", (self.auditorId,)).fetchone()

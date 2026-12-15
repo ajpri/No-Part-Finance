@@ -3,31 +3,21 @@
 import tests  # Enable the production-database guard before application imports.
 import base64
 import json
-import re
-import tempfile
+from tests.test_support import initializeOwnerAndAuditor, signIn
 import unittest
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives import serialization
 import database as ledger
 from app import createApp
-import os
-import subprocess
+from tests.test_support import runNode
 from unittest.mock import Mock, patch
 from users import createUser, createOwner
 from tests.test_support import PwaFixture
 
-class NotificationDeviceTests(unittest.TestCase):
+class NotificationDeviceFixture:
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "synthetic.db"
-        ledger.initializeDatabase(self.path)
-        self.connection = ledger.connectInitialLedgerDatabase(self.path)
-        self.addCleanup(self.connection.close)
-        self.ledgerId = self.connection.ledgerId
-        self.ownerId = createUser(self.connection, "owner", "Owner", "owner password", firstName="Owner")
-        self.auditorId = createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
+        initializeOwnerAndAuditor(self)
         (Path(self.directory.name) / "platform.conf").write_text("pushNotificationsEnabled = true\n")
         self.application = createApp(self.path)
 
@@ -35,13 +25,11 @@ class NotificationDeviceTests(unittest.TestCase):
         client = (application or self.application).test_client()
         if installationId:
             client.set_cookie("npfInstallation", installationId)
-        csrf = re.search('name="csrfToken" value="([^"]+)"', client.get("/sign-in").get_data(as_text=True)).group(1)
-        response = client.post("/sign-in", data={"username": username, "password": password, "csrfToken": csrf})
+        response = signIn(client, username, password)
         self.assertEqual(302, response.status_code)
         installationCookie = next(value for value in response.headers.getlist("Set-Cookie") if value.startswith("npfInstallation="))
         self.assertIn("HttpOnly", installationCookie)
         self.assertIn("SameSite=Lax", installationCookie)
-        client.environ_base["HTTP_X_CSRF_TOKEN"] = client.get("/api/session").get_json()["csrfToken"]
         return client
 
     def subscription(self, marker="fixture"):
@@ -59,6 +47,8 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         return response.get_json()
 
+
+class NotificationDeviceTests(NotificationDeviceFixture, unittest.TestCase):
     def testAssociationSafeListOwnRemovalAndExplicitReenrollment(self):
         client, auditor = self.login(), self.login("Auditor", "auditor password")
         subscription = self.enroll(client)
@@ -199,6 +189,7 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
 
 
+class DeviceLabelTests(NotificationDeviceFixture, unittest.TestCase):
     def testCurrentDeviceFirstAndLabelsPreservedDuringRefresh(self):
         current, remote = self.login(), self.login()
         subscription = self.enroll(current, "current-label")
@@ -225,7 +216,7 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual(2, sum(row["current"] and row["label"] == "My iPhone" for row in self.devices(current)))
         self.assertEqual(200, current.post("/api/account/notifications/label", json={"id": currentId, "label": ""}).status_code)
         self.assertEqual("", self.devices(current)[0]["label"])
-        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(33, self.connection.execute("PRAGMA user_version").fetchone()[0])
 
     def testLabelsAreOwnUserOnlyValidatedAndAtomicAcrossLedgerEnrollments(self):
         current, auditor = self.login(), self.login("Auditor", "auditor password")
@@ -316,13 +307,18 @@ class NotificationDeviceTests(unittest.TestCase):
                         (ownerId, linkedLedger, endpoint, json.dumps({"deviceLabel": label, "lastInvitationId": 42}), installationId))
         ledger.initializeDatabase(legacy)
         with closing(ledger.connectDatabase(legacy)) as connection:
-            self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
-            self.assertEqual([(ownerId, "explicit-installation", "Original")],
+            self.assertEqual(33, connection.execute("PRAGMA user_version").fetchone()[0])
+            migratedOwner = connection.execute("SELECT id FROM users WHERE rowid = ?", (ownerId,)).fetchone()[0]
+            self.assertEqual([(migratedOwner, "explicit-installation", "Original")],
                              [tuple(row) for row in connection.execute("SELECT * FROM deviceLabels")])
-            saved = [json.loads(row[0]) for row in connection.execute("SELECT subscription FROM pushSubscriptions ORDER BY id")]
-            self.assertEqual([{"lastInvitationId": 42}, {"lastInvitationId": 42},
-                              {"lastInvitationId": 42, "deviceLabel": "Legacy enrollment"}], saved)
-            self.assertEqual(3, connection.execute("SELECT COUNT(*) FROM pushSubscriptions WHERE lastProposalId = 17").fetchone()[0])
+            saved = [json.loads(row[0]) for row in connection.execute("SELECT subscription FROM pushSubscriptions ORDER BY rowid")]
+            lastInvitation = saved[0]["lastInvitationId"]
+            self.assertTrue(ledger.isRecordUuid(lastInvitation))
+            self.assertEqual([{"lastInvitationId": lastInvitation}, {"lastInvitationId": lastInvitation},
+                              {"lastInvitationId": lastInvitation, "deviceLabel": "Legacy enrollment"}], saved)
+            latestProposals = [row[0] for row in connection.execute("SELECT lastProposalId FROM pushSubscriptions")]
+            self.assertEqual(3, len(latestProposals))
+            self.assertTrue(all(ledger.isRecordUuid(value) for value in latestProposals))
             ledger.bindLedger(connection, ledgerId)
             exported = self.path.parent / "web-export.db"
             ledger.exportLedgerDatabase(connection, exported)
@@ -332,8 +328,10 @@ class NotificationDeviceTests(unittest.TestCase):
             self.assertEqual([("Original",)], copy.execute("SELECT label FROM deviceLabels").fetchall())
         with closing(sqlite3.connect(exported)) as copy:
             self.assertEqual([], copy.execute("SELECT label FROM deviceLabels").fetchall())
-        self.assertEqual(1, len(list((legacy.parent / "backups").glob("pre-migration-v32-to-v32-*.db"))))
+        self.assertEqual(1, len(list((legacy.parent / "backups").glob("pre-migration-v32-to-v33-*.db"))))
 
+
+class PermissionCleanupTests(NotificationDeviceFixture, unittest.TestCase):
     def testPermissionCleanupIsCurrentInstallationOnlyAcrossLedgersAndIdempotent(self):
         current, remote = self.login(), self.login()
         subscription = self.enroll(current, "permission-current")
@@ -387,6 +385,8 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual(200, client.post("/api/account/notifications/disable", json={"currentDevice": True}).status_code)
         self.assertEqual([], self.devices(client))
 
+
+class NotificationPresenceTests(NotificationDeviceFixture, unittest.TestCase):
     def testNotificationSessionPresenceAcrossRestartAndSameBrowserSignin(self):
         current, remote = self.login(), self.login()
         self.enroll(current, "presence-current")
@@ -417,7 +417,7 @@ class NotificationDeviceTests(unittest.TestCase):
         self.assertEqual(before, [tuple(row) for row in self.connection.execute("SELECT * FROM pushSubscriptions ORDER BY id")])
         self.assertNotIn(currentInstallation, json.dumps(self.devices(observer)))
         self.assertNotIn(remoteInstallation, json.dumps(self.devices(observer)))
-        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(33, self.connection.execute("PRAGMA user_version").fetchone()[0])
 
     def testNotificationSessionPresenceUsesAnyUnexpiredAssociatedSession(self):
         first = self.login()
@@ -537,9 +537,6 @@ class PushNotificationTests(PwaFixture, unittest.TestCase):
         self.assertNotIn("secret endpoint", text)
 
     def testPushWorkerShowsNotificationBeforeUpdatingClients(self):
-        node = os.environ.get("NODE_BINARY")
-        if not node:
-            self.skipTest("Set NODE_BINARY for push worker checks")
         source = Path("service-worker.js").read_text().replace("__PUSH_NOTIFICATIONS_ENABLED__", "true").replace("__PWA_OFFLINE_ENABLED__", "true")
         harness = r'''
 const assert=require("node:assert/strict");
@@ -549,11 +546,14 @@ const self={addEventListener:(name,handler)=>handlers[name]=handler,
  clients:{async matchAll(){calls.push("clients");throw new Error("A client disappeared");}}};
 '''
         check = r'''
-handlers.push({data:{json:()=>({ledgerId:"selected",proposalId:1})},waitUntil(promise){pending=promise;}});
+const ledgerId="00000000-0000-4000-8000-000000000001";
+const push = proposalId => handlers.push({data:{json:()=>({ledgerId,proposalId})},waitUntil(promise){pending=promise;}});
+push(1);
+assert.deepEqual(calls,[]);
+push("00000000-0000-4000-8000-000000000002");
 pending.then(()=>assert.deepEqual(calls,["notification","clients"])).catch(error=>{console.error(error);process.exit(1);});
 '''
-        result = subprocess.run([node, "-e", harness + source + check], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
+        runNode(harness + source + check)
 
     def testInvitationPushRecipientDeduplicationAndDurableClaim(self):
         recipientId, subscription = self.enrollInvitationRecipient()
@@ -625,9 +625,6 @@ pending.then(()=>assert.deepEqual(calls,["notification","clients"])).catch(error
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM sharingInvitations").fetchone()[0])
 
     def testInvitationWorkerCopyAndReviewDestination(self):
-        node = os.environ.get("NODE_BINARY")
-        if not node:
-            self.skipTest("Set NODE_BINARY for invitation notification checks")
         source = Path("service-worker.js").read_text().replace("__PUSH_NOTIFICATIONS_ENABLED__", "true").replace("__PWA_OFFLINE_ENABLED__", "true")
         harness = r'''
 const assert=require("node:assert/strict");
@@ -638,14 +635,19 @@ const self={location:{origin:"https://finance.example.org"},addEventListener:(na
 '''
         check = r'''
 async function check(){
- handlers.push({data:{json:()=>({type:"ledger-invitation",invitationId:7})},waitUntil(promise){pending=promise;}});await pending;
+ const invite = async invitationId => {
+   handlers.push({data:{json:()=>({type:"ledger-invitation",invitationId})},waitUntil(promise){pending=promise;}});
+   await pending;
+ };
+ await invite(7);
+ assert.deepEqual(notifications,[]);
+ await invite("00000000-0000-4000-8000-000000000007");
  assert.equal(notifications[0].title,"Ledger Invitation");assert.equal(notifications[0].body,"You’ve been invited to join a ledger. Tap to review.");assert.equal(notifications[0].data.url,"/pending");assert.deepEqual(messages,[{type:"invitation-arrival"}]);
  handlers.notificationclick({notification:{close(){},data:notifications[0].data},waitUntil(promise){pending=promise;}});await pending;assert.deepEqual(opened,["https://finance.example.org/pending"]);
 }
 check().catch(error=>{console.error(error);process.exit(1);});
 '''
-        result = subprocess.run([node, "-e", harness + source + check], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
+        runNode(harness + source + check)
 
     def testPushGuardsAndExpiredSubscriptionCleanup(self):
         subscription = self.pushSubscription()

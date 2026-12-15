@@ -8,9 +8,7 @@ Only Version Next is approved implementation scope. A request to develop Version
 
 ## Version Next
 
-### Update Savings Goals through the integrations API
-
-Add Bearer-authenticated updates for existing Savings Goals. Define the write authorization and editable fields, including whether the endpoint can change earmarked amounts, before implementation. Use the current goal revision, enforce ledger isolation and existing goal and allocation validation, and record the change atomically in the audit log. Verify that stale and foreign goal IDs cannot change a goal and that authorized updates preserve the transaction history and account balances.
+No items remain.
 
 ## Version Soon
 

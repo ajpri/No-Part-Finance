@@ -1,6 +1,12 @@
+import json
 import hashlib
 import os
 import sqlite3
+import shutil
+import subprocess
+import tempfile
+import unittest
+from contextlib import closing
 from pathlib import Path
 
 import tests  # Activates production-database isolation before importing database code.
@@ -21,6 +27,32 @@ testCategoryDefinitions = (
     ("Income/Reimbursement", None, 70, False),
     ("Utilities", None, 80, False),
 )
+
+
+def runNode(script, *arguments, stdin=None, env=None):
+    node = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
+    if not node:
+        raise unittest.SkipTest("JavaScript checks require Node.js on PATH or NODE_BINARY")
+    result = subprocess.run([node, "-e", script, *arguments], input=stdin, env=env,
+                            capture_output=True, text=True, timeout=15)
+    if result.returncode:
+        raise AssertionError(result.stdout + result.stderr)
+
+
+def runNodeCheck(script):
+    runNode(script + "\ncheck().catch(error => { console.error(error); process.exitCode = 1; });")
+
+
+def appScript(start, end):
+    """Load a contiguous set of browser functions for a focused Node check."""
+    source = (Path(__file__).resolve().parents[1] / "app.js").read_text(encoding="utf-8")
+    first = source.index(start)
+    return source[first:source.index(end, first + len(start))]
+
+
+def appFunction(name):
+    """Include one top-level function up to its unindented closing brace."""
+    return appScript(f"function {name}(", "\n}\n") + "\n}\n"
 
 
 def resolveOpenApiReference(contract, item):
@@ -55,8 +87,7 @@ def ownerClient(application, copiedDatabase=False):
     """Use the real sign-in and CSRF flow for legacy financial regression tests."""
     from users import createUser, resetPassword
     username = "Test Owner"
-    connection = connectDatabaseForOwner(application)
-    try:
+    with closing(connectDatabaseForOwner(application)) as connection:
         owner = connection.execute("SELECT username FROM scopedusers WHERE role = 'owner'").fetchone()
         if not owner:
             createUser(connection, "owner", "Test Owner", "test-owner-password", firstName="Test Owner")
@@ -65,8 +96,6 @@ def ownerClient(application, copiedDatabase=False):
             # Preserve the copied identity and never require the source Owner's credentials.
             username = owner["username"]
             resetPassword(connection, connection.execute("SELECT id FROM scopedusers WHERE role = 'owner'").fetchone()[0], "test-owner-password")
-    finally:
-        connection.close()
     client = application.test_client()
     signInHtml = client.get("/sign-in").get_data(as_text=True)
     import re
@@ -121,18 +150,32 @@ def connectFixtureDatabase(databasePath):
     return connection
 
 
+def initializeLedgerFixture(testCase, filename="synthetic.db"):
+    """Provide an isolated database bound to its initial ledger."""
+    import database as ledger
+
+    testCase.directory = tempfile.TemporaryDirectory()
+    testCase.addCleanup(testCase.directory.cleanup)
+    testCase.path = Path(testCase.directory.name) / filename
+    ledger.initializeDatabase(testCase.path)
+    testCase.connection = ledger.connectInitialLedgerDatabase(testCase.path)
+    testCase.addCleanup(lambda: testCase.connection.close())  # Restart tests replace the connection.
+
+
+def initializeOwnerAndAuditor(testCase):
+    from users import createUser
+
+    initializeLedgerFixture(testCase)
+    testCase.ledgerId = testCase.connection.ledgerId
+    testCase.ownerId = createUser(testCase.connection, "owner", "Owner", "owner password", firstName="Owner")
+    testCase.auditorId = createUser(testCase.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
+
+
 def initializeTestDatabase(testCase, filename="finance.db"):
     """Own a fresh synthetic database and close it before removing its directory."""
-    import tempfile
-    from database import initializeDatabase
-
-    testCase.temporaryDirectory = tempfile.TemporaryDirectory()
-    testCase.addCleanup(testCase.temporaryDirectory.cleanup)
-    testCase.databasePath = Path(testCase.temporaryDirectory.name) / filename
-    initializeDatabase(testCase.databasePath)
-    testCase.connection = connectFixtureDatabase(testCase.databasePath)
-    # Restart tests replace the connection, so cleanup must close the current handle.
-    testCase.addCleanup(lambda: testCase.connection.close())
+    initializeLedgerFixture(testCase, filename)
+    testCase.temporaryDirectory = testCase.directory
+    testCase.databasePath = testCase.path
 
 
 def useHistoricalSchema21(connection):
@@ -143,6 +186,41 @@ def useHistoricalSchema21(connection):
     historical = sqlite3.connect(":memory:")
     historical.row_factory = sqlite3.Row
     historical.executescript((Path(__file__).parent / "schema21.sql").read_text())
+    historicalIds = {
+        table: {row["id"]: row["legacyId"] for row in connection.execute(f"SELECT rowid AS legacyId, id FROM {table}")}
+        for table in ("accounts", "categories", "transactions", "transactionTemplates", "simulatorPlans",
+                      "simulatorRows", "sinkingFundPlans", "flexibleCategoryBudgets", "expectedIncomePlans",
+                      "plannedCreditPayments", "users", "integrationSecrets", "pendingSubmissions")
+    }
+    referenceTables = {
+        "accountId": "accounts", "fromAccountId": "accounts", "toAccountId": "accounts",
+        "categoryId": "categories", "parentCategoryId": "categories",
+        "transactionId": "transactions", "executedTransactionId": "transactions",
+        "templateId": "transactionTemplates", "planId": "simulatorPlans", "integrationId": "integrationSecrets",
+    }
+
+    def historicalFields(fields, table=None):
+        converted = fields.copy()
+        for key, value in fields.items():
+            target = table if key == "id" else referenceTables.get(key)
+            if target in historicalIds and value is not None:
+                converted[key] = historicalIds[target].get(value, value)
+        return converted
+
+    def historicalRecord(record, columns, table):
+        fields = historicalFields(dict(zip(columns, record)), table)
+        if table == "applicationSettings" and fields["key"] == "reimbursementCategoryId":
+            categoryIds = historicalIds["categories"]
+            oldId = int(fields["value"]) if fields["value"].isdecimal() else fields["value"]
+            fields["value"] = str(categoryIds.get(oldId, oldId))
+        for key in ("originalContent", "reviewContent"):
+            if fields.get(key):
+                content = json.loads(fields[key])
+                converted = historicalFields(content)
+                if converted != content:
+                    fields[key] = json.dumps(converted, sort_keys=True)
+        return tuple(fields.values())
+
     historicalTriggers = [row[0] for row in historical.execute("SELECT sql FROM sqlite_master WHERE type='trigger'")]
     for row in historical.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
         historical.execute(f'DROP TRIGGER "{row[0]}"')
@@ -162,7 +240,7 @@ def useHistoricalSchema21(connection):
         if records:
             columnNames = ", ".join(columns)
             placeholders = ", ".join("?" for _ in columns)
-            historical.executemany(f"INSERT INTO {table} ({columnNames}) VALUES ({placeholders})", [tuple(record) for record in records])
+            historical.executemany(f"INSERT INTO {table} ({columnNames}) VALUES ({placeholders})", [historicalRecord(record, columns, table) for record in records])
     for statement in historicalTriggers:
         historical.execute(statement)
     historical.commit()
@@ -170,6 +248,53 @@ def useHistoricalSchema21(connection):
         connection.execute(f'DROP VIEW "{row[0]}"')
     historical.backup(connection)
     historical.close()
+    return historicalIds["accounts"]
+
+
+def expectMigratedUuidReferences(connection, table, records, columns=None):
+    """Compare pre-UUID fixtures after translating their old persistent keys."""
+    import database as ledger
+
+    aliases = {
+        (kind, row["oldRowOrder"]): row["id"]
+        for kind in ledger.uuidKeyTables if ledger.recordUsesUuids(connection, kind)
+        for row in connection.execute(f"SELECT rowid AS oldRowOrder, id FROM {kind}")
+    }
+    aliases.update({(kind, key): value for kind, key, value in connection.execute(
+        "SELECT recordType, recordId, publicId FROM browserRecordIds WHERE active = 1"
+    )})
+    referenceTypes = ledger.uuidReferenceColumns
+
+    def newId(recordType, value):
+        old = int(value) if isinstance(value, str) and value.isdecimal() else value
+        return aliases.get((recordType, old), value)
+
+    def migrate(record, recordType):
+        expected = record.copy()
+        for field, value in record.items():
+            targetType = recordType if field == "id" else referenceTypes.get(field)
+            if targetType:
+                expected[field] = newId(targetType, value)
+        if recordType in {"auditEvents", "userEvents"} and "actorKind" in record:
+            expected["actorId"] = newId(ledger.actorKeyTables.get(record["actorKind"]), record["actorId"])
+        if recordType == "pushSubscriptions" and record.get("lastProposalId") == 0:
+            expected["lastProposalId"] = None
+        if recordType == "applicationSettings" and record.get("key") == "reimbursementCategoryId":
+            expected["value"] = newId("categories", record["value"])
+        for field in ("originalContent", "reviewContent", "sourceSnapshot", "beforeValues", "afterValues"):
+            if expected.get(field) is not None:
+                before = json.loads(expected[field])
+                if isinstance(before, dict):
+                    after = migrate(before, "users" if recordType == "userEvents" else record.get("recordType"))
+                    if before != after:
+                        expected[field] = json.dumps(after, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        if recordType == "auditEvents":
+            expected["recordId"] = newId(record["recordType"], record["recordId"])
+        return expected
+
+    if columns is not None:
+        return [tuple(migrate(dict(zip(columns, row)), table).values()) for row in records]
+    return [migrate(record, table) for record in records]
 
 
 def snapshotWithoutLoginTime(connection):
@@ -192,7 +317,7 @@ def createPreProfileOwner(connection, username, password, **ignored):
     from database import bindInitialLedger
     bindInitialLedger(connection)
     with connection:
-        userId = connection.execute("INSERT INTO users (username, usernameKey, passwordHash) VALUES (?, ?, ?)", (username, username.casefold(), passwordHash(password))).lastrowid
+        userId = connection.execute("INSERT INTO users (username, usernameKey, passwordHash) VALUES (?, ?, ?) RETURNING id", (username, username.casefold(), passwordHash(password))).fetchone()[0]
         connection.execute("INSERT INTO ledgerAccess (userId, ledgerId, role) VALUES (?, currentLedgerId(), 'owner')", (userId,))
     return userId
 
@@ -212,20 +337,10 @@ class PwaFixture:
     """Shared synthetic setup for policy, offline, push, and CLI deletion checks."""
 
     def setUp(self):
-        import tempfile
         from app import createApp
         import database as ledger
-        from users import createUser
 
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "synthetic.db"
-        ledger.initializeDatabase(self.path)
-        self.connection = ledger.connectInitialLedgerDatabase(self.path)
-        self.addCleanup(self.connection.close)
-        self.ledgerId = self.connection.ledgerId
-        self.ownerId = createUser(self.connection, "owner", "Owner", "owner password", firstName="Owner")
-        self.auditorId = createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
+        initializeOwnerAndAuditor(self)
         self.accountId = ledger.createAccount(self.connection, "Cash", "cash")
         self.categoryId = ledger.createCategory(self.connection, "Expenses")
         (Path(self.directory.name) / "platform.conf").write_text("pwaOfflineEnabled = true\npushNotificationsEnabled = true\n")
@@ -275,7 +390,6 @@ class IdentityFixture:
     def setUp(self):
         from app import createApp
         import database as ledger
-        import tempfile
         import users
 
         self.directory = tempfile.TemporaryDirectory()
@@ -300,41 +414,36 @@ class IdentityFixture:
         self.client = self.app.test_client()
 
 
+def integrationCredentials(connection):
+    from database import createIntegrationSecret
+
+    secretId = createIntegrationSecret(connection, "Example Agent")
+    secret = connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (secretId,)).fetchone()[0]
+    return secretId, secret, {"Authorization": "Bearer " + secret}
+
+
 class PendingFixture:
     """Synthetic Pending entries and shared submission/review helpers."""
 
     def setUp(self):
         from app import createApp
-        from users import createUser
         import database as ledger
-        import tempfile
 
-        self.directory = tempfile.TemporaryDirectory()
-        self.path = Path(self.directory.name) / "synthetic.db"
-        self.backupsPath = Path(self.directory.name) / "backups"
-        self.backupsPath.mkdir()
-        ledger.initializeDatabase(self.path)
-        self.connection = connectFixtureDatabase(self.path)
-        createUser(self.connection, "owner", "Owner", "owner password", firstName="Owner")
-        createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
+        initializeOwnerAndAuditor(self)
+        self.backupsPath = self.path.parent / "backups"
+        self.backupsPath.mkdir(exist_ok=True)
         self.cash = ledger.createAccount(self.connection, "Example Cash", "cash", openingBalance="100.00")
         self.card = ledger.createAccount(self.connection, "Example Card", "credit", "Credit Card", openingBalance="20.00")
         self.expense = ledger.createCategory(self.connection, "Example Expense")
         self.income = ledger.createCategory(self.connection, "Example Income", reportingRole="income")
         self.external = self.connection.execute("SELECT id FROM accounts WHERE systemIdentity = 'external'").fetchone()[0]
-        self.integration = ledger.createIntegrationSecret(self.connection, "Example Agent")
-        secret = self.connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (self.integration,)).fetchone()[0]
-        self.headers = {"Authorization": "Bearer " + secret}
+        self.integration, _, self.headers = integrationCredentials(self.connection)
         self.app = createApp(self.path)
         self.owner = self.app.test_client()
         self.assertEqual(302, signIn(self.owner).status_code)
         self.agent = self.app.test_client()
         self.ordinary = {"submissionId": "ordinary", "date": "2028-02-29", "accountId": self.cash, "description": "Example purchase", "categoryId": self.expense, "amount": "10.00"}
         self.transfer = {"submissionId": "transfer", "type": "transfer", "date": "2028-02-29", "fromAccountId": self.cash, "toAccountId": self.card, "description": "Example payment", "amount": "50.00"}
-
-    def tearDown(self):
-        self.connection.close()
-        self.directory.cleanup()
 
     def submit(self, content, manual=False):
         import database as ledger
@@ -348,6 +457,45 @@ class PendingFixture:
 
     def snapshot(self):
         return tuple(snapshotWithoutLoginTime(self.connection))
+
+    def assertPendingContractShape(self, value, shape, contract):
+        if "$ref" in shape:
+            shape = contract["components"]["schemas"][shape["$ref"].split("/")[-1]]
+        if "oneOf" in shape:
+            matches = 0
+            for branch in shape["oneOf"]:
+                try:
+                    self.assertPendingContractShape(value, branch, contract)
+                    matches += 1
+                except AssertionError:
+                    pass
+            self.assertEqual(1, matches, value)
+            return
+        types = shape.get("type", [])
+        if isinstance(types, str):
+            types = [types]
+        expected = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool, "null": type(None)}
+        if types:
+            self.assertIn(type(value), [expected[kind] for kind in types], value)
+        if "const" in shape:
+            self.assertEqual(shape["const"], value)
+        if "enum" in shape:
+            self.assertIn(value, shape["enum"])
+        if isinstance(value, dict):
+            properties = shape.get("properties", {})
+            self.assertTrue(set(shape.get("required", [])).issubset(value), value)
+            if shape.get("additionalProperties") is False:
+                self.assertTrue(set(value).issubset(properties), value)
+            for name, item in value.items():
+                if name in properties:
+                    self.assertPendingContractShape(item, properties[name], contract)
+        if isinstance(value, list):
+            for item in value:
+                self.assertPendingContractShape(item, shape["items"], contract)
+        if type(value) is int and "minimum" in shape:
+            self.assertGreaterEqual(value, shape["minimum"])
+        if isinstance(value, str) and "minLength" in shape:
+            self.assertGreaterEqual(len(value), shape["minLength"])
 
     def integrationUpdateFields(self, row):
         import database as ledger
@@ -367,35 +515,34 @@ class PendingFixture:
         return self.agent.put(f"/api/integration/submissions/{proposalId}", headers=self.headers, json=fields)
 
 
+def initializeManagedLedger(testCase):
+    from users import createOwner, createUser
+    import database as ledger
+
+    testCase.directory = tempfile.TemporaryDirectory()
+    testCase.addCleanup(testCase.directory.cleanup)
+    testCase.path = Path(testCase.directory.name) / "synthetic.db"
+    ledger.initializeDatabase(testCase.path)
+    testCase.connection = ledger.connectDatabase(testCase.path)
+    testCase.addCleanup(testCase.connection.close)
+    testCase.owner = createOwner(testCase.connection, "Owner", "owner password", firstName="Owner")
+    testCase.ledgerId = testCase.connection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (testCase.owner,)).fetchone()[0]
+    ledger.bindLedger(testCase.connection, testCase.ledgerId)
+    testCase.auditor = createUser(testCase.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
+
+
 class LedgerNameFixture:
     """Synthetic ledger identity and authenticated browser helpers."""
 
     def setUp(self):
         from app import createApp
-        from users import createOwner
-        from users import createUser
-        import database as ledger
-        import tempfile
 
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "synthetic.db"
-        ledger.initializeDatabase(self.path)
-        self.connection = ledger.connectDatabase(self.path)
-        self.addCleanup(self.connection.close)
-        self.owner = createOwner(self.connection, "Owner", "owner password", firstName="Owner")
-        self.ledgerId = self.connection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (self.owner,)).fetchone()[0]
-        ledger.bindLedger(self.connection, self.ledgerId)
-        self.auditor = createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
+        initializeManagedLedger(self)
         self.application = createApp(self.path)
 
     def login(self, username="Owner", password="owner password"):
-        import re
-
         client = self.application.test_client()
-        token = re.search('name="csrfToken" value="([^"]+)"', client.get("/sign-in").get_data(as_text=True)).group(1)
-        self.assertEqual(302, client.post("/sign-in", data={"username": username, "password": password, "csrfToken": token}).status_code)
-        client.environ_base["HTTP_X_CSRF_TOKEN"] = client.get("/api/session").get_json()["csrfToken"]
+        self.assertEqual(302, signIn(client, username, password).status_code)
         return client
 
 
@@ -430,30 +577,15 @@ class SessionFixture:
 
     def setUp(self):
         from app import createApp
-        from users import createUser
-        import database as ledger
-        import tempfile
 
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "synthetic.db"
-        ledger.initializeDatabase(self.path)
-        self.connection = ledger.connectInitialLedgerDatabase(self.path)
-        self.addCleanup(self.connection.close)
-        self.ledgerId = self.connection.ledgerId
-        self.ownerId = createUser(self.connection, "owner", "Owner", "owner password", firstName="Owner")
-        self.auditorId = createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
+        initializeOwnerAndAuditor(self)
         self.application = createApp(self.path)
 
     def login(self, username="Owner", password="owner password", agent="", application=None):
-        import re
-
         client = (application or self.application).test_client()
         if agent:
             client.environ_base["HTTP_USER_AGENT"] = agent
-        csrf = re.search('name="csrfToken" value="([^"]+)"', client.get("/sign-in").get_data(as_text=True)).group(1)
-        self.assertEqual(302, client.post("/sign-in", data={"username": username, "password": password, "csrfToken": csrf}).status_code)
-        client.environ_base["HTTP_X_CSRF_TOKEN"] = client.get("/api/session").get_json()["csrfToken"]
+        self.assertEqual(302, signIn(client, username, password).status_code)
         return client
 
     def sessions(self, client):
@@ -508,7 +640,7 @@ class SessionFixture:
         from users import passwordHash
 
         with self.connection:
-            memberId = self.connection.execute("INSERT INTO users(username,usernameKey,passwordHash,firstName) VALUES ('Member','member',?,'Member')", (passwordHash("member password"),)).lastrowid
+            memberId = self.connection.execute("INSERT INTO users(username,usernameKey,passwordHash,firstName) VALUES ('Member','member',?,'Member') RETURNING id", (passwordHash("member password"),)).fetchone()[0]
             self.connection.execute("INSERT INTO ledgerAccess(userId,ledgerId,role) VALUES (?,?,'member')", (memberId, self.ledgerId))
             self.connection.execute("INSERT INTO users(username,usernameKey,passwordHash,firstName) VALUES ('Unattached','unattached',?,'Unattached')", (passwordHash("unattached password"),))
         self.application.config["PLATFORM_CONFIGURATION"]["allowAccountSelfService"] = False
@@ -538,7 +670,6 @@ class RecoveryFixture:
         from database import connectInitialLedgerDatabase
         from app import createApp
         from users import createUser
-        import tempfile
         from users import trustRecoveryEmail
 
         self.directory = tempfile.TemporaryDirectory()

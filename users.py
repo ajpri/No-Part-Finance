@@ -77,9 +77,9 @@ def insertUser(connection, role, username, hashedPassword, firstName, lastName):
     if role == "auditor" and not connection.execute("SELECT 1 FROM scopedusers WHERE role = 'owner'").fetchone():
         raise ValidationError("Create the ledger Owner before adding Auditors")
     userId = connection.execute(
-        "INSERT INTO users (username, usernameKey, passwordHash, firstName, lastName, acceptanceMethod) VALUES (?, ?, ?, ?, ?, 'cli-bypass')",
+        "INSERT INTO users (username, usernameKey, passwordHash, firstName, lastName, acceptanceMethod) VALUES (?, ?, ?, ?, ?, 'cli-bypass') RETURNING id",
         (username, username.casefold(), hashedPassword, firstName, lastName),
-    ).lastrowid
+    ).fetchone()["id"]
     connection.execute("INSERT INTO ledgerAccess (userId, ledgerId, role) VALUES (?, currentLedgerId(), ?)", (userId, role))
     if role == "owner":
         connection.execute("UPDATE ledgers SET name = ? WHERE id = currentLedgerId()", (defaultLedgerName(firstName, lastName),))
@@ -549,10 +549,10 @@ def registerUser(connection, username, firstName, lastName, password, confirmati
         userId = connection.execute("""INSERT INTO users
             (username, usernameKey, passwordHash, firstName, lastName, verificationStatus,
              acceptanceMethod, registrationCreatedAt, registrationExpiresAt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
             (username, username.casefold(), hashedPassword, firstName, lastName,
              "pending" if pending else "accepted", "awaiting-email" if pending else "verification-not-required",
-             now, now + 86400 if pending else None)).lastrowid
+             now, now + 86400 if pending else None)).fetchone()["id"]
         connection.actorKind, connection.actorId, connection.actorLabel = "user", str(userId), username
         auditIdentity(connection, userId, "registration")
     return userId

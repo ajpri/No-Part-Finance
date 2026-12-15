@@ -48,31 +48,32 @@ class DatabaseTests(unittest.TestCase):
         with self.connection:
             self.connection.execute("UPDATE transactionTemplates SET displayOrder = 17 WHERE id = ?", (templateId,))
         planId = database.createSinkingFundPlan(self.connection, templateId, "monthly", "2026-12-09")
-        originalAudit = self.connection.execute("SELECT * FROM auditEvents ORDER BY id").fetchall()
+        self.connection.execute("PRAGMA user_version = 32")
+        originalAudit = self.connection.execute("SELECT * FROM auditEvents ORDER BY rowid").fetchall()
         self.connection.close()
 
         initializeDatabase(self.databasePath)
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
-        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(33, self.connection.execute("PRAGMA user_version").fetchone()[0])
         template = dict(self.connection.execute("SELECT * FROM transactionTemplates WHERE id = ?", (templateId,)).fetchone())
         self.assertNotIn("displayOrder", template)
         self.assertEqual((templateId, "Rent", accountId, categoryId, 2500, 0),
                          tuple(template[key] for key in ("id", "name", "accountId", "categoryId", "enteredAmountCents", "prefillAmount")))
         self.assertEqual(templateId, self.connection.execute("SELECT templateId FROM sinkingFundPlans WHERE id = ?", (planId,)).fetchone()[0])
-        self.assertEqual(originalAudit, self.connection.execute("SELECT * FROM auditEvents ORDER BY id").fetchall())
+        self.assertEqual(originalAudit, self.connection.execute("SELECT * FROM auditEvents ORDER BY rowid").fetchall())
         self.assertIsNone(self.connection.execute("PRAGMA foreign_key_check").fetchone())
-        backupPath, = (self.databasePath.parent / "backups").glob("pre-migration-v32-to-v32-*.db")
+        backupPath, = (self.databasePath.parent / "backups").glob("pre-migration-v32-to-v33-*.db")
         with closing(sqlite3.connect(backupPath)) as backup:
             self.assertEqual(17, backup.execute("SELECT displayOrder FROM transactionTemplates WHERE id = ?", (templateId,)).fetchone()[0])
             self.assertEqual(("ok",), backup.execute("PRAGMA integrity_check").fetchone())
 
         database.updateTemplate(self.connection, templateId, "Rent updated", accountId, "Rent", categoryId, "25.00")
-        lastAudit = self.connection.execute("SELECT afterValues FROM auditEvents ORDER BY id DESC LIMIT 1").fetchone()[0]
+        lastAudit = self.connection.execute("SELECT afterValues FROM auditEvents ORDER BY rowid DESC LIMIT 1").fetchone()[0]
         self.assertIn("Rent updated", lastAudit)
         self.assertNotIn("displayOrder", lastAudit)
 
-    def testCompleteUnpublishedVersion33RequiresOptInAndPreservesAllRecords(self):
+    def testCompleteSchema33RestartsWithoutCreatingUpgradeBackup(self):
         accountId = database.createAccount(self.connection, "Checking", "cash", openingBalance="25.00")
         categoryId = database.createCategory(self.connection, "Bills")
         database.createTransaction(self.connection, accountId, "2026-12-06", "Receipt", categoryId, "12.00")
@@ -80,25 +81,18 @@ class DatabaseTests(unittest.TestCase):
             "name": "Buffer", "accountId": accountId, "targetBasis": "fixed", "fixedTarget": "20.00", "saved": "10.00",
         })
         with self.connection:
-            self.connection.execute("INSERT INTO dailyBackupState VALUES (1, '2026-12-06', 0)")
+            self.connection.execute("INSERT INTO dailyBackupState (backupDate, failed) VALUES ('2026-12-06', 0)")
             self.connection.execute("PRAGMA user_version = 33")
         originalDump = list(self.connection.iterdump())
         self.connection.close()
 
-        with self.assertRaisesRegex(RuntimeError, "newer than supported"):
-            initializeDatabase(self.databasePath)
-        self.assertFalse((self.databasePath.parent / "backups").exists())
-        initializeDatabase(self.databasePath, allowUnpublishedVersion33=True)
         initializeDatabase(self.databasePath)
+        self.assertFalse((self.databasePath.parent / "backups").exists())
 
         self.connection = connectDatabase(self.databasePath)
-        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(33, self.connection.execute("PRAGMA user_version").fetchone()[0])
         self.assertEqual(originalDump, list(self.connection.iterdump()))
         self.assertIsNone(self.connection.execute("PRAGMA foreign_key_check").fetchone())
-        backupPath, = (self.databasePath.parent / "backups").glob("pre-migration-v33-to-v32-*.db")
-        with closing(sqlite3.connect(backupPath)) as backup:
-            self.assertEqual((33,), backup.execute("PRAGMA user_version").fetchone())
-            self.assertEqual(("ok",), backup.execute("PRAGMA integrity_check").fetchone())
 
     def testRestartPreservesRenamedAndDeletedCategoriesWithoutRecreatingDefaults(self):
         self.connection.executemany(
@@ -135,8 +129,7 @@ class DatabaseTests(unittest.TestCase):
             self.connection.execute("SELECT id FROM categories WHERE name = 'Delete Me'").fetchone()
         )
 
-    def testForeignKeysAreEnabledAndEnforced(self):
-        self.assertEqual(1, self.connection.execute("PRAGMA foreign_keys").fetchone()[0])
+    def assertTransactionRejected(self, accountId, transactionDate, description, amountCents):
         with self.assertRaises(sqlite3.IntegrityError):
             self.connection.execute(
                 """
@@ -144,8 +137,12 @@ class DatabaseTests(unittest.TestCase):
                     (accountId, date, description, amountCents)
                 VALUES (?, ?, ?, ?)
                 """,
-                (999, "2026-08-19", "Invalid account", 100),
+                (accountId, transactionDate, description, amountCents),
             )
+
+    def testForeignKeysAreEnabledAndEnforced(self):
+        self.assertEqual(1, self.connection.execute("PRAGMA foreign_keys").fetchone()[0])
+        self.assertTransactionRejected(999, "2026-08-19", "Invalid account", 100)
 
     def testMoneyRequiresIntegerCentsAndDatesRequireIsoCalendarDates(self):
         self.connection.execute(
@@ -155,24 +152,8 @@ class DatabaseTests(unittest.TestCase):
         accountId = self.connection.execute(
             "SELECT id FROM accounts WHERE name = ?", ("Checking",)
         ).fetchone()[0]
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.connection.execute(
-                """
-                INSERT INTO transactions
-                    (accountId, date, description, amountCents)
-                VALUES (?, ?, ?, ?)
-                """,
-                (accountId, "2026-08-19", "Float amount", 12.34),
-            )
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.connection.execute(
-                """
-                INSERT INTO transactions
-                    (accountId, date, description, amountCents)
-                VALUES (?, ?, ?, ?)
-                """,
-                (accountId, "2026-02-30", "Invalid date", 1234),
-            )
+        self.assertTransactionRejected(accountId, "2026-08-19", "Float amount", 12.34)
+        self.assertTransactionRejected(accountId, "2026-02-30", "Invalid date", 1234)
 
     def testAccountClassAndSubtypeConstraints(self):
         for name, subtype in (("Card", "Credit Card"), ("Loan", "Personal Loan"), ("Credit Other", "Other")):
@@ -234,8 +215,8 @@ class DatabaseTests(unittest.TestCase):
         oldConnection.close()
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
-        account = self.connection.execute("SELECT * FROM accounts WHERE id = 1").fetchone()
-        transaction = self.connection.execute("SELECT * FROM transactions WHERE id = 1").fetchone()
+        account = self.connection.execute("SELECT * FROM accounts WHERE name = 'Existing Card'").fetchone()
+        transaction = self.connection.execute("SELECT * FROM transactions WHERE rowid = 1").fetchone()
         self.assertEqual(("credit", "Credit Card", -5000), (account["accountClass"], account["accountSubtype"], account["balanceOffsetCents"]))
         self.assertEqual((-1234, 0), (transaction["amountCents"], transaction["pinned"]))
         self.assertEqual(
@@ -245,38 +226,39 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
 
     def testAutomaticUpgradeCreatesVerifiedBackupAndPreservesData(self):
-        accountId = self.connection.execute(
+        self.connection.execute(
             "INSERT INTO accounts (name, accountClass) VALUES ('Preserved', 'cash')"
-        ).lastrowid
+        )
         useHistoricalSchema21(self.connection)
         self.connection.execute("PRAGMA user_version = 4")
         self.connection.commit()
         self.connection.close()
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
-        backups = list((self.databasePath.parent / "backups").glob("pre-migration-v4-to-v32-*.db"))
+        backups = list((self.databasePath.parent / "backups").glob("pre-migration-v4-to-v33-*.db"))
         self.assertEqual(1, len(backups))
-        self.assertEqual("Preserved", self.connection.execute("SELECT name FROM accounts WHERE id = ?", (accountId,)).fetchone()[0])
+        accountId = self.connection.execute("SELECT id FROM accounts WHERE name = 'Preserved'").fetchone()[0]
+        self.assertTrue(database.isRecordUuid(accountId))
         self.assertEqual("ok", self.connection.execute("PRAGMA integrity_check").fetchone()[0])
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
 
     def testVersionNineMigrationPreservesBudgetPlansAndAllowsMonthly(self):
         accountId = self.connection.execute(
-            "INSERT INTO accounts (name, accountClass) VALUES (?, ?)", ("Checking", "cash")
-        ).lastrowid
+            "INSERT INTO accounts (name, accountClass) VALUES (?, ?) RETURNING id", ("Checking", "cash")
+        ).fetchone()["id"]
         categoryId = self.connection.execute(
-            "INSERT INTO categories (name) VALUES (?)", ("Expense",)
-        ).lastrowid
+            "INSERT INTO categories (name) VALUES (?) RETURNING id", ("Expense",)
+        ).fetchone()["id"]
         templateId = self.connection.execute(
             """INSERT INTO transactionTemplates
                (name, accountId, description, categoryId, enteredAmountCents)
-               VALUES (?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?) RETURNING id""",
             ("Quarterly", accountId, "Quarterly bill", categoryId, 30000),
-        ).lastrowid
+        ).fetchone()[0]
         planId = self.connection.execute(
-            "INSERT INTO sinkingFundPlans (templateId, frequency, expectedDate) VALUES (?, ?, ?)",
+            "INSERT INTO sinkingFundPlans (templateId, frequency, expectedDate) VALUES (?, ?, ?) RETURNING id",
             (templateId, "quarterly", "2026-10-31"),
-        ).lastrowid
+        ).fetchone()[0]
         useHistoricalSchema21(self.connection)
         self.connection.execute("PRAGMA user_version = 8")
         self.connection.commit()
@@ -284,13 +266,13 @@ class DatabaseTests(unittest.TestCase):
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
         plan = self.connection.execute(
-            "SELECT templateId, frequency, expectedDate, active FROM sinkingFundPlans WHERE id = ?",
-            (planId,),
+            "SELECT templateId, frequency, expectedDate, active FROM sinkingFundPlans"
         ).fetchone()
-        self.assertEqual((templateId, "quarterly", "2026-10-31", 1), tuple(plan))
+        migratedTemplateId = self.connection.execute("SELECT id FROM transactionTemplates WHERE name = 'Quarterly'").fetchone()[0]
+        self.assertEqual((migratedTemplateId, "quarterly", "2026-10-31", 1), tuple(plan))
         self.connection.execute(
             "INSERT INTO sinkingFundPlans (templateId, frequency, expectedDate, active) VALUES (?, ?, ?, ?)",
-            (templateId, "monthly", "2026-11-30", 0),
+            (migratedTemplateId, "monthly", "2026-11-30", 0),
         )
         self.assertEqual(schemaVersion, self.connection.execute("PRAGMA user_version").fetchone()[0])
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
@@ -306,8 +288,7 @@ class DatabaseTests(unittest.TestCase):
 
     def testVersionElevenMigrationChecksExistingTemplatePrefillAmount(self):
         legacyPath = Path(self.temporaryDirectory.name) / "legacy-template.db"
-        legacyConnection = connectDatabase(legacyPath)
-        try:
+        with closing(connectDatabase(legacyPath)) as legacyConnection:
             legacyConnection.executescript(
                 """
                 CREATE TABLE transactionTemplates (
@@ -324,15 +305,13 @@ class DatabaseTests(unittest.TestCase):
                 "SELECT enteredAmountCents, prefillAmount FROM transactionTemplates"
             ).fetchone()
             self.assertEqual((1234, 1), tuple(template))
-        finally:
-            legacyConnection.close()
 
 class UpgradeBackupTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.databasePath = Path(self.directory.name) / "explicit-upgrade.db"
-        with sqlite3.connect(self.databasePath) as connection:
+        with closing(sqlite3.connect(self.databasePath)) as connection, connection:
             connection.executescript((Path(__file__).parent / "schema21.sql").read_text())
             database.createExternalSystemAccount(connection)
             connection.execute("INSERT INTO accounts (name, accountClass, balanceOffsetCents) VALUES ('Synthetic Cash', 'cash', 12345)")
@@ -352,11 +331,8 @@ class UpgradeBackupTests(unittest.TestCase):
         self.originalState = self.snapshot()
 
     def snapshot(self):
-        connection = sqlite3.connect(self.databasePath)
-        try:
+        with closing(sqlite3.connect(self.databasePath)) as connection:
             return snapshotWithoutLoginTime(connection)
-        finally:
-            connection.close()
 
     def failingConnection(self, failureMode):
         class FaultConnection(sqlite3.Connection):
@@ -439,7 +415,7 @@ class UpgradeBackupTests(unittest.TestCase):
                 database.initializeDatabase(self.databasePath)
         backupPaths = list((self.databasePath.parent / "backups").glob("*.db"))
         self.assertEqual(1, len(backupPaths))
-        with actualConnect(backupPaths[0]) as snapshot:
+        with closing(actualConnect(backupPaths[0])) as snapshot:
             self.assertEqual(self.originalState, list(snapshot.iterdump()))
 
     def testSuccessfulUpgradeAndCurrentInitialization(self):

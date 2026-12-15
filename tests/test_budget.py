@@ -4,6 +4,7 @@ import tests  # Enable the production-database guard before application imports.
 from tests.test_support import initializeTestDatabase
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from database import ValidationError, budgetTemplateSuggestions, createAccount, createCategory, createExpectedIncomePlan, createFlexibleCategoryBudget, createPlannedCreditPayment, createSinkingFundPlan, createTemplate, createTransaction, deleteTemplate, setPaychecksPerYear, setSuggestionRounding, setBudgetSuggestionWindows, sinkingFundOccurrenceRange, sinkingFundSummary, updateTemplate
@@ -33,7 +34,7 @@ class BudgetInlineTemplateTests(unittest.TestCase):
         self.assertEqual((planId, "Insurance preset", self.cash, 12000), (
             plan["id"], template["name"], template["accountId"], plan["enteredAmountCents"]))
         actions = self.connection.execute("""SELECT recordType, operationId FROM auditEvents
-            WHERE recordType IN ('transactionTemplates', 'sinkingFundPlans') ORDER BY id""").fetchall()
+            WHERE recordType IN ('transactionTemplates', 'sinkingFundPlans') ORDER BY rowid""").fetchall()
         self.assertEqual(["transactionTemplates", "sinkingFundPlans"], [row["recordType"] for row in actions])
         self.assertTrue(actions[0]["operationId"])
         self.assertEqual(actions[0]["operationId"], actions[1]["operationId"])
@@ -154,10 +155,10 @@ class BudgetPhaseOneTests(unittest.TestCase):
                 otherValidator(self.connection, templateId)
         with self.assertRaises(ValidationError) as raised:
             database.validateCompleteExpenseTemplate(self.connection, -1)
-        self.assertEqual("Template does not exist", str(raised.exception))
+        self.assertEqual("Template ID must be a UUID", str(raised.exception))
         with self.assertRaises(ValidationError) as raised:
             database.validateCompleteIncomeTemplate(self.connection, -1)
-        self.assertEqual("Expected income plans require a complete active Income template with a positive amount", str(raised.exception))
+        self.assertEqual("Template ID must be a UUID", str(raised.exception))
 
     def testQuarterlyAndYearlyIntegerCentCalculations(self):
         setPaychecksPerYear(self.connection, "26")
@@ -466,11 +467,8 @@ class ExternalSimulatorAllocationTests(unittest.TestCase):
         database.deleteSimulatorRow(self.connection, self.planId, liveId)
         self.assertEqual(0, self.workspace()["totals"]["unallocatedMoneyCents"])
         self.assertEqual(before, dict(self.connection.execute("SELECT * FROM simulatorRows WHERE id = ?", (rowId,)).fetchone()))
-        otherConnection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as otherConnection:
             self.assertEqual(0, database.simulatorWorkspace(otherConnection, self.planId)["plan"]["totals"]["unallocatedMoneyCents"])
-        finally:
-            otherConnection.close()
 
     def testMultipleCashAccountsOffsetAndNegativeAllocation(self):
         secondCash = database.createAccount(self.connection, "Second fictional cash", "cash", openingBalance="10.00")
@@ -493,7 +491,7 @@ class ExternalSimulatorAllocationTests(unittest.TestCase):
                 with self.subTest(rowType=rowType, failure=failure):
                     rowId = database.saveSimulatorRow(self.connection, self.planId, None, rowType, self.cashId, creditId, label="Saved draft", amount="10.00")
                     if failure == "execution":
-                        statement = f"CREATE TRIGGER failRecordedTransfer BEFORE UPDATE ON simulatorRows WHEN NEW.id = {rowId} AND NEW.executed = 1 BEGIN SELECT RAISE(ABORT, 'forced execution failure'); END"
+                        statement = f"CREATE TRIGGER failRecordedTransfer BEFORE UPDATE ON simulatorRows WHEN NEW.id = '{rowId}' AND NEW.executed = 1 BEGIN SELECT RAISE(ABORT, 'forced execution failure'); END"
                     else:
                         sign = "<" if failure == "source" else ">"
                         statement = f"CREATE TRIGGER failRecordedTransfer BEFORE INSERT ON transactions WHEN NEW.transferId IS NOT NULL AND NEW.amountCents {sign} 0 BEGIN SELECT RAISE(ABORT, 'forced pair failure'); END"
@@ -553,8 +551,7 @@ class UtilizationThresholdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             databasePath = Path(directory) / "explicit-utilization.db"
             database.initializeDatabase(databasePath)
-            connection = connectDatabase(databasePath)
-            try:
+            with closing(connectDatabase(databasePath)) as connection:
                 planId = database.createSimulatorPlan(connection, "Fictional limits", "2026-10-17")
                 cardId = database.createAccount(connection, "Fictional Card", "credit", "Credit Card", openingBalance="299.96", creditLimit="1000.00", utilizationWarning="30.00")
                 database.saveSimulatorRow(connection, planId, None, "spend", cardId, label="Small fictional charge", amount="200.00")
@@ -566,22 +563,17 @@ class UtilizationThresholdTests(unittest.TestCase):
                     connection.execute("UPDATE simulatorRows SET amountCents = 20004 WHERE planId = ?", (planId,))
                 self.assertEqual("red", database.simulatorWorkspace(connection, planId)["plan"]["results"][0]["projectedUtilization"]["state"])
                 self.assertEqual(3000, connection.execute("SELECT utilizationWarningBasisPoints FROM accounts WHERE id = ?", (cardId,)).fetchone()[0])
-            finally:
-                connection.close()
 
     def testIneligibleProjectedAccountsHaveNoBadge(self):
         with tempfile.TemporaryDirectory() as directory:
             databasePath = Path(directory) / "explicit-ineligible-utilization.db"
             database.initializeDatabase(databasePath)
-            connection = connectDatabase(databasePath)
-            try:
+            with closing(connectDatabase(databasePath)) as connection:
                 planId = database.createSimulatorPlan(connection, "Fictional ineligible", "2026-10-17")
                 for name, accountClass, subtype in [("Fictional Cash", "cash", None), ("Fictional Loan", "credit", "Personal Loan"), ("Fictional Other", "credit", "Other"), ("Fictional Unlimited", "credit", "Credit Card")]:
                     accountId = database.createAccount(connection, name, accountClass, subtype)
                     database.saveSimulatorRow(connection, planId, None, "spend", accountId, label="Fictional charge", amount="10.00")
                 self.assertTrue(all(row["projectedUtilization"] is None for row in database.simulatorWorkspace(connection, planId)["plan"]["results"]))
-            finally:
-                connection.close()
 
 
 if __name__ == "__main__":

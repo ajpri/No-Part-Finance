@@ -3,6 +3,7 @@ import tests
 from tests.test_support import RecoveryFixture, SessionFixture
 
 import concurrent.futures
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -135,7 +136,7 @@ class PersistentSessionTests(SessionFixture, unittest.TestCase):
         exported = self.path.parent / "browser-copy.db"
         exported.write_bytes(current.get("/api/backup").data)
         for filename in (copied, exported):
-            with sqlite3.connect(filename) as connection:
+            with closing(sqlite3.connect(filename)) as connection:
                 self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
             self.assertNotIn(token.encode(), filename.read_bytes())
@@ -183,7 +184,7 @@ class PersistentSessionTests(SessionFixture, unittest.TestCase):
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             copied = databaseBackup(self.path, self.path.parent / "deletion-backups")
-        with sqlite3.connect(copied) as connection:
+        with closing(sqlite3.connect(copied)) as connection:
             self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
         self.assertNotIn(current.environ_base["HTTP_X_CSRF_TOKEN"].encode(), copied.read_bytes())
         self.assertEqual(1, self.connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
@@ -300,69 +301,53 @@ class PersistentSessionTests(SessionFixture, unittest.TestCase):
             self.assertNotIn("invalid-secret", str(raised.exception))
 
     def testCombinedAccountSessionUpgradeAndFailedUpgradeRecovery(self):
-        for fail in (False, True):
-            path = self.path.parent / ("legacy-failure.db" if fail else "legacy-success.db")
-            with patch.object(ledger, "schemaVersion", 30):
-                ledger.initializeDatabase(path)
-            with sqlite3.connect(path) as connection:
-                before = "\n".join(connection.iterdump())
-            previousBackups = set((path.parent / "backups").glob("pre-migration-v30-to-v32-*.db"))
-            originalMigration = ledger.migrateBrowserSessions
-
-            def partialUpgrade(connection):
-                originalMigration(connection)
-                raise RuntimeError("synthetic session migration failure")
-
-            if fail:
-                with patch.object(ledger, "migrateBrowserSessions", side_effect=partialUpgrade), self.assertLogs(level="ERROR"), self.assertRaisesRegex(RuntimeError, "session migration failure"):
-                    ledger.initializeDatabase(path)
-                with sqlite3.connect(path) as connection:
-                    self.assertEqual(before, "\n".join(connection.iterdump()))
-            else:
-                ledger.initializeDatabase(path)
-                with sqlite3.connect(path) as connection:
-                    self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
-                    self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
-                    self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-                    self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
-            backups = set((path.parent / "backups").glob("pre-migration-v30-to-v32-*.db")) - previousBackups
-            self.assertEqual(1, len(backups))
-            with sqlite3.connect(backups.pop()) as connection:
-                self.assertEqual(before, "\n".join(connection.iterdump()))
+        self.checkSessionUpgrade(30)
 
     def testEarlierRecoveryBackupGainsSessionsWithVerifiedRollback(self):
+        self.checkSessionUpgrade(31)
+
+    def checkSessionUpgrade(self, version):
         for fail in (False, True):
-            path = self.path.parent / ("earlier31-failure.db" if fail else "earlier31-success.db")
-            with patch.object(ledger, "schemaVersion", 31):
-                ledger.initializeDatabase(path)
-            with sqlite3.connect(path) as connection:
+            with self.subTest(version=version, fail=fail):
+                self.verifySessionMigration(version, fail)
+
+    def verifySessionMigration(self, version, fail):
+        path = self.path.parent / f"legacy-{version}-{fail}.db"
+        with patch.object(ledger, "schemaVersion", version):
+            ledger.initializeDatabase(path)
+        with closing(sqlite3.connect(path)) as connection:
+            if version == 31:
                 connection.execute("DROP TRIGGER invalidateBrowserSessions")
                 connection.execute("DROP TABLE browserSessions")
-                before = "\n".join(connection.iterdump())
-            previousBackups = set((path.parent / "backups").glob("pre-migration-v31-to-v32-*.db"))
-            originalMigration = ledger.migrateBrowserSessions
+            before = "\n".join(connection.iterdump())
+        backups = path.parent / "backups"
+        pattern = f"pre-migration-v{version}-to-v33-*.db"
+        previousBackups = set(backups.glob(pattern))
+        originalMigration = ledger.migrateBrowserSessions
 
-            def partialUpgrade(connection):
-                originalMigration(connection)
+        def partialUpgrade(connection):
+            originalMigration(connection)
+            if version == 31:
                 connection.commit()
-                raise RuntimeError("synthetic session migration failure")
+            raise RuntimeError("synthetic session migration failure")
 
-            if fail:
-                with patch.object(ledger, "migrateBrowserSessions", side_effect=partialUpgrade), self.assertLogs(level="ERROR"), self.assertRaisesRegex(RuntimeError, "session migration failure"):
-                    ledger.initializeDatabase(path)
-                with sqlite3.connect(path) as connection:
-                    self.assertEqual(before, "\n".join(connection.iterdump()))
-            else:
+        if fail:
+            with patch.object(ledger, "migrateBrowserSessions", side_effect=partialUpgrade), self.assertLogs(level="ERROR"), self.assertRaisesRegex(RuntimeError, "session migration failure"):
                 ledger.initializeDatabase(path)
-                with sqlite3.connect(path) as connection:
-                    self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
-                    self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
-                    self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-                ledger.initializeDatabase(path)
-            backups = set((path.parent / "backups").glob("pre-migration-v31-to-v32-*.db")) - previousBackups
-            self.assertEqual(1, len(backups))
-            with sqlite3.connect(backups.pop()) as connection:
+            with closing(sqlite3.connect(path)) as connection:
                 self.assertEqual(before, "\n".join(connection.iterdump()))
+        else:
+            ledger.initializeDatabase(path)
+            with closing(sqlite3.connect(path)) as connection:
+                self.assertEqual(33, connection.execute("PRAGMA user_version").fetchone()[0])
+                self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM browserSessions").fetchone()[0])
+                self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
+                self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
+            ledger.initializeDatabase(path)
+        created = set(backups.glob(pattern)) - previousBackups
+        self.assertEqual(1, len(created))
+        with closing(sqlite3.connect(created.pop())) as connection:
+            self.assertEqual(before, "\n".join(connection.iterdump()))
 
 
 class PersistentRecoveryTests(RecoveryFixture, unittest.TestCase):
@@ -406,11 +391,8 @@ class PersistentProcessTests(unittest.TestCase):
                 port = reservation.getsockname()[1]
             (root / "platform.conf").write_text(f"persistLoginOnRestart = true\nserverPort = {port}\nlistenAddress = localhost\n")
             createApp(path)
-            connection = ledger.connectInitialLedgerDatabase(path)
-            try:
+            with closing(ledger.connectInitialLedgerDatabase(path)) as connection:
                 createUser(connection, "owner", "Owner", "fixture password", firstName="Fixture")
-            finally:
-                connection.close()
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
             url = f"http://127.0.0.1:{port}"
             runner = "import tests; from app import createApp,runApplication; import sys; runApplication(createApp(sys.argv[1]))"
