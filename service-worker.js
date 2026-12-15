@@ -7,7 +7,8 @@ self.addEventListener("push", (event) => {
   event.waitUntil((async () => {
     const message = event.data?.json();
     const invitation = message?.type === "ledger-invitation";
-    if (invitation ? !Number.isSafeInteger(message.invitationId) : !message || typeof message.ledgerId !== "string" || !Number.isSafeInteger(message.proposalId)) return;
+    const isUuid = (id) => typeof id === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
+    if (invitation ? !isUuid(message.invitationId) : !message || !isUuid(message.ledgerId) || !isUuid(message.proposalId)) return;
     // An invite does not grant access to its ledger; open the recipient's existing Pending view.
     const url = invitation ? "/pending" : `/pending?ledger=${encodeURIComponent(message.ledgerId)}`;
     // Web Push must produce a visible notification (including Safari/iOS).

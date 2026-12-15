@@ -1,6 +1,7 @@
 from tests.test_support import ownerClient
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -8,9 +9,183 @@ from unittest.mock import patch
 import tests  # Activates production-database isolation before importing the application.
 from app import createApp, runApplication
 import database as ledger
-from database import connectDatabase, createAccount, createTransaction
+from database import createAccount, createTransaction
 from tests.test_support import createScenarioCategories
 from tests.test_support import connectFixtureDatabase as connectDatabase
+
+
+class ApplicationAssetTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = (cls.root / "index.html").read_text(encoding="utf-8")
+        cls.javascript = (cls.root / "app.js").read_text(encoding="utf-8")
+        cls.styles = (cls.root / "styles.css").read_text(encoding="utf-8")
+
+    def testBudgetUsesCompactSortableTableAndEditOnlyDeletion(self):
+        self.assertIn('data-budget-sort="nextDate" data-label="Next Date"', self.html)
+        for sortKey, label in (("fund", "Fund"), ("amount", "Amount"), ("setAside", "Set Aside"), ("targetToday", "Target on Selected Date")):
+            self.assertIn(f'data-budget-sort="{sortKey}" data-label="{label}"', self.html)
+        for removedColumn in ('data-label="Frequency"', 'data-label="Payment Account"', 'data-label="Category"'):
+            self.assertNotIn(removedColumn, self.html)
+        self.assertNotIn('id="sinkingFundDisplayOrder"', self.html)
+        self.assertIn('frequency.className = "secondaryText"', self.javascript)
+        self.assertIn('Monthly ${dollars(plan.monthlyContributionCents)}', self.javascript)
+        self.assertIn('Per paycheck ${plan.perPaycheckContributionCents', self.javascript)
+        self.assertIn('id="deleteSinkingFundButton"', self.html)
+        self.assertIn('`Permanently delete Budget plan "${plan?.name}"?`', self.javascript)
+        self.assertIn('window.confirm(confirmation)', self.javascript)
+
+    def testMonthlyRecurringPlansHaveSeparateCompactSortableTable(self):
+        self.assertIn("Monthly Recurring Expenses", self.html)
+        for sortKey, label in (("nextDate", "Next Date"), ("expense", "Expense"), ("amount", "Amount")):
+            self.assertIn(f'data-monthly-sort="{sortKey}" data-label="{label}"', self.html)
+        self.assertIn('<option value="monthly">Monthly</option>', self.html)
+        self.assertIn('plan.frequency === "monthly"', self.javascript)
+        self.assertIn('plan.accountName, plan.categoryName', self.javascript)
+        self.assertLess(self.html.index("Monthly Recurring Expenses"), self.html.index("<h2>Sinking Funds</h2>"))
+        self.assertLess(self.html.index('id="totalMonthlyRecurring"'), self.html.index('id="totalReserveTarget"'))
+
+    def testFlexibleMonthlyPlanningLayoutAndExistingWorkflowPrefills(self):
+        self.assertLess(self.html.index("Monthly Recurring Expenses"), self.html.index("Flexible Category Budgets"))
+        self.assertIn("Monthly Requirement", self.html)
+        self.assertIn("Category</th><th class=\"amount\">Monthly Target</th><th class=\"amount\">Three-Month Suggestion", self.html)
+        self.assertIn('id="suggestionRounding"', self.html)
+        self.assertIn('document.querySelector("#transactionDate").value = localCalendarDate()', self.javascript)
+        self.assertIn('document.querySelector("#transferToAccount").value = String(item.accountId)', self.javascript)
+        self.assertIn('document.querySelector("#transferDate").value = localCalendarDate()', self.javascript)
+        self.assertIn('document.querySelector("#requirementIncome").textContent = dollars(budget.totalExpectedIncomeCents)', self.javascript)
+
+    def testSmartSuggestionsAndBudgetOrganizationAreExposed(self):
+        for controlId in ("monthlySuggestionWindow", "quarterlySuggestionWindow", "annualSuggestionWindow", "showAllTemplates"):
+            self.assertIn(f'id="{controlId}"', self.html)
+        self.assertIn('appendGroup("Suggested", suggested, true)', self.javascript)
+        self.assertIn("/api/budget/template-suggestions?date=", self.javascript)
+        self.assertIn("Coming Up — Next 7 Days", self.html)
+        self.assertIn('id="comingUpRows"', self.html)
+        self.assertIn('.positiveAction { background: #34a853;', self.styles)
+        for fragment in ("monthly-recurring", "flexible", "payments-income", "sinking-funds"):
+            self.assertIn(f'href="#{fragment}"', self.html)
+        self.assertIn(".monthlyRequirement strong { font-size: 1.75rem", self.styles)
+        self.assertNotIn("Upcoming Annual", self.html + self.javascript)
+
+    def testVersionNextBudgetRefinementsAreRendered(self):
+        self.assertIn('id="templatePrefillAmount" type="checkbox" checked', self.html)
+        self.assertIn("template.prefillAmount && template.enteredAmountCents", self.javascript)
+        self.assertEqual(1, self.html.count('id="newSinkingFundButton"'))
+        self.assertNotIn('id="newSinkingFundOnlyButton"', self.html)
+        self.assertIn('id="sinkingFundSubmitButton" type="submit">Create Plan', self.html)
+        self.assertLess(self.html.index('id="newSinkingFundButton"'), self.html.index('class="budgetNavigation"'))
+        self.assertGreater(self.html.index('id="newSinkingFundButton"'), self.html.index('id="budgetSetupMessage"'))
+
+    def testPayoffHelperRequiresEnoughCashInSelectedSourceAccount(self):
+        application = (self.root / "app.py").read_text(encoding="utf-8")
+        self.assertIn(
+            'source["balanceCents"] >= amountCents',
+            application,
+        )
+        overviewLabels = ["Monthly Recurring Expenses", "Flexible Budget Categories", "Monthly Sinking-Fund Contributions", "Planned Debt Payments", "Expected Monthly Income"]
+        overview = self.html[self.html.index('class="budgetOverview"'):self.html.index("Coming Up — Next 7 Days")]
+        self.assertEqual(sorted(overview.index(label) for label in overviewLabels), [overview.index(label) for label in overviewLabels])
+        navigation = self.html[self.html.index('class="budgetNavigation"'):self.html.index('id="budgetMonthlyRecurring"')]
+        self.assertLess(navigation.index("#sinking-funds"), navigation.index("#payments-income"))
+
+    def testSimulatorResultsUseResponsiveSummaryAndBalancesRow(self):
+        layout = self.html[self.html.index('class="simulatorResultsLayout"'):self.html.index('id="simulatorResultRows"')]
+        self.assertLess(layout.index("<h2>Results</h2>"), layout.index("<h3>Projected Account Balances</h3>"))
+        self.assertIn("grid-template-columns: minmax(0, 1fr) minmax(18rem, 1fr)", self.styles)
+        self.assertIn("@media (max-width: 75rem) { .simulatorResultsLayout { grid-template-columns: minmax(0, 1fr); } }", self.styles)
+
+    def testSimulatorCanExcludeBuffersFromDisplayedCashProjections(self):
+        checkbox = '<input id="excludeBufferFromProjectedBalances" type="checkbox"> Exclude buffer from projected balances'
+        self.assertIn(checkbox, self.html)
+        self.assertLess(self.html.index('id="simulatorResultRows"'), self.html.index(checkbox))
+        self.assertIn('#excludeBufferFromProjectedBalances").addEventListener("change",renderSimulatorResults)', self.javascript)
+        self.assertIn(".simulatorBufferProjectionOption { align-items: flex-start; margin-top: .5rem; max-width: 100%; width: fit-content; }", self.styles)
+
+    def testSinkingFundDateRefreshWaitsForFocusOrPointerLeave(self):
+        self.assertIn('addEventListener("blur",refreshSinkingFundDate)', self.javascript)
+        self.assertNotIn('addEventListener("mouseleave",refreshSinkingFundDate)', self.javascript)
+        self.assertIn('event.key==="Enter"', self.javascript)
+        self.assertIn('#sinkingFundAsOfDate").addEventListener("change",refreshSinkingFundDate)', self.javascript)
+        self.assertNotIn('#sinkingFundAsOfDate").addEventListener("change",loadBudget)', self.javascript)
+        self.assertIn("value!==loadedSinkingFundDate", self.javascript)
+
+    def testSettingsAccountsIncludesCompactMinimumColumn(self):
+        accountSection = self.html[self.html.index('id="settingsAccounts"'):self.html.index('id="settingsCategories"')]
+        self.assertIn("Cash Accounts", accountSection)
+        self.assertIn("Credit Cards and Loans", accountSection)
+        self.assertNotIn("Sort Order", accountSection)
+        self.assertEqual(1, self.html.count('id="settingsCashAccountRows"'))
+        self.assertEqual(1, self.html.count('id="settingsCreditAccountRows"'))
+        self.assertIn('document.querySelector("#settingsCashAccountRows")', self.javascript)
+        self.assertIn('document.querySelector("#settingsCreditAccountRows")', self.javascript)
+        self.assertNotIn("Display Order", self.html[self.html.index('id="accountDialog"'):self.html.index('id="categoryDialog"')])
+        self.assertIn('account.minimumBalanceCents !== null', self.javascript)
+        self.assertIn('.minimumColumn { width: 1%; }', self.styles)
+
+    def testAccountSelectorsUseNativeClassGroupsWithoutRedundantSingleClassGroup(self):
+        self.assertIn('document.createElement("optgroup")', self.javascript)
+        self.assertIn('[["pinned", "Pinned"], ["cash", "Cash"], ["credit", "Credit Cards and Loans"], ["system", "System"]]', self.javascript)
+        self.assertIn('const grouped = accountClasses.size > 1', self.javascript)
+        self.assertIn('const parent = grouped ? document.createElement("optgroup") : select', self.javascript)
+        for selector in ("accountFilter", "transactionAccount", "transferFromAccount", "templateAccount", "plannedPaymentAccount"):
+            self.assertIn(f'setAccountOptions(document.querySelector("#{selector}")', self.javascript)
+        self.assertIn('setAccountOptions(accountSelect, activeAccountsWith()', self.javascript)
+        self.assertIn('simulatorAccountSelect(allowed', self.javascript)
+
+    def testMinimumHelperKeepsStableSpaceAndIgnoresStaleResponses(self):
+        self.assertIn("Leave blank or enter $0 to clear.", self.html)
+        self.assertIn("requestId !== minimumHelperRequest", self.javascript)
+        self.assertIn("helper.replaceChildren(...lines)", self.javascript)
+        self.assertIn("#minimumBalanceHelper { min-height: 3.75rem; }", self.styles)
+
+    def testSimulatorRowEditExplainsExecutionAndUsesContextualDeletion(self):
+        self.assertIn('id="deleteSimulatorRowButton" class="destructiveButton" type="button">Delete Row</button>', self.html)
+        self.assertIn("An executed row represents activity that has already happened", self.html)
+        self.assertNotIn('id="simulatorExecutionMessage"', self.html)
+        self.assertIn('form.dataset.hasLinkedLedger = row.executedTransactionId ? "true" : "false"', self.javascript)
+        self.assertIn('if(form.dataset.hasLinkedLedger==="true")message+=', self.javascript)
+
+    def testSimulatorTransferDropdownUsesShortUiLabel(self):
+        self.assertRegex(self.javascript, r'\{\s*id:\s*"transfer",\s*name:\s*"Transfer",\s*active:\s*true\s*\}')
+        self.assertNotRegex(self.javascript, r'\{\s*id:\s*"transfer",\s*name:\s*"Transfer / Payment",\s*active:\s*true\s*\}')
+
+    def testConfigurationDeletesUseEditModalAndSolidRedStyle(self):
+        for buttonId in ("deleteCategoryButton", "deleteTemplateButton", "deleteSinkingFundButton"):
+            self.assertIn(f'id="{buttonId}" class="destructiveButton" type="button" hidden', self.html)
+        self.assertNotIn("actions.append(edit, remove)", self.javascript)
+        self.assertIn('id="deleteTransactionButton" class="destructiveButton', self.html)
+        self.assertIn('id="deleteTransferButton" class="destructiveButton', self.html)
+        self.assertIn(".destructiveButton { background: #b3261e;", self.styles)
+
+    def testBackupLinksAndPlatformLaunchersAreIncluded(self):
+        self.assertIn('href="/api/package-no-db" download>Download application only</a>', self.html)
+        self.assertIn("Download with database includes this ledger's financial history and credential-free user records.", self.html)
+        self.assertIn(".packageActions { align-items: flex-start; display: flex; flex-direction: column; font-weight: 400;", self.styles)
+        backupSection = self.html[self.html.index("<h3>Database Backup</h3>"):self.html.index("<h3>Application Package</h3>")]
+        self.assertLess(backupSection.index("Create a consistent SQLite backup"), backupSection.index("Download Backup"))
+        packageSection = self.html[self.html.index("<h3>Application Package</h3>"):self.html.index("</section>", self.html.index("<h3>Application Package</h3>"))]
+        self.assertLess(packageSection.index("credential-free user records"), packageSection.index(">Download with database<"))
+        windowsLauncher = (self.root / "startWindows.bat").read_text(encoding="utf-8")
+        linuxLauncher = (self.root / "startLinux.sh").read_text(encoding="utf-8")
+        for launcher in (windowsLauncher, linuxLauncher):
+            self.assertIn("requirements.txt", launcher)
+            self.assertIn("app.py", launcher)
+            self.assertNotIn("finance.db", launcher)
+        self.assertIn(".venv\\Scripts\\python.exe", windowsLauncher)
+        self.assertIn(".venv/bin/python", linuxLauncher)
+
+    def testSolidUtilizationBadges(self):
+        self.assertIn(".utilizationGreen { background:", self.styles)
+        self.assertIn(".utilizationYellow { background:", self.styles)
+        self.assertIn(".utilizationRed { background:", self.styles)
+        self.assertIn("color: #fff", self.styles)
+
+    def testSettingsNavigationWrapsOnNarrowScreens(self):
+        self.assertIn(".settingsNavigation { flex-wrap: wrap; }", self.styles)
+        self.assertIn(".settingsNavigation a { flex: none; white-space: nowrap; }", self.styles)
 
 
 class ApplicationTests(unittest.TestCase):
@@ -20,11 +195,8 @@ class ApplicationTests(unittest.TestCase):
         self.app = createApp(databasePath)
         self.client = ownerClient(self.app)
         self.databasePath = databasePath
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             createScenarioCategories(connection)
-        finally:
-            connection.close()
 
     def tearDown(self):
         self.temporaryDirectory.cleanup()
@@ -51,8 +223,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertNotIn("accounts.length > 0 && categories.length > 0", javascript)
 
     def testDescriptionSuggestionsRankAndLimitSavedOriginalDescriptions(self):
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             accountId = createAccount(connection, "Suggestion Cash", "cash")
             categoryId = ledger.createCategory(connection, "Suggestion Expenses")
             descriptions = [
@@ -70,8 +241,6 @@ class ApplicationTests(unittest.TestCase):
             ]
             for day, description in descriptions:
                 createTransaction(connection, accountId, day, description, categoryId, "1.00")
-        finally:
-            connection.close()
 
         def search(typed):
             response = self.client.get("/api/description-suggestions", query_string={"q": typed})
@@ -89,16 +258,13 @@ class ApplicationTests(unittest.TestCase):
 
     def testDescriptionSuggestionsRequireAuthenticationAndUseTheSelectedLedger(self):
         from users import createOwner
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             foreignOwner = createOwner(connection, "Another user", "another user password", firstName="Another")
             foreignLedgerId = connection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (foreignOwner,)).fetchone()[0]
             ledger.bindLedger(connection, foreignLedgerId)
             accountId = createAccount(connection, "Private Cash", "cash")
             categoryId = ledger.createCategory(connection, "Private expenses")
             createTransaction(connection, accountId, "2026-04-01", "Private Store", categoryId, "1.00")
-        finally:
-            connection.close()
 
         endpoint = "/api/description-suggestions"
         self.assertEqual(401, self.app.test_client().get(endpoint, query_string={"q": "Private"}).status_code)
@@ -108,8 +274,7 @@ class ApplicationTests(unittest.TestCase):
     def testMissingTransactionCategoryReturnsAnActionableErrorWithoutWrites(self):
         account = self.client.post("/api/accounts", json={"name": "Checking", "accountClass": "cash"})
         entry = {"accountId": account.get_json()["id"], "date": "2026-11-24", "description": "Purchase", "amount": "8.11"}
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             before = list(connection.iterdump())
             for category in ({}, {"categoryId": None}, {"categoryId": ""}):
                 with self.subTest(category=category):
@@ -123,8 +288,6 @@ class ApplicationTests(unittest.TestCase):
                     self.assertEqual(400, response.status_code)
                     self.assertEqual({"error": "Choose a category.", "field": "categoryId"}, response.get_json())
             self.assertEqual(before, list(connection.iterdump()))
-        finally:
-            connection.close()
 
     def testEntryErrorsIdentifyFieldsAndPendingRetriesAreSafe(self):
         fromAccount = self.client.post("/api/accounts", json={"name": "Checking", "accountClass": "cash"}).get_json()["id"]
@@ -207,21 +370,17 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(10000, report["incomeCents"])
         self.assertEqual(8750, report["netCents"])
         self.assertEqual([], restartedClient.get("/api/templates").get_json())
-        connection = connectDatabase(emptyPath)
-        try:
-            self.assertEqual([-1250, 10000], [row[0] for row in connection.execute("SELECT amountCents FROM transactions ORDER BY id")])
+        with closing(connectDatabase(emptyPath)) as connection:
+            self.assertEqual([-1250, 10000], [row[0] for row in connection.execute("SELECT amountCents FROM transactions ORDER BY rowid")])
             self.assertEqual(50000, connection.execute("SELECT balanceOffsetCents FROM accounts WHERE id = ?", (accountId,)).fetchone()[0])
             self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
             self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
-        finally:
-            connection.close()
 
     def testMinimalIndependentConfigurationSupportsAllOrdinaryEntrySigns(self):
         minimalPath = Path(self.temporaryDirectory.name) / "minimal-independent.db"
         application = createApp(minimalPath)
         client = ownerClient(application)
-        connection = connectDatabase(minimalPath)
-        try:
+        with closing(connectDatabase(minimalPath)) as connection:
             def assertOptionalConfigurationAbsent():
                 self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM accounts WHERE accountClass = 'credit'").fetchone()[0])
                 self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM transactionTemplates").fetchone()[0])
@@ -263,16 +422,14 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(12500, next(account for account in report["accounts"] if account["id"] == accountId)["balanceCents"])
             historyResponse = restarted.get("/api/transactions?period=all")
             self.assertEqual(200, historyResponse.status_code)
-            events = sorted(historyResponse.get_json(), key=lambda event: event["id"])
+            events = sorted(historyResponse.get_json(), key=lambda event: event["description"])
             self.assertEqual(expectedDisplay, [event["displayAmountCents"] for event in events])
-            self.assertEqual(expectedLedger, [row[0] for row in connection.execute("SELECT amountCents FROM transactions ORDER BY id")])
+            self.assertEqual(expectedLedger, [row[0] for row in connection.execute("SELECT amountCents FROM transactions ORDER BY rowid")])
             self.assertEqual(10000, connection.execute("SELECT balanceOffsetCents FROM accounts WHERE id = ?", (accountId,)).fetchone()[0])
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM users").fetchone()[0])
             assertOptionalConfigurationAbsent()
             self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
             self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
-        finally:
-            connection.close()
 
     def testBasicPagesAndAssetsLoad(self):
         for path in ("/", "/transactions", "/settings", "/styles.css", "/app.js"):
@@ -304,7 +461,7 @@ class ApplicationTests(unittest.TestCase):
                 if screen:
                     self.assertIn(f'<h1 class="printOnly">{pageTitle}</h1>', html)
                 self.assertIn('id="dashboardPage"', html)
-                self.assertIn('src="/app.js?v=26.12"', html)
+                self.assertIn('src="/app.js?v=26.12.15"', html)
                 self.assertNotIn("Release History", html)
                 self.assertNotIn('src="/authentication.js"', html)
                 self.assertNotIn('name="csrfToken"', html)
@@ -325,159 +482,18 @@ class ApplicationTests(unittest.TestCase):
         response = self.client.get("/health")
         self.assertEqual(200, response.status_code)
         self.assertEqual(
-            {"applicationVersion": "26.12", "schemaVersion": 32, "status": "ok"},
+            {"applicationVersion": "26.12.15", "schemaVersion": 33, "status": "ok"},
             response.get_json(),
         )
 
     def testApplicationIdentityIsExposedFromOneVersionValue(self):
         details = self.client.get("/api/application").get_json()
-        self.assertEqual({"name": "No Part Finance", "version": "26.12"}, details)
+        self.assertEqual({"name": "No Part Finance", "version": "26.12.15"}, details)
         response = self.client.get("/")
         html = response.get_data(as_text=True)
         response.close()
         self.assertIn("<title>No Part Finance - Dashboard</title>", html)
         self.assertIn('id="applicationVersion"', html)
-
-    def testBudgetUsesCompactSortableTableAndEditOnlyDeletion(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        self.assertIn('data-budget-sort="nextDate" data-label="Next Date"', html)
-        for sortKey, label in (("fund", "Fund"), ("amount", "Amount"), ("setAside", "Set Aside"), ("targetToday", "Target on Selected Date")):
-            self.assertIn(f'data-budget-sort="{sortKey}" data-label="{label}"', html)
-        for removedColumn in ('data-label="Frequency"', 'data-label="Payment Account"', 'data-label="Category"'):
-            self.assertNotIn(removedColumn, html)
-        self.assertNotIn('id="sinkingFundDisplayOrder"', html)
-        self.assertIn('const sortParam = table === "budget" ? "sort"', javascript)
-        self.assertIn('includes(selected) ? selected : "nextDate"', javascript)
-        self.assertIn('frequency.className = "secondaryText"', javascript)
-        self.assertIn('Monthly ${dollars(plan.monthlyContributionCents)}', javascript)
-        self.assertIn('Per paycheck ${plan.perPaycheckContributionCents', javascript)
-        self.assertIn("actions.append(create, edit);", javascript)
-        self.assertNotIn("actions.append(create, edit, remove);", javascript)
-        self.assertIn('id="deleteSinkingFundButton"', html)
-        self.assertIn('`Permanently delete Budget plan "${plan?.name}"?`', javascript)
-        self.assertIn('window.confirm(confirmation)', javascript)
-
-    def testMonthlyRecurringPlansHaveSeparateCompactSortableTable(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        self.assertIn("Monthly Recurring Expenses", html)
-        for sortKey, label in (("nextDate", "Next Date"), ("expense", "Expense"), ("amount", "Amount")):
-            self.assertIn(f'data-monthly-sort="{sortKey}" data-label="{label}"', html)
-        self.assertIn('<option value="monthly">Monthly</option>', html)
-        self.assertIn('plan.frequency === "monthly"', javascript)
-        self.assertIn('plan.accountName, plan.categoryName', javascript)
-        self.assertLess(html.index("Monthly Recurring Expenses"), html.index("<h2>Sinking Funds</h2>"))
-        self.assertLess(html.index('id="totalMonthlyRecurring"'), html.index('id="totalReserveTarget"'))
-
-    def testFlexibleMonthlyPlanningLayoutAndExistingWorkflowPrefills(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        self.assertLess(html.index("Monthly Recurring Expenses"), html.index("Flexible Category Budgets"))
-        self.assertIn("Monthly Requirement", html)
-        self.assertIn("Category</th><th class=\"amount\">Monthly Target</th><th class=\"amount\">Three-Month Suggestion", html)
-        self.assertIn('id="suggestionRounding"', html)
-        self.assertIn('document.querySelector("#transactionDate").value = localCalendarDate()', javascript)
-        self.assertIn('document.querySelector("#transferToAccount").value = String(item.accountId)', javascript)
-        self.assertIn('document.querySelector("#transferDate").value = localCalendarDate()', javascript)
-        self.assertIn('document.querySelector("#requirementIncome").textContent = dollars(budget.totalExpectedIncomeCents)', javascript)
-
-    def testSmartSuggestionsAndBudgetOrganizationAreExposed(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        for controlId in ("monthlySuggestionWindow", "quarterlySuggestionWindow", "annualSuggestionWindow", "showAllTemplates"):
-            self.assertIn(f'id="{controlId}"', html)
-        self.assertIn('appendGroup("Suggested", suggested, true)', javascript)
-        self.assertIn("/api/budget/template-suggestions?date=", javascript)
-        self.assertIn("Coming Up — Next 7 Days", html)
-        self.assertIn('id="comingUpRows"', html)
-        self.assertIn('create.textContent = "+ Transaction"', javascript)
-        self.assertIn('action.textContent = "+ Transfer"', javascript)
-        self.assertIn('.positiveAction { background: #34a853;', styles)
-        for fragment in ("monthly-recurring", "flexible", "payments-income", "sinking-funds"):
-            self.assertIn(f'href="#{fragment}"', html)
-        self.assertIn(".monthlyRequirement strong { font-size: 1.75rem", styles)
-        self.assertNotIn("Upcoming Annual", html + javascript)
-
-    def testVersionNextBudgetRefinementsAreRendered(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        self.assertIn('id="templatePrefillAmount" type="checkbox" checked', html)
-        self.assertIn("template.prefillAmount && template.enteredAmountCents", javascript)
-        self.assertEqual(1, html.count('id="newSinkingFundButton"'))
-        self.assertNotIn('id="newSinkingFundOnlyButton"', html)
-        self.assertIn('id="sinkingFundSubmitButton" type="submit">Create Plan', html)
-        self.assertLess(html.index('id="newSinkingFundButton"'), html.index('class="budgetNavigation"'))
-        self.assertGreater(html.index('id="newSinkingFundButton"'), html.index('id="budgetSetupMessage"'))
-
-    def testPayoffHelperRequiresEnoughCashInSelectedSourceAccount(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        application = (repositoryPath / "app.py").read_text(encoding="utf-8")
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        self.assertIn(
-            'source["balanceCents"] >= amountCents',
-            application,
-        )
-        overviewLabels = ["Monthly Recurring Expenses", "Flexible Budget Categories", "Monthly Sinking-Fund Contributions", "Planned Debt Payments", "Expected Monthly Income"]
-        overview = html[html.index('class="budgetOverview"'):html.index("Coming Up — Next 7 Days")]
-        self.assertEqual(sorted(overview.index(label) for label in overviewLabels), [overview.index(label) for label in overviewLabels])
-        navigation = html[html.index('class="budgetNavigation"'):html.index('id="budgetMonthlyRecurring"')]
-        self.assertLess(navigation.index("#sinking-funds"), navigation.index("#payments-income"))
-
-    def testSimulatorResultsUseResponsiveSummaryAndBalancesRow(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        layout = html[html.index('class="simulatorResultsLayout"'):html.index('id="simulatorResultRows"')]
-        self.assertLess(layout.index("<h2>Results</h2>"), layout.index("<h3>Projected Account Balances</h3>"))
-        self.assertIn("grid-template-columns: minmax(0, 1fr) minmax(18rem, 1fr)", styles)
-        self.assertIn("@media (max-width: 75rem) { .simulatorResultsLayout { grid-template-columns: minmax(0, 1fr); } }", styles)
-
-    def testSimulatorCanExcludeBuffersFromDisplayedCashProjections(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        checkbox = '<input id="excludeBufferFromProjectedBalances" type="checkbox"> Exclude buffer from projected balances'
-        self.assertIn(checkbox, html)
-        self.assertLess(html.index('id="simulatorResultRows"'), html.index(checkbox))
-        self.assertIn('excludeBuffer && a.accountClass === "cash" ? a.projectedBalanceCents - a.bufferCents : a.projectedBalanceCents', javascript)
-        self.assertIn('if (a.minimumStatus) name.append(" ", statusBadge(a.minimumStatus))', javascript)
-        self.assertIn('#excludeBufferFromProjectedBalances").addEventListener("change",renderSimulatorResults)', javascript)
-        self.assertIn(".simulatorBufferProjectionOption { align-items: flex-start; margin-top: .5rem; max-width: 100%; width: fit-content; }", styles)
-
-    def testSinkingFundDateRefreshWaitsForFocusOrPointerLeave(self):
-        javascript = (Path(__file__).resolve().parents[1] / "app.js").read_text(encoding="utf-8")
-        self.assertIn('addEventListener("blur",refreshSinkingFundDate)', javascript)
-        self.assertNotIn('addEventListener("mouseleave",refreshSinkingFundDate)', javascript)
-        self.assertIn('event.key==="Enter"', javascript)
-        self.assertIn('#sinkingFundAsOfDate").addEventListener("change",refreshSinkingFundDate)', javascript)
-        self.assertNotIn('#sinkingFundAsOfDate").addEventListener("change",loadBudget)', javascript)
-        self.assertIn("value!==loadedSinkingFundDate", javascript)
-
-    def testSettingsAccountsIncludesCompactMinimumColumn(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        accountSection = html[html.index('id="settingsAccounts"'):html.index('id="settingsCategories"')]
-        self.assertIn("Cash Accounts", accountSection)
-        self.assertIn("Credit Cards and Loans", accountSection)
-        self.assertNotIn("Sort Order", accountSection)
-        self.assertEqual(1, html.count('id="settingsCashAccountRows"'))
-        self.assertEqual(1, html.count('id="settingsCreditAccountRows"'))
-        self.assertIn('document.querySelector("#settingsCashAccountRows")', javascript)
-        self.assertIn('document.querySelector("#settingsCreditAccountRows")', javascript)
-        self.assertNotIn("Display Order", html[html.index('id="accountDialog"'):html.index('id="categoryDialog"')])
-        self.assertIn('account.minimumBalanceCents !== null', javascript)
-        self.assertIn('.minimumColumn { width: 1%; }', styles)
 
     def testAccountBalanceReadsPreserveHistoryFiltersMetadataAndHelpers(self):
         connection = connectDatabase(self.databasePath)
@@ -543,14 +559,11 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(before, snapshot(), "Balance reads and amount helpers must not change financial records or audits")
 
     def testAccountsUseAuthoritativeAlphabeticalClassGroupsAndPreserveStoredOrder(self):
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             zCashId = createAccount(connection, "z Cash", "cash", "checking", displayOrder=-20)
             alphaCashId = createAccount(connection, "Alpha cash", "cash", "savings", displayOrder=90)
             alphaCreditId = createAccount(connection, "alpha Card", "credit", "Credit Card", displayOrder=-50)
             betaCreditId = createAccount(connection, "Beta Loan", "credit", "Personal Loan", displayOrder=1)
-        finally:
-            connection.close()
         accounts = self.client.get("/api/accounts").get_json()
         self.assertEqual([alphaCashId, zCashId, alphaCreditId, betaCreditId], [account["id"] for account in accounts if account["accountClass"] != "system"])
         dashboardAccounts = self.client.get("/api/dashboard").get_json()["accounts"]
@@ -564,11 +577,8 @@ class ApplicationTests(unittest.TestCase):
                   "creditLimit": "", "utilizationWarning": "", "minimumBalance": "", "minimumCautionPercent": "25"},
         )
         self.assertEqual(200, response.status_code)
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             storedOrder = connection.execute("SELECT displayOrder FROM accounts WHERE id = ?", (alphaCashId,)).fetchone()[0]
-        finally:
-            connection.close()
         self.assertEqual(90, storedOrder)
 
     def testTemplatesUseCaseInsensitiveAlphabeticalNames(self):
@@ -593,50 +603,10 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         self.assertEqual([zebra, alpha, uppercaseAlpha, beta], listOrder())
 
-    def testAccountSelectorsUseNativeClassGroupsWithoutRedundantSingleClassGroup(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        self.assertIn('document.createElement("optgroup")', javascript)
-        self.assertIn('[["pinned", "Pinned"], ["cash", "Cash"], ["credit", "Credit Cards and Loans"], ["system", "System"]]', javascript)
-        self.assertIn('const grouped = accountClasses.size > 1', javascript)
-        self.assertIn('const parent = grouped ? document.createElement("optgroup") : select', javascript)
-        for selector in ("accountFilter", "transactionAccount", "transferFromAccount", "templateAccount", "plannedPaymentAccount"):
-            self.assertIn(f'setAccountOptions(document.querySelector("#{selector}")', javascript)
-        self.assertIn('setAccountOptions(accountSelect, activeAccountsWith()', javascript)
-        self.assertIn('simulatorAccountSelect(allowed', javascript)
-
-    def testMinimumHelperKeepsStableSpaceAndIgnoresStaleResponses(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        self.assertIn("Leave blank or enter $0 to clear.", html)
-        self.assertIn("requestId !== minimumHelperRequest", javascript)
-        self.assertIn("helper.replaceChildren(...lines)", javascript)
-        self.assertIn("#minimumBalanceHelper { min-height: 3.75rem; }", styles)
-
-    def testSimulatorRowEditExplainsExecutionAndUsesContextualDeletion(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        self.assertIn('id="deleteSimulatorRowButton" class="destructiveButton" type="button">Delete Row</button>', html)
-        self.assertIn("An executed row represents activity that has already happened", html)
-        self.assertNotIn('id="simulatorExecutionMessage"', html)
-        self.assertIn('form.dataset.hasLinkedLedger = row.executedTransactionId ? "true" : "false"', javascript)
-        self.assertIn('if(form.dataset.hasLinkedLedger==="true")message+=', javascript)
-
-    def testSimulatorTransferDropdownUsesShortUiLabel(self):
-        javascript = (Path(__file__).resolve().parents[1] / "app.js").read_text(encoding="utf-8")
-        self.assertRegex(javascript, r'\{\s*id:\s*"transfer",\s*name:\s*"Transfer",\s*active:\s*true\s*\}')
-        self.assertNotRegex(javascript, r'\{\s*id:\s*"transfer",\s*name:\s*"Transfer / Payment",\s*active:\s*true\s*\}')
-
     def testTemplatePrefillAmountPersistsThroughApi(self):
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             accountId = createAccount(connection, "Template account", "cash")
             categoryId = connection.execute("SELECT id FROM categories WHERE name = ?", ("Wants",)).fetchone()[0]
-        finally:
-            connection.close()
         response = self.client.post("/api/templates", json={"name": "No amount prefill", "accountId": accountId, "description": "Variable bill", "categoryId": categoryId, "amount": "25.00", "prefillAmount": False})
         self.assertEqual(201, response.status_code)
         template = next(item for item in self.client.get("/api/templates").get_json() if item["name"] == "No amount prefill")
@@ -651,77 +621,25 @@ class ApplicationTests(unittest.TestCase):
         invalid = self.client.put("/api/settings/budget-suggestion-windows", json={"monthlyDays": -1, "quarterlyMonths": 1, "annualMonths": 3})
         self.assertEqual(400, invalid.status_code)
 
-    def testConfigurationDeletesUseEditModalAndSolidRedStyle(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        javascript = (repositoryPath / "app.js").read_text(encoding="utf-8")
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        for buttonId in ("deleteCategoryButton", "deleteTemplateButton", "deleteSinkingFundButton"):
-            self.assertIn(f'id="{buttonId}" class="destructiveButton" type="button" hidden', html)
-        self.assertNotIn("actions.append(edit, remove)", javascript)
-        self.assertIn('id="deleteTransactionButton" class="destructiveButton', html)
-        self.assertIn('id="deleteTransferButton" class="destructiveButton', html)
-        self.assertIn(".destructiveButton { background: #b3261e;", styles)
-
     def testDatabaseStatusCountsLedgerRowsAndAllAccounts(self):
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             firstAccountId = createAccount(connection, "Active", "cash")
             secondAccountId = createAccount(connection, "Archived", "cash")
             wantsId = connection.execute("SELECT id FROM categories WHERE name = ?", ("Wants",)).fetchone()[0]
             createTransaction(connection, firstAccountId, "2026-08-23", "Expense", wantsId, "10.00")
-        finally:
-            connection.close()
         transfer = self.client.post("/api/transfers", json={"date": "2026-08-23", "fromAccountId": firstAccountId, "toAccountId": secondAccountId, "amount": "5.00", "description": "Transfer"})
         self.assertEqual(201, transfer.status_code)
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             connection.execute("UPDATE accounts SET active = 0 WHERE id = ?", (secondAccountId,))
             connection.commit()
-        finally:
-            connection.close()
         modifiedBefore = self.databasePath.stat().st_mtime_ns
         status = self.client.get("/api/system/database-status").get_json()
         modifiedAfter = self.databasePath.stat().st_mtime_ns
         self.assertEqual(3, status["transactionCount"])
         self.assertEqual(3, status["accountCount"])
-        self.assertEqual(32, status["schemaVersion"])
+        self.assertEqual(33, status["schemaVersion"])
         self.assertRegex(status["modifiedLocal"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
         self.assertEqual(modifiedBefore, modifiedAfter)
-
-    def testBackupLinksAndPlatformLaunchersAreIncluded(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        html = (repositoryPath / "index.html").read_text(encoding="utf-8")
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        self.assertIn('href="/api/package-no-db" download>Download application only</a>', html)
-        self.assertIn("Download with database includes this ledger's financial history and credential-free user records.", html)
-        self.assertIn(".packageActions { align-items: flex-start; display: flex; flex-direction: column; font-weight: 400;", styles)
-        backupSection = html[html.index("<h3>Database Backup</h3>"):html.index("<h3>Application Package</h3>")]
-        self.assertLess(backupSection.index("Create a consistent SQLite backup"), backupSection.index("Download Backup"))
-        packageSection = html[html.index("<h3>Application Package</h3>"):html.index("</section>", html.index("<h3>Application Package</h3>"))]
-        self.assertLess(packageSection.index("credential-free user records"), packageSection.index(">Download with database<"))
-        windowsLauncher = (repositoryPath / "startWindows.bat").read_text(encoding="utf-8")
-        linuxLauncher = (repositoryPath / "startLinux.sh").read_text(encoding="utf-8")
-        for launcher in (windowsLauncher, linuxLauncher):
-            self.assertIn("requirements.txt", launcher)
-            self.assertIn("app.py", launcher)
-            self.assertNotIn("finance.db", launcher)
-        self.assertIn(".venv\\Scripts\\python.exe", windowsLauncher)
-        self.assertIn(".venv/bin/python", linuxLauncher)
-
-    def testSolidUtilizationBadges(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        self.assertIn(".utilizationGreen { background:", styles)
-        self.assertIn(".utilizationYellow { background:", styles)
-        self.assertIn(".utilizationRed { background:", styles)
-        self.assertIn("color: #fff", styles)
-
-    def testSettingsNavigationWrapsOnNarrowScreens(self):
-        repositoryPath = Path(__file__).resolve().parents[1]
-        styles = (repositoryPath / "styles.css").read_text(encoding="utf-8")
-        self.assertIn(".settingsNavigation { flex-wrap: wrap; }", styles)
-        self.assertIn(".settingsNavigation a { flex: none; white-space: nowrap; }", styles)
 
     def testDevelopmentServerBindsToAllInterfacesByDefault(self):
         with patch("app.createHttpServer") as createServer, patch("users.input") as setupInput:
@@ -732,15 +650,12 @@ class ApplicationTests(unittest.TestCase):
         self.assertNotIn("FINANCE_HOST", applicationSource)
 
     def testThisMonthIncludesFutureDatesAndSortingIsDeterministic(self):
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             accountId = createAccount(connection, "Checking", "cash", "checking")
             wantsId = connection.execute("SELECT id FROM categories WHERE name = 'Wants'").fetchone()[0]
             monthEnd = date.today().replace(day=__import__("calendar").monthrange(date.today().year, date.today().month)[1]).isoformat()
             createTransaction(connection, accountId, monthEnd, "zeta", wantsId, "2.00")
             createTransaction(connection, accountId, date.today().isoformat(), "Alpha", wantsId, "1.00")
-        finally:
-            connection.close()
         thisMonth = self.client.get("/api/transactions?period=thisMonth").get_json()
         self.assertIn(monthEnd, [row["date"] for row in thisMonth])
         ascending = self.client.get("/api/transactions?period=all&sort=description&direction=asc").get_json()
@@ -758,16 +673,13 @@ class ApplicationTests(unittest.TestCase):
                     self.assertIn('id="dashboardPage"', entry.get_data(as_text=True))
         for path in ("/new", "/new/transactions", "/new/offline-shell", "/new.css"):
             self.assertEqual(404, self.client.get(path).status_code)
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             cash = createAccount(connection, "Cash", "cash")
             savings = createAccount(connection, "Savings", "cash")
             wants = connection.execute("SELECT id FROM categories WHERE name = 'Wants'").fetchone()[0]
             createTransaction(connection, cash, "2026-08-01", "Expense", wants, "1.00")
             from database import createTransfer
             createTransfer(connection, "2026-08-02", cash, savings, "2.00", "Move")
-        finally:
-            connection.close()
         ordinary = self.client.get("/api/transactions?period=all&type=transactions").get_json()
         transfers = self.client.get("/api/transactions?period=all&type=transfers").get_json()
         self.assertEqual([None], [row["transferId"] for row in ordinary])

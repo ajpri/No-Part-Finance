@@ -15,7 +15,7 @@ from tests.test_support import connectFixtureDatabase, initializeTestDatabase, s
 from users import createUser
 
 
-class SavingsGoalTests(unittest.TestCase):
+class SavingsGoalFixture:
     def setUp(self):
         initializeTestDatabase(self, "goals.db")
         self.cash = ledger.createAccount(self.connection, "Checking", "cash", openingBalance="100.00")
@@ -27,13 +27,161 @@ class SavingsGoalTests(unittest.TestCase):
     def summary(self):
         return ledger.savingsGoalsSummary(self.connection, today=date(2026, 12, 6))
 
+
+class SavingsGoalAutomationTests(SavingsGoalFixture, unittest.TestCase):
+    def testConfiguredAutomationUsesSignedBalanceChangesAndCapsAtTarget(self):
+        expense = ledger.createCategory(self.connection, "Purchases")
+        income = ledger.createCategory(self.connection, "Income", reportingRole="income")
+        goalId = ledger.saveSavingsGoal(self.connection, {
+            **self.fixed(saved="44", autoIncoming=True, coverShortfalls=True), "fixedTarget": "50"
+        })
+        with self.assertRaisesRegex(ledger.ValidationError, "already"):
+            ledger.saveSavingsGoal(self.connection, self.fixed(autoIncoming=True) | {"name": "Other goal"})
+        ledger.createTransfer(self.connection, "2026-12-06", self.otherCash, self.cash, "2")
+        self.assertEqual(4600, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        ledger.createTransaction(self.connection, self.cash, "2026-12-06", "Deposit", income, "10")
+        self.assertEqual(5000, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        purchase = ledger.createTransaction(self.connection, self.cash, "2026-12-06", "Purchase", expense, "77")
+        self.assertEqual(3500, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        ledger.updateTransaction(self.connection, purchase, self.cash, "2026-12-06", "Purchase", expense, "72")
+        self.assertEqual(4000, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        ledger.deleteTransaction(self.connection, purchase)
+        self.assertEqual(5000, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        ledger.reconcileAccountBalance(self.connection, self.cash, "45")
+        self.assertEqual(5000, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        ledger.createTransaction(self.connection, self.cash, "2026-12-06", "Refund", expense, "-3")
+        self.assertEqual(5000, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        ledger.createTransaction(self.connection, self.cash, "2026-12-06", "Large purchase", expense, "60")
+        self.assertEqual(0, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        self.assertEqual(-1200, self.summary()["accounts"][0]["balanceCents"])
+
+
+class SimulatorGoalTests(SavingsGoalFixture, unittest.TestCase):
+    def testSimulatorGoalAllocationUpgradesExistingSchema33Rows(self):
+        from unittest.mock import patch
+
+        path = self.databasePath.parent / "old-simulator.db"
+        with patch.object(ledger, "addSimulatorGoalAllocation"):
+            ledger.initializeDatabase(path)
+        with closing(connectFixtureDatabase(path)) as old:
+            ledger.createAccount(old, "Cash before upgrade", "cash")
+            planId = ledger.createSimulatorPlan(old, "Existing plan", "2026-12-11")
+            with old:
+                rowId = old.execute("""INSERT INTO simulatorRows (planId, rowType, rowOrder, label, amountCents)
+                    VALUES (?, 'spend', 1, 'Existing row', 600) RETURNING id""", (planId,)).fetchone()[0]
+        ledger.initializeDatabase(path)
+        with closing(connectFixtureDatabase(path)) as upgraded:
+            row = upgraded.execute("SELECT * FROM simulatorRows WHERE id = ?", (rowId,)).fetchone()
+            self.assertEqual((planId, "Existing row", 600, None, None), tuple(
+                row[field] for field in ("planId", "label", "amountCents", "goalId", "executedAllocationCents")
+            ))
+            self.assertEqual(33, upgraded.execute("PRAGMA user_version").fetchone()[0])
+            self.assertEqual([], upgraded.execute("PRAGMA foreign_key_check").fetchall())
+        backup, = (path.parent / "backups").glob("pre-migration-v33-to-v33-*.db")
+        with closing(sqlite3.connect(backup)) as original:
+            self.assertEqual(("ok",), original.execute("PRAGMA integrity_check").fetchone())
+            self.assertNotIn("goalId", {column[1] for column in original.execute("PRAGMA table_info(simulatorRows)")})
+
+    def testSimulatorGoalProjectionUsesLiveEarmarksAndKeepsAccountBalances(self):
+        goal = ledger.saveSavingsGoal(self.connection, self.fixed(saved="20", autoIncoming=True))
+        outside = ledger.saveSavingsGoal(self.connection, {
+            **self.fixed(saved="5"), "name": "Trips", "accountId": self.otherCash,
+        })
+        planId = ledger.createSimulatorPlan(self.connection, "Savings forecast", "2026-12-11")
+        ledger.saveSimulatorRow(self.connection, planId, None, "live", self.cash)
+        ledger.saveSimulatorRow(self.connection, planId, None, "income", toAccountId=self.cash, label="Expected check", amount="40")
+        ledger.saveSimulatorRow(self.connection, planId, None, "transfer", self.cash, self.otherCash, label="Move savings", amount="20")
+        ledger.saveSimulatorRow(self.connection, planId, None, "goalAllocation", goalId=goal, amount="110", label="Temporary note")
+        outsideRow = ledger.saveSimulatorRow(self.connection, planId, None, "goalAllocation", goalId=outside, amount="-6")
+        plan = ledger.simulatorWorkspace(self.connection, planId)["plan"]
+        self.assertEqual(13000, plan["totals"]["savingsGoalsCents"])
+        self.assertEqual(-1000, plan["totals"]["unallocatedMoneyCents"])
+        checking, savings = plan["results"]
+        self.assertEqual((12000, -1000), (checking["projectedBalanceCents"], checking["projectedUnassignedCents"]))
+        self.assertEqual((3500, 3600), (savings["projectedBalanceCents"], savings["projectedUnassignedCents"]))
+        self.assertTrue(checking["projectedGoals"][0]["outsideLimits"])
+        self.assertTrue(savings["projectedGoals"][0]["outsideLimits"])
+        self.assertEqual(-100, savings["projectedGoals"][0]["projectedSavedCents"])
+        self.assertEqual("Phone", plan["rows"][3]["label"])
+        ledger.deleteSavingsGoal(self.connection, outside, 1)
+        plan = ledger.simulatorWorkspace(self.connection, planId)["plan"]
+        row = next(row for row in plan["rows"] if row["id"] == outsideRow)
+        self.assertTrue(row["goalUnavailable"])
+        self.assertEqual(-600, row["amountCents"])
+        self.assertEqual(-1000, plan["totals"]["unallocatedMoneyCents"])
+        ledger.reconcileAccountBalance(self.connection, self.otherCash, "35")
+        ledger.saveSavingsGoal(self.connection, {
+            **self.fixed(saved="20", revision=1), "accountId": self.otherCash,
+        }, goal)
+        plan = ledger.simulatorWorkspace(self.connection, planId)["plan"]
+        self.assertEqual(12000, plan["totals"]["unallocatedMoneyCents"])
+        self.assertEqual(13000, plan["results"][1]["projectedGoals"][0]["projectedSavedCents"])
+
+    def testSimulatorGoalExecutionUsesNetChangeAndPreservesGoalOnCleanup(self):
+        goal = ledger.saveSavingsGoal(self.connection, self.fixed(saved="20"))
+        planId = ledger.createSimulatorPlan(self.connection, "Execute allocations", "2026-12-11")
+        ledger.saveSimulatorRow(self.connection, planId, None, "live", self.cash)
+        rowId = ledger.saveSimulatorRow(self.connection, planId, None, "goalAllocation", goalId=goal, amount="100")
+        rowPath = (planId, rowId)
+
+        def apply(already, amount):
+            return ledger.savingsGoalAllocation(self.connection, goal, {
+                "alreadyAllocated": already, "allocate": amount, "revision": 1,
+            }, save=True, simulatorRow=rowPath)
+
+        with self.assertRaises(ledger.ValidationError):
+            apply("20", "100")
+        self.assertFalse(apply("20", "0")["executed"])
+        self.assertEqual(0, self.connection.execute("SELECT executed FROM simulatorRows WHERE id = ?", (rowId,)).fetchone()[0])
+        with self.connection:
+            self.connection.execute("""CREATE TEMP TRIGGER failSimulatorGoalUpdate
+                BEFORE UPDATE ON simulatorRows WHEN NEW.executed = 1
+                BEGIN SELECT RAISE(ABORT, 'forced execution failure'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "forced execution failure"):
+            apply("25", "55")
+        self.assertEqual(2000, ledger.readSavingsGoal(self.connection, goal)["savedCents"])
+        with self.connection:
+            self.connection.execute("DROP TRIGGER failSimulatorGoalUpdate")
+        self.assertTrue(apply("25", "55")["executed"])
+        plan = ledger.simulatorWorkspace(self.connection, planId)["plan"]
+        row = next(row for row in plan["rows"] if row["id"] == rowId)
+        self.assertEqual((1, 6000, 10000), (row["executed"], row["effectiveAmountCents"], row["amountCents"]))
+        self.assertIsNone(row["executedTransactionId"])
+        self.assertEqual(2000, plan["totals"]["unallocatedMoneyCents"])
+        self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+        ledger.deleteExecutedSimulatorRows(self.connection, planId, 1)
+        self.assertEqual(8000, ledger.readSavingsGoal(self.connection, goal)["savedCents"])
+        self.assertEqual(2000, ledger.simulatorWorkspace(self.connection, planId)["plan"]["totals"]["unallocatedMoneyCents"])
+
+
+class SavingsGoalTests(SavingsGoalFixture, unittest.TestCase):
+    def testTransferShortcutIsAtomicAndLeavesNoAssociation(self):
+        fromGoal = ledger.saveSavingsGoal(self.connection, {
+            **self.fixed(saved="80", coverShortfalls=True), "name": "Source"
+        })
+        toGoal = ledger.saveSavingsGoal(self.connection, {
+            **self.fixed(saved="10"), "accountId": self.otherCash, "name": "Destination"
+        })
+        source = {"goalId": fromGoal, "goalRevision": 1}
+        destination = {"goalId": toGoal, "goalRevision": 1}
+        with self.assertRaisesRegex(ledger.ValidationError, "does not have that much saved"):
+            ledger.createTransfer(self.connection, "2026-12-06", self.cash, self.otherCash, "90",
+                fromGoalChoice=source, toGoalChoice=destination)
+        self.assertEqual(0, self.connection.execute("SELECT count(*) FROM transactions").fetchone()[0])
+        transferId = ledger.createTransfer(self.connection, "2026-12-06", self.cash, self.otherCash, "60",
+            fromGoalChoice=source, toGoalChoice=destination)
+        self.assertEqual([2000, 7000], [ledger.readSavingsGoal(self.connection, goal)["savedCents"] for goal in (fromGoal, toGoal)])
+        transactionId = self.connection.execute("SELECT id FROM transactions WHERE transferId = ?", (transferId,)).fetchone()[0]
+        ledger.deleteTransaction(self.connection, transactionId)
+        self.assertEqual([2000, 7000], [ledger.readSavingsGoal(self.connection, goal)["savedCents"] for goal in (fromGoal, toGoal)])
+
     def testSharedCashShortfallRemovalMoveAndDelete(self):
         first = ledger.saveSavingsGoal(self.connection, self.fixed(saved="80"))
-        second = ledger.saveSavingsGoal(self.connection, self.fixed(saved="20"))
+        second = ledger.saveSavingsGoal(self.connection, self.fixed(saved="20") | {"name": "Laptop"})
         with self.assertRaisesRegex(ledger.ValidationError, "unassigned"):
-            ledger.saveSavingsGoal(self.connection, self.fixed(saved="0.01"))
+            ledger.saveSavingsGoal(self.connection, self.fixed(saved="0.01") | {"name": "Tablet"})
         with self.assertRaisesRegex(ledger.ValidationError, "unassigned"):
-            ledger.saveSavingsGoal(self.connection, {**self.fixed(saved="20"), "accountId": self.otherCash, "revision": 1}, second)
+            ledger.saveSavingsGoal(self.connection, {**self.fixed(saved="20"), "name": "Laptop", "accountId": self.otherCash, "revision": 1}, second)
         with self.assertRaisesRegex(ledger.ValidationError, "savings goals first"):
             ledger.updateAccount(self.connection, self.cash, "Checking", "cash", active=False)
         with self.assertRaises(sqlite3.IntegrityError):
@@ -45,7 +193,7 @@ class SavingsGoalTests(unittest.TestCase):
         self.assertEqual(-10000, self.summary()["accounts"][0]["unassignedCents"])
         ledger.savingsGoalAllocation(self.connection, first, {"alreadyAllocated": "80", "allocate": "-5", "revision": 1}, save=True)
         self.assertEqual(-9500, self.summary()["accounts"][0]["unassignedCents"])
-        ledger.saveSavingsGoal(self.connection, {**self.fixed(saved="15"), "accountId": self.otherCash, "revision": 1}, second)
+        ledger.saveSavingsGoal(self.connection, {**self.fixed(saved="15"), "name": "Laptop", "accountId": self.otherCash, "revision": 1}, second)
         self.assertEqual(2, self.summary()["count"])
         ledger.deleteSavingsGoal(self.connection, first, 2)
         ledger.updateAccount(self.connection, self.cash, "Checking", "cash", active=False)
@@ -53,7 +201,7 @@ class SavingsGoalTests(unittest.TestCase):
         ledger.deleteSavingsGoal(self.connection, second, 2)
         self.assertEqual([], self.summary()["accounts"])
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
-        events = self.connection.execute("SELECT action, beforeValues, afterValues FROM auditEvents WHERE recordType = 'savingsGoals' ORDER BY id").fetchall()
+        events = self.connection.execute("SELECT action, beforeValues, afterValues FROM auditEvents WHERE recordType = 'savingsGoals' ORDER BY rowid").fetchall()
         self.assertEqual(["insert", "insert", "update", "update", "delete", "delete"], [event["action"] for event in events])
         self.assertEqual("Checking", json.loads(events[0]["afterValues"])["accountName"])
         self.assertEqual(7500, json.loads(events[4]["beforeValues"])["savedCents"])
@@ -100,16 +248,16 @@ class SavingsGoalTests(unittest.TestCase):
 
     def testAtomicAuditFailureAndCompetingAllocations(self):
         start = Barrier(2)
-        def claim():
+        def claim(name):
             with closing(connectFixtureDatabase(self.databasePath)) as connection:
                 start.wait()
                 try:
-                    ledger.saveSavingsGoal(connection, self.fixed(saved="80"))
+                    ledger.saveSavingsGoal(connection, self.fixed(saved="80") | {"name": name})
                 except ledger.ValidationError as error:
                     return str(error)
                 return "saved"
         with ThreadPoolExecutor(2) as workers:
-            results = list(workers.map(lambda _: claim(), range(2)))
+            results = list(workers.map(claim, ("Phone", "Laptop")))
         self.assertCountEqual(["saved", "The account does not have enough unassigned money."], results)
         goal = self.summary()["goals"][0]
         with self.connection:
@@ -128,11 +276,11 @@ class SavingsGoalTests(unittest.TestCase):
             self.connection.execute("DROP TABLE savingsGoals")
             self.connection.execute("PRAGMA user_version = 33")
         self.connection.close()
-        ledger.initializeDatabase(self.databasePath, allowUnpublishedVersion33=True)
+        ledger.initializeDatabase(self.databasePath)
         self.connection = connectFixtureDatabase(self.databasePath)
-        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(33, self.connection.execute("PRAGMA user_version").fetchone()[0])
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
-        backups = list((self.databasePath.parent / "backups").glob("pre-migration-v33-to-v32-*.db"))
+        backups = list((self.databasePath.parent / "backups").glob("pre-migration-v33-to-v33-*.db"))
         self.assertEqual(1, len(backups))
         with closing(sqlite3.connect(backups[0])) as backup:
             self.assertIsNone(backup.execute("SELECT 1 FROM sqlite_master WHERE name = 'savingsGoals'").fetchone())
@@ -198,12 +346,43 @@ class SavingsGoalTests(unittest.TestCase):
         edited = member.put(f"/api/savings-goals/{firstGoal}/allocation", headers=firstHeaders,
                             json={"alreadyAllocated": "10", "allocate": "5", "revision": 1})
         self.assertEqual(200, edited.status_code, edited.get_json())
-        events = self.connection.execute("SELECT actorId, actorLabel FROM auditEvents WHERE recordType = 'savingsGoals' AND ledgerId = ? ORDER BY id DESC", (firstLedger,))
+        events = self.connection.execute("SELECT actorId, actorLabel FROM auditEvents WHERE recordType = 'savingsGoals' AND ledgerId = ? ORDER BY rowid DESC", (firstLedger,))
         self.assertEqual((str(otherOwner), "Other"), tuple(events.fetchone()))
 
+    def testGoalSaveRequiresAUniqueNamePerAccount(self):
+        createUser(self.connection, "owner", "Owner", "owner password", firstName="Owner")
+        owner = createApp(self.databasePath).test_client()
+        self.assertEqual(302, signIn(owner).status_code)
+        endpoint = "/api/savings-goals"
+        emergency = self.fixed() | {"name": "Emergency Fund"}
+        checking = owner.post(endpoint, json=emergency)
+        self.assertEqual(201, checking.status_code, checking.get_json())
+        checkingId = checking.get_json()["id"]
+        savings = owner.post(endpoint, json=emergency | {"accountId": self.otherCash})
+        self.assertEqual(201, savings.status_code, savings.get_json())
+        travel = owner.post(endpoint, json=emergency | {"name": "Travel"})
+        self.assertEqual(201, travel.status_code, travel.get_json())
+        travelId = travel.get_json()["id"]
+
+        checkingUrl = f"{endpoint}/{checkingId}"
+        edit = owner.put(checkingUrl, json=emergency | {"revision": 1})
+        self.assertEqual(200, edit.status_code, edit.get_json())
+        for response in (
+            owner.post(endpoint, json=emergency | {"name": "  emergency fund  "}),
+            owner.put(f"{endpoint}/{travelId}", json=emergency | {"revision": 1}),
+            owner.put(checkingUrl, json=emergency | {"accountId": self.otherCash, "revision": 2}),
+        ):
+            self.assertEqual(400, response.status_code, response.get_json())
+            self.assertEqual("name", response.get_json()["field"])
+        self.assertEqual(self.cash, ledger.readSavingsGoal(self.connection, checkingId)["accountId"])
+        self.assertEqual("Travel", ledger.readSavingsGoal(self.connection, travelId)["name"])
+        self.assertEqual(3, self.summary()["count"])
+
+
+class SavingsGoalFillTests(SavingsGoalFixture, unittest.TestCase):
     def testUnassignedGoalFillUsesDraftTargetAndSelectedAccount(self):
         goalId = ledger.saveSavingsGoal(self.connection, self.fixed(saved="40"))
-        otherGoal = ledger.saveSavingsGoal(self.connection, self.fixed(saved="20"))
+        otherGoal = ledger.saveSavingsGoal(self.connection, self.fixed(saved="20") | {"name": "Laptop"})
         before = list(self.connection.iterdump())
         cases = (
             (self.fixed(saved="5"), 4000),
@@ -225,7 +404,7 @@ class SavingsGoalTests(unittest.TestCase):
         self.assertEqual(before, list(self.connection.iterdump()))
         ledger.savingsGoalAllocation(self.connection, otherGoal, {"alreadyAllocated": "20", "allocate": "30", "revision": 1}, save=True)
         with self.assertRaisesRegex(ledger.ValidationError, "unassigned"):
-            ledger.saveSavingsGoal(self.connection, self.fixed(saved="40"))
+            ledger.saveSavingsGoal(self.connection, self.fixed(saved="40") | {"name": "Tablet"})
 
     def testUnassignedAllocationFillKeepsAlreadyAllocatedDraftAndRespectsTarget(self):
         goalId = ledger.saveSavingsGoal(self.connection, self.fixed(saved="40") | {"fixedTarget": "55"})
@@ -247,6 +426,8 @@ class SavingsGoalTests(unittest.TestCase):
         self.assertNotIn("unassignedHelper", result)
         self.assertNotIn("validationMessage", result)
 
+
+class SavingsGoalBudgetTests(SavingsGoalFixture, unittest.TestCase):
     def testSelectedBudgetItemsFollowMonthlyAmountsAndCannotRebindDeletedRows(self):
         expense = ledger.createCategory(self.connection, "Bills")
         income = ledger.createCategory(self.connection, "Reimbursements", reportingRole="income")
@@ -289,16 +470,20 @@ class SavingsGoalTests(unittest.TestCase):
         ledger.updateFlexibleCategoryBudget(self.connection, flexibleId, expense, "18.34")
         self.assertEqual(26000, self.summary()["goals"][0]["targetCents"])
         ledger.deleteSinkingFundPlan(self.connection, sinkingId)
-        self.assertEqual(sinkingId, ledger.createSinkingFundPlan(self.connection, policy, "yearly", "2026-12-06"))
+        replacementId = ledger.createSinkingFundPlan(self.connection, policy, "yearly", "2026-12-06")
+        self.assertNotEqual(sinkingId, replacementId)
         goal = self.summary()["goals"][0]
         self.assertIsNone(goal["targetCents"])
         self.assertEqual([{"key": f"removed:plan:{sinkingId}", "name": "Insurance"}], goal["missingBudgetItems"])
         self.assertEqual((3500, 3), (goal["savedCents"], goal["revision"]))
-        event = self.connection.execute("SELECT afterValues FROM auditEvents WHERE recordType = 'savingsGoals' ORDER BY id DESC").fetchone()
+        event = self.connection.execute("SELECT afterValues FROM auditEvents WHERE recordType = 'savingsGoals' ORDER BY rowid DESC").fetchone()
         self.assertIn(f"removed:plan:{sinkingId}", json.loads(event[0])["selectedBudgetItems"])
         with self.assertRaisesRegex(ledger.SubmissionConflict, "Reload"):
             ledger.saveSavingsGoal(self.connection, self.fixed(saved="35") | {"revision": 3}, goalId)
-        ledger.saveSavingsGoal(self.connection, request | {"saved": "35", "revision": 3}, goalId)
+        with self.assertRaisesRegex(ledger.ValidationError, "selected Budget item is unavailable"):
+            ledger.saveSavingsGoal(self.connection, request | {"saved": "35", "revision": 3}, goalId)
+        replacementKeys = [f"plan:{replacementId}" if key == f"plan:{sinkingId}" else key for key in keys]
+        ledger.saveSavingsGoal(self.connection, request | {"selectedBudgetKeys": replacementKeys, "saved": "35", "revision": 3}, goalId)
         self.assertEqual(23000, self.summary()["goals"][0]["targetCents"])
 
     def testSelectedBudgetItemsRejectInvalidOrNonpositiveSelections(self):
@@ -331,15 +516,15 @@ class SavingsGoalTests(unittest.TestCase):
             self.connection.execute("PRAGMA user_version = 33")
         originalEventCount = self.connection.execute("SELECT COUNT(*) FROM auditEvents").fetchone()[0]
         self.connection.close()
-        ledger.initializeDatabase(self.databasePath, allowUnpublishedVersion33=True)
+        ledger.initializeDatabase(self.databasePath)
         self.connection = connectFixtureDatabase(self.databasePath)
-        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(33, self.connection.execute("PRAGMA user_version").fetchone()[0])
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
         goals = self.summary()["goals"]
         self.assertEqual([(first, 10000, 3000, "all"), (second, 4000, 1500, "all")],
                          [(goal["id"], goal["targetCents"], goal["savedCents"], goal["budgetScope"]) for goal in goals])
         self.assertEqual(originalEventCount, self.connection.execute("SELECT COUNT(*) FROM auditEvents").fetchone()[0])
-        backupPath, = (self.databasePath.parent / "backups").glob("pre-migration-v33-to-v32-*.db")
+        backupPath, = (self.databasePath.parent / "backups").glob("pre-migration-v33-to-v33-*.db")
         with closing(sqlite3.connect(backupPath)) as backup:
             self.assertNotIn("selectedBudgetItems", [row[1] for row in backup.execute("PRAGMA table_info(savingsGoals)")])
             self.assertEqual([("ok",)], backup.execute("PRAGMA integrity_check").fetchall())

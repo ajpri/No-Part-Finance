@@ -5,13 +5,14 @@ import shutil
 import sqlite3
 import tempfile
 import zipfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
 from platformConfiguration import configurationSample
 
 
-applicationVersion = "26.12"
+applicationVersion = "26.12.15"
 archiveRootName = "No-Part-Finance"
 includedFiles = (
     "app.py",
@@ -30,8 +31,8 @@ includedFiles = (
     "pwa.webmanifest",
     "assets/README.md",
     "database.py",
+    "browserIds.py",
     "index.html",
-    "reportPrint.html",
     "print.css",
     "styles.css",
     "requirements.txt",
@@ -111,23 +112,14 @@ def createVerifiedDatabaseCopy(sourceDatabasePath, destinationDatabasePath):
         raise PackagingError(f"Source database is absent: {sourceDatabasePath}")
     try:
         sourceUri = sourceDatabasePath.as_uri() + "?mode=ro"
-        sourceConnection = sqlite3.connect(sourceUri, uri=True)
-        try:
+        with closing(sqlite3.connect(sourceUri, uri=True)) as sourceConnection:
             verifyDatabase(sourceConnection)
-            destinationConnection = sqlite3.connect(destinationDatabasePath)
-            try:
+            with closing(sqlite3.connect(destinationDatabasePath)) as destinationConnection:
                 sourceConnection.backup(destinationConnection)
                 from database import clearBrowserSessionsFromBackup
                 clearBrowserSessionsFromBackup(destinationConnection)
-            finally:
-                destinationConnection.close()
-        finally:
-            sourceConnection.close()
-        verifiedConnection = sqlite3.connect(destinationDatabasePath)
-        try:
+        with closing(sqlite3.connect(destinationDatabasePath)) as verifiedConnection:
             verifyDatabase(verifiedConnection, checkForeignKeys=True)
-        finally:
-            verifiedConnection.close()
     except PackagingError:
         raise
     except (OSError, sqlite3.Error) as error:

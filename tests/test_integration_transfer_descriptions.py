@@ -2,9 +2,7 @@ import tests
 from tests.test_support import PendingFixture
 import json
 import sqlite3
-import os
-import shutil
-import subprocess
+from tests.test_support import runNode
 from pathlib import Path
 import unittest
 
@@ -94,9 +92,6 @@ class IntegrationTransferDescriptionTests(PendingFixture, unittest.TestCase):
         self.assertEqual("string", schema["properties"]["defaultTransferDescription"]["type"])
 
     def testFrontendSimulatorAndPendingCopyCatalogueDefaultsWithoutChangingSavedDrafts(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
         ledger.createAccount(self.connection, "Savings", "cash")
         ledger.createAccount(self.connection, "Loan", "credit", "Personal Loan")
         ledger.createAccount(self.connection, "Other <script>", "credit", "Other")
@@ -162,8 +157,7 @@ row.saving=false;context.pendingDecisionBusy=false;context.cancelPendingRowChang
 assert(previews>0);
 """
         javascriptPath = Path(__file__).resolve().parents[1] / "app.js"
-        result = subprocess.run([nodePath, "-e", harness, str(javascriptPath)], input=json.dumps(catalogue), capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNode(harness, str(javascriptPath), stdin=json.dumps(catalogue))
 
     def testUpdatesUseChangedDestinationAndOwnerManualAndOrdinaryStayEditable(self):
         self.setEnabled()
@@ -239,9 +233,6 @@ assert(previews>0);
         self.assertEqual("Owner wording", self.integrationPendingRow(proposal["id"])["description"])
 
     def testFrontendSettingsSaveAndPendingDefaultDescriptionButton(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Node.js is unavailable; frontend behavior check requires a JavaScript runtime")
         harness = r"""
 const fs = require("fs");
 const vm = require("vm");
@@ -267,7 +258,6 @@ await handler({currentTarget: form, preventDefault: () => prevented++});
 assert.equal(errorElement.textContent, "Save failed");
 assert.deepEqual(JSON.parse(request.options.body), {useDefaultDescription: false});
 assert.equal(prevented, 2);
-assert(source.includes('defaultDescription.addEventListener("click", () => usePendingTransferDescription(row))'));
 const pendingBegin = source.indexOf("function pendingTransferDefaultDescription(row)");
 const pendingEnd = source.indexOf("function cancelPendingRowChanges", pendingBegin);
 let actions = 0, previews = 0;
@@ -277,12 +267,21 @@ vm.runInContext(source.slice(pendingBegin, pendingEnd), pendingContext);
 const description = {value: "Incorrect"};
 const row = {dataset: {kind: "transfer"}, saving: false, querySelector: selector => selector.includes("toAccountId") ? {value: "1"} : description};
 pendingContext.row = row;
-assert.equal(vm.runInContext("usePendingTransferDescription(row)", pendingContext), true);
+const buttons = [];
+pendingContext.document = {createElement: () => ({
+  dataset:{}, append(){}, setAttribute(){}, addEventListener(event, callback){this[event]=callback;}
+})};
+row.insertCell = () => ({append(...items){buttons.push(...items);}});
+vm.runInContext(source.slice(source.indexOf("function actionButton("), source.indexOf("function simulatorTransferAmount(")) +
+    source.slice(source.indexOf("function appendPendingActions("), source.indexOf("async function loadPendingReview(")), pendingContext);
+pendingContext.appendPendingActions(row, {kind:"transfer", id:1});
+const button = buttons.find(item => item.dataset?.pendingDefaultDescription);
+assert.equal(button.textContent, "Use default description");
+assert.equal(button.click(), true);
 assert.equal(description.value, "Visa Card Payment");
 assert.equal(actions, 1); assert.equal(previews, 1);
 console.log("Settings save success/failure and Pending default-description button checks passed.");
 })();
 """
         javascriptPath = Path(__file__).resolve().parents[1] / "app.js"
-        completed = subprocess.run([nodePath, "-e", harness, str(javascriptPath)], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+        runNode(harness, str(javascriptPath))

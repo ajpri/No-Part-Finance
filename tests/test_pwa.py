@@ -9,8 +9,7 @@ from pathlib import Path
 from app import createApp
 import database as ledger
 from tests.test_support import ownerClient
-import os
-import subprocess
+from tests.test_support import runNode
 from unittest.mock import patch
 from tests.test_support import connectFixtureDatabase as connectDatabase
 from tests.test_support import PwaFixture
@@ -259,9 +258,6 @@ class PwaPolicyTests(PwaFixture, unittest.TestCase):
                 self.assertIn('/pwa.webmanifest', signedOut.get("/sign-in").get_data(as_text=True))
 
     def testDisabledWorkerClearsOnlyOwnedCachesAndDoesNotIntercept(self):
-        node = os.environ.get("NODE_BINARY")
-        if not node:
-            self.skipTest("Set NODE_BINARY for disabled worker checks")
         source = Path("service-worker.js").read_text().replace("__PUSH_NOTIFICATIONS_ENABLED__", "false").replace("__PWA_OFFLINE_ENABLED__", "false")
         harness = r'''
 const assert=require("node:assert/strict");
@@ -279,8 +275,7 @@ async function check(){
 }
 check().catch(error=>{console.error(error);process.exit(1);});
 '''
-        result = subprocess.run([node, "-e", harness + source + check], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
+        runNode(harness + source + check)
 
 
 if __name__ == "__main__":

@@ -70,20 +70,20 @@
         "name": "accountId",
         "in": "query",
         "required": false,
-        "description": "Positive integer Account ID. Matches either side of a valid transfer. Archived IDs are valid.",
+        "description": "Account UUID. Supply an existing account to filter by either side of a transfer.",
         "schema": {
-          "type": "integer",
-          "minimum": 1
+          "type": "string",
+          "format": "uuid"
         }
       },
       "TransactionHistoryCategoryId": {
         "name": "categoryId",
         "in": "query",
         "required": false,
-        "description": "Positive integer Category ID. Excludes transfers. Archived IDs are valid.",
+        "description": "Category UUID. Excludes transfers. Archived IDs are valid.",
         "schema": {
-          "type": "integer",
-          "minimum": 1
+          "type": "string",
+          "format": "uuid"
         }
       },
       "TransactionHistoryDescription": {
@@ -209,7 +209,8 @@
         "in": "query",
         "required": false,
         "schema": {
-          "type": "string"
+          "type": "string",
+          "format": "uuid"
         },
         "description": "Stable ID, falling back to oldest plan if absent/invalid/unavailable."
       },
@@ -224,16 +225,6 @@
       }
     },
     "responses": {
-      "PrintableHtml": {
-        "description": "Self-contained HTML report with Content-Type text/html; charset=utf-8.",
-        "content": {
-          "text/html": {
-            "schema": {
-              "type": "string"
-            }
-          }
-        }
-      },
       "InvalidReportRequest": {
         "description": "Malformed fields, unsupported filters or validation failure",
         "content": {
@@ -341,12 +332,14 @@
           "completed",
           "pastDue",
           "contributions",
-          "paceCents"
+          "paceCents",
+          "autoIncoming",
+          "coverShortfalls"
         ],
         "properties": {
           "id": {
-            "type": "integer",
-            "minimum": 1
+            "type": "string",
+            "format": "uuid"
           },
           "revision": {
             "type": "integer",
@@ -356,8 +349,8 @@
             "type": "string"
           },
           "accountId": {
-            "type": "integer",
-            "minimum": 1
+            "type": "string",
+            "format": "uuid"
           },
           "accountName": {
             "type": "string"
@@ -492,6 +485,12 @@
               }
             },
             "description": "Present when selected Budget items are unavailable."
+          },
+          "autoIncoming": {
+            "type": "boolean"
+          },
+          "coverShortfalls": {
+            "type": "boolean"
           }
         }
       },
@@ -505,12 +504,13 @@
           "savedCents",
           "unassignedCents",
           "overAllocated",
-          "shortfallCents"
+          "shortfallCents",
+          "targetCents"
         ],
         "properties": {
           "accountId": {
-            "type": "integer",
-            "minimum": 1
+            "type": "string",
+            "format": "uuid"
           },
           "accountName": {
             "type": "string"
@@ -535,6 +535,13 @@
           "shortfallCents": {
             "type": "integer",
             "minimum": 0
+          },
+          "targetCents": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Sum of live targets. Null if any linked goal target is unavailable."
           }
         }
       },
@@ -589,12 +596,12 @@
         "type": "object",
         "properties": {
           "id": {
-            "type": "integer",
-            "minimum": 1
+            "type": "string",
+            "format": "uuid"
           },
           "accountId": {
-            "type": "integer",
-            "minimum": 1
+            "type": "string",
+            "format": "uuid"
           },
           "date": {
             "type": "string",
@@ -606,9 +613,10 @@
           },
           "categoryId": {
             "type": [
-              "integer",
+              "string",
               "null"
-            ]
+            ],
+            "format": "uuid"
           },
           "transferId": {
             "type": [
@@ -675,14 +683,14 @@
           "displayAmountCents",
           "combinedTransfer"
         ],
-        "description": "Ordinary amountCents is signed ledger cents. Income entered/display = ledger; Expense entered/display = -ledger. Combined valid transfer amount/display are unsigned; id is its largest ledger-row ID and transferId identifies the pair. Invalid linked and uncategorized rows preserve raw signed ledger/display cents."
+        "description": "Ordinary amountCents is signed ledger cents. Income entered/display = ledger; Expense entered/display = -ledger. Combined valid transfer amount/display are unsigned; id is the UUID of its most recently inserted ledger row and transferId identifies the pair. Invalid linked and uncategorized rows preserve raw signed ledger/display cents."
       },
       "SubmissionStatus": {
         "type": "object",
         "properties": {
           "id": {
-            "type": "integer",
-            "minimum": 1
+            "type": "string",
+            "format": "uuid"
           },
           "submissionId": {
             "type": "string"
@@ -697,16 +705,18 @@
           },
           "transactionId": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "description": "Approved ordinary ledger-row ID, otherwise null; may become null after ledger deletion. Transfer approvals always return null here."
+            "description": "Approved ordinary ledger-row UUID, otherwise null; may become null after ledger deletion. Transfer approvals always return null here.",
+            "format": "uuid"
           },
           "kind": {
             "type": "string",
             "enum": [
               "transaction",
-              "transfer"
+              "transfer",
+              "goal"
             ]
           },
           "transferId": {
@@ -751,8 +761,8 @@
                     "type": "object",
                     "properties": {
                       "id": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "name": {
                         "type": "string"
@@ -888,17 +898,18 @@
                     "type": "object",
                     "properties": {
                       "id": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "name": {
                         "type": "string"
                       },
                       "parentCategoryId": {
                         "type": [
-                          "integer",
+                          "string",
                           "null"
-                        ]
+                        ],
+                        "format": "uuid"
                       },
                       "active": {
                         "type": "integer",
@@ -986,17 +997,18 @@
                     "type": "object",
                     "properties": {
                       "id": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "name": {
                         "type": "string"
                       },
                       "accountId": {
                         "type": [
-                          "integer",
+                          "string",
                           "null"
-                        ]
+                        ],
+                        "format": "uuid"
                       },
                       "description": {
                         "type": [
@@ -1006,9 +1018,10 @@
                       },
                       "categoryId": {
                         "type": [
-                          "integer",
+                          "string",
                           "null"
-                        ]
+                        ],
+                        "format": "uuid"
                       },
                       "enteredAmountCents": {
                         "type": [
@@ -1177,228 +1190,6 @@
         }
       }
     },
-    "/api/integration/read/dashboard.html": {
-      "get": {
-        "operationId": "printDashboardHtml",
-        "summary": "Print Dashboard as HTML",
-        "description": "Balances, balance alerts, pinned and recent transactions, totals for the selected inclusive period, and the requested breakdown.",
-        "parameters": [
-          {
-            "name": "period",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "thisMonth"
-            },
-            "description": "thisMonth, lastMonth, thisQuarter, lastQuarter, yearToDate, lastYear, fiscalYearToDate, lastFiscalYear, last30Days, month:YYYY-MM, or custom. Custom uses inclusive ISO startDate and endDate."
-          },
-          {
-            "$ref": "#/components/parameters/ReportStartDate"
-          },
-          {
-            "$ref": "#/components/parameters/ReportEndDate"
-          },
-          {
-            "name": "breakdown",
-            "in": "query",
-            "schema": {
-              "type": "string",
-              "default": "expenseCategory",
-              "enum": [
-                "expenseCategory",
-                "expenseCategoryAccount",
-                "expenseAccount",
-                "expenseAccountCategory",
-                "incomeAccount",
-                "netChangeAccount",
-                "balanceChangeAccount"
-              ]
-            },
-            "description": "The single Dashboard breakdown shown in the report."
-          },
-          {
-            "name": "hideZeros",
-            "in": "query",
-            "schema": {
-              "type": "boolean",
-              "default": true
-            },
-            "description": "Use false to include zero balances and breakdown rows. Active minimum balance alerts remain visible."
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/PrintableHtml"
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidReportRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
-          },
-          "503": {
-            "$ref": "#/components/responses/IntegrationUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/ReportServerError"
-          }
-        }
-      }
-    },
-    "/api/integration/read/transactions.html": {
-      "get": {
-        "operationId": "printTransactionsHtml",
-        "summary": "Print Transactions as HTML",
-        "description": "The same history filters and ordering as CSV. With neither limit nor offset, prints all matches. Totals always cover all matching transactions.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/TransactionHistoryPeriod"
-          },
-          {
-            "$ref": "#/components/parameters/ReportStartDate"
-          },
-          {
-            "$ref": "#/components/parameters/ReportEndDate"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryType"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryAccountId"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryCategoryId"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryDescription"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistorySort"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryDirection"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryAmountMode"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryAmount"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryAmountMin"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryAmountMax"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryLimit"
-          },
-          {
-            "$ref": "#/components/parameters/TransactionHistoryOffset"
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/PrintableHtml"
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidReportRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
-          },
-          "503": {
-            "$ref": "#/components/responses/IntegrationUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/ReportServerError"
-          }
-        }
-      }
-    },
-    "/api/integration/read/budget.html": {
-      "get": {
-        "operationId": "printBudgetHtml",
-        "summary": "Print Budget as HTML",
-        "description": "This Month, Coming Up, Monthly Recurring Expenses, Flexible Category Budgets, Sinking Funds, Planned Debt Payments, and Expected Monthly Income.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/BudgetAsOfDate"
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/PrintableHtml"
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidReportRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
-          },
-          "503": {
-            "$ref": "#/components/responses/IntegrationUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/ReportServerError"
-          }
-        }
-      }
-    },
-    "/api/integration/read/simulator.html": {
-      "get": {
-        "operationId": "printSimulatorHtml",
-        "summary": "Print Simulator as HTML",
-        "description": "The selected saved plan, its worksheet, summary totals, and projected account balances. This read does not repair ledger links or save drafts.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/SimulatorPlan"
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/PrintableHtml"
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidReportRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
-          },
-          "503": {
-            "$ref": "#/components/responses/IntegrationUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/ReportServerError"
-          }
-        }
-      }
-    },
-    "/api/integration/read/settings.html": {
-      "get": {
-        "operationId": "printSettingsHtml",
-        "summary": "Print Settings as HTML",
-        "description": "A ledger preference summary for budget, reimbursement, and integration transfer defaults.",
-        "responses": {
-          "200": {
-            "$ref": "#/components/responses/PrintableHtml"
-          },
-          "400": {
-            "$ref": "#/components/responses/InvalidReportRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/IntegrationAuthenticationRequired"
-          },
-          "503": {
-            "$ref": "#/components/responses/IntegrationUnavailable"
-          },
-          "500": {
-            "$ref": "#/components/responses/ReportServerError"
-          }
-        }
-      }
-    },
     "/api/integration/read/transactions.csv": {
       "get": {
         "operationId": "downloadTransactionsCsv",
@@ -1508,20 +1299,20 @@
             "name": "accountId",
             "in": "query",
             "required": false,
-            "description": "Optional positive integer Account ID; archived IDs are valid. Blank, zero, negative and malformed values return 400. A valid positive ID with no matches returns an empty successful history envelope. Matches either side of a valid combined transfer.",
+            "description": "Account UUID. Supply an existing account to filter by either side of a transfer.",
             "schema": {
-              "type": "integer",
-              "minimum": 1
+              "type": "string",
+              "format": "uuid"
             }
           },
           {
             "name": "categoryId",
             "in": "query",
             "required": false,
-            "description": "Optional positive integer Category ID; archived IDs are valid. Blank, zero, negative and malformed values return 400. A valid positive ID with no matches returns an empty successful history envelope. Excludes transfers.",
+            "description": "Optional Category UUID. Archived IDs are valid. Blank and malformed values return 400. A valid UUID with no matches returns an empty successful history envelope. Excludes transfers.",
             "schema": {
-              "type": "integer",
-              "minimum": 1
+              "type": "string",
+              "format": "uuid"
             }
           },
           {
@@ -1709,8 +1500,8 @@
                         "type": "object",
                         "properties": {
                           "id": {
-                            "type": "integer",
-                            "minimum": 1
+                            "type": "string",
+                            "format": "uuid"
                           },
                           "name": {
                             "type": "string"
@@ -2161,8 +1952,8 @@
                         "type": "object",
                         "properties": {
                           "id": {
-                            "type": "integer",
-                            "minimum": 1
+                            "type": "string",
+                            "format": "uuid"
                           },
                           "name": {
                             "type": "string"
@@ -2181,8 +1972,8 @@
                           "type": "object",
                           "properties": {
                             "id": {
-                              "type": "integer",
-                              "minimum": 1
+                              "type": "string",
+                              "format": "uuid"
                             },
                             "name": {
                               "type": "string"
@@ -2198,8 +1989,8 @@
                                 "type": "object",
                                 "properties": {
                                   "id": {
-                                    "type": "integer",
-                                    "minimum": 1
+                                    "type": "string",
+                                    "format": "uuid"
                                   },
                                   "rowType": {
                                     "type": "string"
@@ -2222,11 +2013,29 @@
                                       1
                                     ]
                                   },
+                                  "goalId": {
+                                    "type": ["string", "null"],
+                                    "format": "uuid",
+                                    "description": "Savings goal for an allocation row, or null when unavailable."
+                                  },
+                                  "executedAllocationCents": {
+                                    "type": ["integer", "null"],
+                                    "description": "Actual signed change in saved cash for an executed goal allocation."
+                                  },
+                                  "selectedTemplateId": {
+                                    "type": [
+                                      "string",
+                                      "null"
+                                    ],
+                                    "format": "uuid",
+                                    "description": "Template retained on the worksheet row. Copied planner values remain independent of later template changes."
+                                  },
                                   "executedTransactionId": {
                                     "type": [
-                                      "integer",
+                                      "string",
                                       "null"
-                                    ]
+                                    ],
+                                    "format": "uuid"
                                   }
                                 }
                               }
@@ -2237,8 +2046,8 @@
                                 "type": "object",
                                 "properties": {
                                   "id": {
-                                    "type": "integer",
-                                    "minimum": 1
+                                    "type": "string",
+                                    "format": "uuid"
                                   },
                                   "accountClass": {
                                     "type": "string"
@@ -2258,6 +2067,23 @@
                                     "format": "int64",
                                     "description": "Authoritative integer cents; never floating-point dollars."
                                   },
+                                  "projectedUnassignedCents": {
+                                    "type": "integer",
+                                    "description": "Projected account balance minus projected goal earmarks, when the account has goals."
+                                  },
+                                  "projectedGoals": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "id": {"type": "string", "format": "uuid"},
+                                        "name": {"type": "string"},
+                                        "projectedSavedCents": {"type": "integer"},
+                                        "targetCents": {"type": ["integer", "null"]},
+                                        "outsideLimits": {"type": "boolean"}
+                                      }
+                                    }
+                                  },
                                   "bufferCents": {
                                     "type": "integer",
                                     "format": "int64",
@@ -2268,6 +2094,12 @@
                             },
                             "totals": {
                               "type": "object",
+                              "properties": {
+                                "savingsGoalsCents": {
+                                  "type": "integer",
+                                  "description": "Net projected goal earmarks on Cash accounts included via Live balance rows."
+                                }
+                              },
                               "description": "Complete authoritative existing application snapshot. Monetary fields ending Cents are integer cents; percentageHundredths/basisPoints are integers; null means unavailable. See /docs and SPEC.md for calculations and inclusion."
                             }
                           }
@@ -2279,9 +2111,10 @@
                     },
                     "reimbursementCategoryId": {
                       "type": [
-                        "integer",
+                        "string",
                         "null"
-                      ]
+                      ],
+                      "format": "uuid"
                     }
                   },
                   "description": "All plan identities plus selected plan's saved rows, execution and one-way ledger links, authoritative projected results and allocation totals. Excludes System Account results. Executed rows do not affect future projections."
@@ -2316,8 +2149,8 @@
     "/api/integration/submissions": {
       "post": {
         "operationId": "submitOrdinaryProposal",
-        "summary": "Submit one transaction or transfer for Owner or Member approval",
-        "description": "Only Pending state is written. Ordinary requests retain their exact original fields. Transfer requests require exactly submissionId, type: transfer, date, fromAccountId, toAccountId, description, amount. Reject mixed or unsupported fields. Date is explicit; no inferred today. Accounts must be distinct, active and transfer-eligible; External may be either side, and Credit/Loan destinations remain payments through this same operation. Positive entered amount becomes negative From and positive To ledger cents only on Owner approval, never Income/Expenses. No balance-based restrictions or payoff defaults. Original submitted type/content remains immutable for retries through saved corrections, decisions and restart. Identical ID/content returns current status; differing content/type conflicts. No bulk, reimbursements or direct writes. Owner/Member-only Manual entries and moves share review, Bearer cannot create Manual items or move/decide events, and may read and update all current Pending items through the Pending operations. When integrationTransferDefaultDescription is enabled, transfer descriptions are replaced with the destination default in saved Pending review content. Original submitted content remains the retry identity; Owner or Member approval is still required.",
+        "summary": "Submit one transaction, transfer, or Savings Goal adjustment for Owner or Member approval",
+        "description": "Only Pending state is written. Ordinary requests retain their exact original fields. Transfer requests require exactly submissionId, type: transfer, date, fromAccountId, toAccountId, description, amount. Reject mixed or unsupported fields. Date is explicit; no inferred today. Accounts must be distinct, active and transfer-eligible; External may be either side, and Credit/Loan destinations remain payments through this same operation. Positive entered amount becomes negative From and positive To ledger cents only on Owner approval, never Income/Expenses. No balance-based restrictions or payoff defaults. Original submitted type/content remains immutable for retries through saved corrections, decisions and restart. Identical ID/content returns current status; differing content/type conflicts. No bulk, reimbursements or direct writes. Owner/Member-only Manual entries and moves share review, Bearer cannot create Manual items or move/decide events, and may read all current Pending items and update financial proposals through the Pending operations. When integrationTransferDefaultDescription is enabled, transfer descriptions are replaced with the destination default in saved Pending review content. Original submitted content remains the retry identity; Owner or Member approval is still required. A goal submission adjusts the earmark on an existing goal. It validates the goal and revision and checks the current target and saved amount. Cash availability is enforced at approval, including cash added by selected financial items in the same batch. Goal approval creates neither a transaction nor a transfer.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2338,16 +2171,16 @@
                         "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
                       },
                       "accountId": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "description": {
                         "type": "string",
                         "minLength": 1
                       },
                       "categoryId": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "amount": {
                         "type": "string",
@@ -2384,12 +2217,12 @@
                         "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
                       },
                       "fromAccountId": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "toAccountId": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "description": {
                         "type": "string",
@@ -2410,6 +2243,41 @@
                       "amount"
                     ],
                     "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "submissionId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "type": {
+                        "type": "string",
+                        "const": "goal"
+                      },
+                      "goalId": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "goalRevision": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Current revision from the Savings Goals read snapshot."
+                      },
+                      "amount": {
+                        "type": "string",
+                        "description": "Nonzero signed USD string. Positive earmarks cash. Negative releases saved cash."
+                      }
+                    },
+                    "required": [
+                      "submissionId",
+                      "type",
+                      "goalId",
+                      "goalRevision",
+                      "amount"
+                    ],
+                    "additionalProperties": false
                   }
                 ]
               },
@@ -2419,9 +2287,9 @@
                   "value": {
                     "submissionId": "example-expense-001",
                     "date": "2026-10-01",
-                    "accountId": 1,
+                    "accountId": "c0c8cbfb-eeb4-49d4-a025-7fa0e1ff84a1",
                     "description": "Example groceries",
-                    "categoryId": 2,
+                    "categoryId": "62d994dd-c726-42bd-9dd2-f4135aeb2163",
                     "amount": "50.00"
                   }
                 },
@@ -2431,8 +2299,8 @@
                     "submissionId": "example-transfer-001",
                     "type": "transfer",
                     "date": "2026-10-02",
-                    "fromAccountId": 1,
-                    "toAccountId": 3,
+                    "fromAccountId": "c0c8cbfb-eeb4-49d4-a025-7fa0e1ff84a1",
+                    "toAccountId": "acf54347-0823-4ca4-a834-0280adbc3849",
                     "description": "Example Cash transfer",
                     "amount": "25.00"
                   }
@@ -2443,10 +2311,20 @@
                     "submissionId": "example-payment-001",
                     "type": "transfer",
                     "date": "2026-10-02",
-                    "fromAccountId": 1,
-                    "toAccountId": 4,
+                    "fromAccountId": "c0c8cbfb-eeb4-49d4-a025-7fa0e1ff84a1",
+                    "toAccountId": "a66adab9-6233-4077-88e7-133c6f0f874a",
                     "description": "Example Card Payment",
                     "amount": "50.00"
+                  }
+                },
+                "savingsGoal": {
+                  "summary": "Earmark cash toward an existing Savings Goal",
+                  "value": {
+                    "submissionId": "example-goal-001",
+                    "type": "goal",
+                    "goalId": "c881b775-ce76-44cd-b331-782beddb1980",
+                    "goalRevision": 3,
+                    "amount": "25.00"
                   }
                 }
               }
@@ -2617,7 +2495,7 @@
     "/api/integration/pending": {
       "get": {
         "summary": "Read all current Pending transactions and transfers",
-        "description": "Complete unpaginated read-only snapshot of every Pending source: any integration, Manual Save as Pending, and events moved from the ledger. Includes latest Owner/API corrections, current reviewVersion, original/current Reporting Roles and validation flags. No query parameters. Contains no terminal history, integration secrets, credentials, immutable original payloads or private source snapshots. Each transfer counts once. An empty queue has zero counts and rows: []. No database or planning mutation.",
+        "description": "Complete unpaginated read-only snapshot of every Pending source: any integration, Manual Save as Pending, and events moved from the ledger. Includes latest Owner/API corrections, current reviewVersion, original/current Reporting Roles and validation flags. No query parameters. Contains no terminal history, integration secrets, credentials, immutable original payloads or private source snapshots. Each transfer counts once. An empty queue has zero counts and rows: []. No database or planning mutation. Goal adjustments count once; goalCount appears when the queue contains goal proposals. A goal proposal has no financial ledger identifiers.",
         "responses": {
           "200": {
             "description": "Current Pending review queue",
@@ -2646,8 +2524,8 @@
                             "type": "object",
                             "properties": {
                               "id": {
-                                "type": "integer",
-                                "minimum": 1
+                                "type": "string",
+                                "format": "uuid"
                               },
                               "submissionId": {
                                 "type": "string"
@@ -2719,16 +2597,16 @@
                                 "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
                               },
                               "accountId": {
-                                "type": "integer",
-                                "minimum": 1
+                                "type": "string",
+                                "format": "uuid"
                               },
                               "description": {
                                 "type": "string",
                                 "minLength": 1
                               },
                               "categoryId": {
-                                "type": "integer",
-                                "minimum": 1
+                                "type": "string",
+                                "format": "uuid"
                               },
                               "amount": {
                                 "type": "string",
@@ -2760,8 +2638,8 @@
                             "type": "object",
                             "properties": {
                               "id": {
-                                "type": "integer",
-                                "minimum": 1
+                                "type": "string",
+                                "format": "uuid"
                               },
                               "submissionId": {
                                 "type": "string"
@@ -2833,12 +2711,12 @@
                                 "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
                               },
                               "fromAccountId": {
-                                "type": "integer",
-                                "minimum": 1
+                                "type": "string",
+                                "format": "uuid"
                               },
                               "toAccountId": {
-                                "type": "integer",
-                                "minimum": 1
+                                "type": "string",
+                                "format": "uuid"
                               },
                               "description": {
                                 "type": "string",
@@ -2874,9 +2752,126 @@
                               "amount"
                             ],
                             "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "submissionId": {
+                                "type": "string"
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "integration",
+                                  "manual"
+                                ]
+                              },
+                              "label": {
+                                "type": "string",
+                                "description": "Current submitting integration label or fixed Manual attribution."
+                              },
+                              "pinned": {
+                                "type": "boolean",
+                                "description": "Read-only ordinary pin state; preserved by API updates."
+                              },
+                              "originalRole": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "enum": [
+                                  "expense",
+                                  "income",
+                                  null
+                                ]
+                              },
+                              "currentRole": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ],
+                                "enum": [
+                                  "expense",
+                                  "income",
+                                  null
+                                ]
+                              },
+                              "reviewVersion": {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              "roleChanged": {
+                                "type": "boolean"
+                              },
+                              "ledgerAmountCents": {
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ],
+                                "description": "Authoritative ordinary preview in ledger cents, null for transfers or invalid rows; not the entered Amount."
+                              },
+                              "validationError": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "type": {
+                                "type": "string",
+                                "const": "goal"
+                              },
+                              "goalId": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "goalRevision": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Current revision from the Savings Goals read snapshot."
+                              },
+                              "amount": {
+                                "type": "string",
+                                "description": "Nonzero signed USD string. Positive earmarks cash. Negative releases saved cash."
+                              },
+                              "kind": {
+                                "type": "string",
+                                "const": "goal"
+                              },
+                              "goalStale": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "submissionId",
+                              "source",
+                              "label",
+                              "pinned",
+                              "originalRole",
+                              "currentRole",
+                              "reviewVersion",
+                              "roleChanged",
+                              "ledgerAmountCents",
+                              "validationError",
+                              "type",
+                              "goalId",
+                              "goalRevision",
+                              "amount",
+                              "kind",
+                              "goalStale"
+                            ],
+                            "additionalProperties": false
                           }
                         ]
                       }
+                    },
+                    "goalCount": {
+                      "type": "integer",
+                      "minimum": 1
                     }
                   },
                   "required": [
@@ -2936,15 +2931,15 @@
     "/api/integration/submissions/{proposalId}": {
       "put": {
         "summary": "Update any Pending transaction or transfer",
-        "description": "Replace one Pending item's complete editable fields, regardless of submitting integration or Manual/moved source and even after Owner edits. Send the id from GET /api/integration/pending in the path, with that row's current reviewVersion. Ordinary updates include reviewedRole from the selected Category's current reportingRole; transfer updates omit it. Do not send kind, type, id, submissionId, pin, source, status or attribution fields. Python reuses Owner save validation and a single SQLite transaction. When integrationTransferDefaultDescription is enabled in Settings, transfer POST submissions and PUT updates use the destination default description in saved Pending review content; immutable original POST retry content is preserved. Ordinary descriptions and Owner edits remain unchanged. Every successful save, including unchanged content, advances reviewVersion. Stale retries fail with 409: read /api/integration/pending and reconcile; never automatically replace the expected version. Only review content/version changes. The item stays Pending, financial values and Simulator links do not change, original retry content/source snapshots/pin remain intact, and Owner or Member approval/rejection remains required. No delete, approval/rejection, partial/bulk update, or direct ledger operation.",
+        "description": "Replace one Pending transaction or transfer's complete editable fields, regardless of submitting integration or Manual/moved source and even after Owner edits. Send the id from GET /api/integration/pending in the path, with that row's current reviewVersion. Ordinary updates include reviewedRole from the selected Category's current reportingRole; transfer updates omit it. Do not send kind, type, id, submissionId, pin, source, status or attribution fields. Python reuses Owner save validation and a single SQLite transaction. When integrationTransferDefaultDescription is enabled in Settings, transfer POST submissions and PUT updates use the destination default description in saved Pending review content; immutable original POST retry content is preserved. Ordinary descriptions and Owner edits remain unchanged. Every successful save, including unchanged content, advances reviewVersion. Stale retries fail with 409: read /api/integration/pending and reconcile; never automatically replace the expected version. Only review content/version changes. The item stays Pending, financial values and Simulator links do not change, original retry content/source snapshots/pin remain intact, and Owner or Member approval/rejection remains required. No delete, approval/rejection, partial/bulk update, or direct ledger operation. Goal proposals are reviewed in the browser.",
         "parameters": [
           {
             "name": "proposalId",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer",
-              "minimum": 1
+              "type": "string",
+              "format": "uuid"
             },
             "description": "Stable Pending proposal id from the all-source Pending read, not caller-generated submissionId. No query parameters accepted."
           }
@@ -2964,16 +2959,16 @@
                         "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
                       },
                       "accountId": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "description": {
                         "type": "string",
                         "minLength": 1
                       },
                       "categoryId": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "amount": {
                         "type": "string",
@@ -3012,12 +3007,12 @@
                         "description": "ISO calendar date YYYY-MM-DD, never a timestamp."
                       },
                       "fromAccountId": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "toAccountId": {
-                        "type": "integer",
-                        "minimum": 1
+                        "type": "string",
+                        "format": "uuid"
                       },
                       "description": {
                         "type": "string",
@@ -3049,9 +3044,9 @@
                   "summary": "Fictional Expense correction; version obtained from the Pending read",
                   "value": {
                     "date": "2026-10-01",
-                    "accountId": 1,
+                    "accountId": "c0c8cbfb-eeb4-49d4-a025-7fa0e1ff84a1",
                     "description": "Corrected example groceries",
-                    "categoryId": 2,
+                    "categoryId": "62d994dd-c726-42bd-9dd2-f4135aeb2163",
                     "amount": "45.00",
                     "reviewedRole": "expense",
                     "reviewVersion": 0
@@ -3061,8 +3056,8 @@
                   "summary": "Fictional transfer correction",
                   "value": {
                     "date": "2026-10-02",
-                    "fromAccountId": 1,
-                    "toAccountId": 3,
+                    "fromAccountId": "c0c8cbfb-eeb4-49d4-a025-7fa0e1ff84a1",
+                    "toAccountId": "acf54347-0823-4ca4-a834-0280adbc3849",
                     "description": "Corrected example transfer",
                     "amount": "30.00",
                     "reviewVersion": 0

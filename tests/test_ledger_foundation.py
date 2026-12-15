@@ -1,11 +1,13 @@
 """Ledger isolation, access management, sharing, and audit history."""
 
 import tests  # Enable the production-database guard before application imports.
-from tests.test_support import LedgerNameFixture, SharingFixture
+from tests.test_support import LedgerNameFixture, SharingFixture, signIn
 import json
 import re
 import sqlite3
+from contextlib import closing
 import tempfile
+from tests.test_support import initializeLedgerFixture, initializeManagedLedger
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,12 +25,7 @@ from users import createOwner, createUser, renameUser
 
 class LedgerFoundationTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "synthetic.db"
-        ledger.initializeDatabase(self.path)
-        self.connection = ledger.connectInitialLedgerDatabase(self.path)
-        self.addCleanup(self.connection.close)
+        initializeLedgerFixture(self)
         self.firstLedger = self.connection.ledgerId
         self.ownerId = createUser(self.connection, "owner", "Owner", "owner password", firstName="Owner")
         self.auditorId = createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
@@ -41,7 +38,7 @@ class LedgerFoundationTests(unittest.TestCase):
         self.secondLedger = str(uuid4())
         with self.connection:
             self.connection.execute("INSERT INTO ledgers VALUES (?, ?)", (self.secondLedger, "Foreign ledger marker"))
-            self.foreignOwner = self.connection.execute("INSERT INTO users (username, usernameKey, passwordHash, firstName) VALUES ('Other', 'other', ?, 'Test')", (passwordHash("other password"),)).lastrowid
+            self.foreignOwner = self.connection.execute("INSERT INTO users (username, usernameKey, passwordHash, firstName) VALUES ('Other', 'other', ?, 'Test') RETURNING id", (passwordHash("other password"),)).fetchone()[0]
             self.connection.execute("INSERT INTO ledgerAccess (userId, ledgerId, role) VALUES (?, ?, 'owner')", (self.foreignOwner, self.secondLedger))
         ledger.bindLedger(self.connection, self.secondLedger)
         ledger.createExternalSystemAccount(self.connection)
@@ -94,14 +91,14 @@ class LedgerFoundationTests(unittest.TestCase):
                 ledger.accountBalances(unbound, accountIds=selectedIds)
 
     def testKnownForeignIdsAndMixedReferences(self):
-        original = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        original = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         for transactionId in (self.foreignTransaction, 999999):
             response = self.client.delete(f"/api/transactions/{transactionId}")
             self.assertEqual(400, response.status_code)
         for accountId, categoryId in ((self.foreignAccount, self.category), (self.account, self.foreignCategory)):
             response = self.client.post("/api/transactions", json={"date": "2026-10-20", "description": "Injected", "accountId": accountId, "categoryId": categoryId, "amount": "10", "ledgerId": self.secondLedger})
             self.assertEqual(400, response.status_code)
-        self.assertEqual(original, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+        self.assertEqual(original, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
         with self.assertRaises(sqlite3.IntegrityError), self.connection:
             self.connection.execute("INSERT INTO transactions (accountId, categoryId, date, description, amountCents) VALUES (?, ?, '2026-10-20', 'Crossed', -1)", (self.foreignAccount, self.category))
 
@@ -134,12 +131,9 @@ class LedgerFoundationTests(unittest.TestCase):
             self.connection.execute("DELETE FROM auditEvents")
 
     def testMissingContextAndConcurrentRequests(self):
-        raw = ledger.connectDatabase(self.path)
-        try:
+        with closing(ledger.connectDatabase(self.path)) as raw:
             with self.assertRaises(ledger.ValidationError):
                 ledger.dashboardReport(raw)
-        finally:
-            raw.close()
         otherClient = self.application.test_client()
         self.assertEqual(302, self.login(otherClient, "Other", "other password").status_code)
         def accountIds(client):
@@ -197,15 +191,12 @@ class LedgerFoundationTests(unittest.TestCase):
             self.assertNotIn(self.foreignSecret.encode(), response.data)
             exportPath = Path(self.directory.name) / f"export-{disable}.db"
             exportPath.write_bytes(response.data)
-            exported = ledger.connectDatabase(exportPath)
-            try:
+            with closing(ledger.connectDatabase(exportPath)) as exported:
                 self.assertEqual([self.firstLedger], [row[0] for row in exported.execute("SELECT id FROM ledgers")])
                 self.assertEqual({self.ownerId, self.auditorId}, {row[0] for row in exported.execute("SELECT id FROM users")})
                 self.assertEqual((None, 1), tuple(exported.execute("SELECT secret, active FROM integrationSecrets").fetchone()))
                 self.assertTrue(all(row[0] == 1 for row in exported.execute("SELECT passwordSetupRequired FROM users")))
                 self.assertEqual([], exported.execute("PRAGMA foreign_key_check").fetchall())
-            finally:
-                exported.close()
             standalone = createApp(exportPath).test_client()
             self.assertEqual(401, self.login(standalone, "Owner", "owner password").status_code)
             self.assertEqual(sourceBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents")])
@@ -244,7 +235,7 @@ class LedgerFoundationTests(unittest.TestCase):
         approval = {"id": proposalId, **{key: proposal[key] for key in ledger.pendingFields("transaction")}, "reviewedRole": proposal["currentRole"], "reviewVersion": proposal["reviewVersion"]}
         response = self.client.post("/api/pending/decision", json={"decision": "approve", "rows": [approval]})
         self.assertEqual(200, response.status_code)
-        approvedEvent = self.connection.execute("SELECT actorKind, actorId, actorLabel FROM auditEvents WHERE recordType = 'pendingSubmissions' AND recordId = ? AND action = 'update' ORDER BY id DESC", (str(proposalId),)).fetchone()
+        approvedEvent = self.connection.execute("SELECT actorKind, actorId, actorLabel FROM auditEvents WHERE recordType = 'pendingSubmissions' AND recordId = ? AND action = 'update' ORDER BY rowid DESC", (str(proposalId),)).fetchone()
         self.assertEqual(("user", str(self.ownerId), "Owner"), tuple(approvedEvent))
         self.client.patch(f"/api/integration-secrets/{self.secretId}", json={"label": "Renamed"})
         self.assertEqual("First agent", self.connection.execute("SELECT actorLabel FROM auditEvents WHERE recordType = 'pendingSubmissions' AND recordId = ? AND action = 'insert'", (str(proposalId),)).fetchone()[0])
@@ -268,45 +259,35 @@ class LedgerMigrationTests(unittest.TestCase):
 
     def testMigrationPreservesHistoryCredentialsAndDoesNotInventAudit(self):
         ledger.initializeDatabase(self.path)
-        connection = ledger.connectInitialLedgerDatabase(self.path)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(self.path)) as connection:
             ledgerId = connection.ledgerId
             self.assertEqual("Historical’s Finances", connection.execute("SELECT name FROM ledgers").fetchone()[0])
-            self.assertEqual((40, -321, "2020-02-29"), tuple(connection.execute("SELECT id,amountCents,date FROM transactions").fetchone()))
-            self.assertEqual(12345, connection.execute("SELECT balanceOffsetCents FROM accounts WHERE id=2").fetchone()[0])
+            transactionId, cents, transactionDate = tuple(connection.execute("SELECT id,amountCents,date FROM transactions").fetchone())
+            self.assertTrue(ledger.isRecordUuid(transactionId))
+            self.assertEqual((-321, "2020-02-29"), (cents, transactionDate))
+            self.assertEqual(12345, connection.execute("SELECT balanceOffsetCents FROM accounts WHERE name='Historical Cash'").fetchone()[0])
             self.assertEqual(("synthetic-old-secret", 0, 1), tuple(connection.execute("SELECT secret,active,revoked FROM integrationSecrets").fetchone()))
             self.assertEqual((7, None), tuple(connection.execute("SELECT authVersion,lastLoginAt FROM users").fetchone()))
             self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM auditEvents").fetchone()[0])
             self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
             self.assertEqual(ledgerId, connection.execute("SELECT ledgerId FROM transactions").fetchone()[0])
-        finally:
-            connection.close()
         ledger.initializeDatabase(self.path)
-        connection = ledger.connectInitialLedgerDatabase(self.path)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(self.path)) as connection:
             self.assertEqual(ledgerId, connection.ledgerId)
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM ledgerAccess").fetchone()[0])
-        finally:
-            connection.close()
         backups = list((self.path.parent / "backups").glob("*.db"))
         self.assertEqual(1, len(backups))
-        backup = sqlite3.connect(backups[0])
-        try:
+        with closing(sqlite3.connect(backups[0])) as backup:
             self.assertEqual(self.before, list(backup.iterdump()))
-        finally:
-            backup.close()
 
     def testLateMigrationFailureRestoresOriginalAndRetainsVerifiedBackup(self):
         with patch.object(ledger, "installAuditTriggers", side_effect=RuntimeError("late schema failure")):
             with self.assertRaisesRegex(RuntimeError, "late schema failure"):
                 ledger.initializeDatabase(self.path)
-        connection = sqlite3.connect(self.path)
-        try:
+        with closing(sqlite3.connect(self.path)) as connection:
             self.assertEqual(21, connection.execute("PRAGMA user_version").fetchone()[0])
             self.assertEqual(self.before, list(connection.iterdump()))
             self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
-        finally:
-            connection.close()
         self.assertEqual(1, len(list((self.path.parent / "backups").glob("*.db"))))
 
     def testConcurrentAuditorCreationRetainsSeparateMemberships(self):
@@ -314,52 +295,37 @@ class LedgerMigrationTests(unittest.TestCase):
         import threading
         barrier = threading.Barrier(2)
         def create(index):
-            connection = ledger.connectInitialLedgerDatabase(self.path)
-            try:
+            with closing(ledger.connectInitialLedgerDatabase(self.path)) as connection:
                 barrier.wait(timeout=5)
                 try:
                     createUser(connection, "auditor", f"Auditor {index}", "auditor password", firstName="Test")
                     return "created"
                 except ledger.ValidationError:
                     return "rejected"
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=2) as executor:
             self.assertEqual(["created", "created"], sorted(executor.map(create, (1, 2))))
-        connection = ledger.connectInitialLedgerDatabase(self.path)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(self.path)) as connection:
             self.assertEqual(2, connection.execute("SELECT COUNT(*) FROM ledgerAccess WHERE role = 'auditor'").fetchone()[0])
             self.assertEqual(3, connection.execute("SELECT COUNT(*) FROM users").fetchone()[0])
-        finally:
-            connection.close()
 
-class LedgerManagementTests(unittest.TestCase):
+class LedgerManagementFixture:
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = Path(self.directory.name) / "synthetic.db"
-        ledger.initializeDatabase(self.path)
-        self.connection = ledger.connectDatabase(self.path)
-        self.addCleanup(self.connection.close)
-        self.owner = createOwner(self.connection, "Owner", "owner password", firstName="Owner")
-        self.firstLedger = self.connection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (self.owner,)).fetchone()[0]
-        ledger.bindLedger(self.connection, self.firstLedger)
-        self.auditor = createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
+        initializeManagedLedger(self)
+        self.firstLedger = self.ledgerId
         self.otherAuditor = createUser(self.connection, "auditor", "Other Auditor", "auditor password", firstName="Other Auditor")
         self.application = createApp(self.path)
 
     def login(self, username="Owner", password="owner password", client=None):
         client = client or self.application.test_client()
-        token = re.search('name="csrfToken" value="([^"]+)"', client.get("/sign-in").get_data(as_text=True)).group(1)
-        response = client.post("/sign-in", data={"username": username, "password": password, "csrfToken": token})
-        if response.status_code == 302:
-            client.environ_base["HTTP_X_CSRF_TOKEN"] = client.get("/api/session").get_json()["csrfToken"]
+        response = signIn(client, username, password)
         return client, response
 
+
+class SimulatorAuditTests(LedgerManagementFixture, unittest.TestCase):
     def testSimulatorPlanningPersistsWithoutCreatingAuditEvents(self):
         cash = ledger.createAccount(self.connection, "Cash", "cash")
         category = ledger.createCategory(self.connection, "Groceries")
-        before = [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents ORDER BY id")]
+        before = [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents ORDER BY rowid")]
         plan = ledger.createSimulatorPlan(self.connection, "Try a plan", "2026-10-21")
         ledger.updateSimulatorPlan(self.connection, plan, "Renamed plan", "2026-10-22")
         row = ledger.saveSimulatorRow(self.connection, plan, None, "spend", fromAccountId=cash, categoryId=category, label="Groceries", amount="100")
@@ -375,7 +341,7 @@ class LedgerManagementTests(unittest.TestCase):
         ledger.deleteSimulatorPlan(self.connection, duplicate)
         ledger.deleteSimulatorPlan(self.connection, plan)
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM scopedsimulatorPlans").fetchone()[0])
-        self.assertEqual(before, [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents ORDER BY id")])
+        self.assertEqual(before, [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents ORDER BY rowid")])
 
     def testSimulatorLedgerWritesStillAuditAndRollBackTogether(self):
         cash = ledger.createAccount(self.connection, "Cash", "cash")
@@ -439,7 +405,7 @@ class LedgerManagementTests(unittest.TestCase):
         self.assertEqual(beforeDump, list(self.connection.iterdump()))
         with patch.object(ledger, "migrateToVersion27"), patch.object(ledger, "migrateToVersion28"):
             ledger.initializeDatabase(self.path)
-        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
+        self.assertEqual(33, self.connection.execute("PRAGMA user_version").fetchone()[0])
         for table, recordedRows in beforeRows.items():
             self.assertEqual(recordedRows, [tuple(row) for row in self.connection.execute(f"SELECT * FROM {table}")], table)
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'auditsimulator*'").fetchone()[0])
@@ -449,6 +415,8 @@ class LedgerManagementTests(unittest.TestCase):
         ledger.initializeDatabase(self.path)
         self.assertEqual(beforeRows["auditEvents"], [tuple(row) for row in self.connection.execute("SELECT * FROM auditEvents")])
 
+
+class LedgerManagementTests(LedgerManagementFixture, unittest.TestCase):
     def testProvisioningPreservesInitialAndCreatesIndependentLedger(self):
         account = ledger.createAccount(self.connection, "Local", "cash", openingBalance="12.34")
         secondOwner = createOwner(self.connection, "Second", "second password", firstName="Second")
@@ -466,16 +434,13 @@ class LedgerManagementTests(unittest.TestCase):
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
         initialPath = Path(self.directory.name) / "initial-history.db"
         ledger.initializeDatabase(initialPath)
-        initialConnection = ledger.connectInitialLedgerDatabase(initialPath)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(initialPath)) as initialConnection:
             originalLedger = initialConnection.ledgerId
             existingAccount = ledger.createAccount(initialConnection, "Existing history", "cash", openingBalance="25")
             initialOwner = createOwner(initialConnection, "Initial", "owner password", firstName="Initial")
             self.assertEqual([(originalLedger,)], [tuple(row) for row in initialConnection.execute("SELECT id FROM ledgers")])
             self.assertEqual(originalLedger, initialConnection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (initialOwner,)).fetchone()[0])
             self.assertEqual(2500, initialConnection.execute("SELECT balanceOffsetCents FROM scopedaccounts WHERE id = ?", (existingAccount,)).fetchone()[0])
-        finally:
-            initialConnection.close()
 
     def testProvisioningAndChangesRollbackWithAuditFailure(self):
         original = list(self.connection.iterdump())
@@ -530,7 +495,8 @@ class LedgerManagementTests(unittest.TestCase):
         with patch("users.input", side_effect=["n", "1"]), patch("builtins.print") as output:
             selected = selectRecord(self.connection, "users")
         self.assertIn("page 2 of 2", str(output.call_args_list))
-        self.assertGreater(selected, self.otherAuditor)
+        pageStart = self.connection.execute("SELECT id FROM users WHERE deleted = 0 ORDER BY usernameKey, id LIMIT 1 OFFSET 20").fetchone()[0]
+        self.assertEqual(pageStart, selected)
         with patch("users.input", side_effect=["s", "PERSON 20", "1"]), patch("builtins.print"):
             selected = selectRecord(self.connection, "users")
         self.assertEqual("Person 20", self.connection.execute("SELECT username FROM users WHERE id = ?", (selected,)).fetchone()[0])
@@ -575,14 +541,11 @@ class LedgerManagementTests(unittest.TestCase):
                     contents = archive.read("No-Part-Finance/finance.db")
             exportedPath = Path(self.directory.name) / (endpoint.split("/")[-1] + ".db")
             exportedPath.write_bytes(contents)
-            exported = sqlite3.connect(exportedPath)
-            try:
+            with closing(sqlite3.connect(exportedPath)) as exported:
                 self.assertEqual(3, exported.execute("SELECT COUNT(*) FROM users").fetchone()[0])
                 self.assertEqual([(self.firstLedger,)], exported.execute("SELECT id FROM ledgers").fetchall())
                 self.assertEqual(0, exported.execute("SELECT enabled FROM ledgerAccess WHERE userId = ?", (self.auditor,)).fetchone()[0])
                 self.assertEqual([], exported.execute("PRAGMA foreign_key_check").fetchall())
-            finally:
-                exported.close()
         self.assertEqual(before, self.path.read_bytes())
 
     def testMembershipUpgradePreservesRecordsAndRollsBackFailure(self):
@@ -622,7 +585,7 @@ class LedgerManagementTests(unittest.TestCase):
         ledger.setIntegrationState(self.connection, secretIds[1], False)
         with self.connection:
             self.connection.execute("UPDATE integrationSecrets SET active = 0, revoked = 1 WHERE id = ?", (secretIds[2],))
-        secrets = [tuple(row) for row in self.connection.execute("SELECT secret, active, revoked FROM scopedintegrationSecrets ORDER BY id")]
+        secrets = [tuple(row) for row in self.connection.execute("SELECT secret, active, revoked FROM integrationSecrets WHERE ledgerId = currentLedgerId() ORDER BY rowid")]
         agent = self.application.test_client()
         setUserEnabled(self.connection, self.owner, False)
         self.assertEqual(401, owner.get("/api/accounts").status_code)
@@ -635,7 +598,7 @@ class LedgerManagementTests(unittest.TestCase):
         self.assertEqual(302, self.login()[1].status_code)
         for (secret, _, _), expected in zip(secrets, (200, 401, 401)):
             self.assertEqual(expected, agent.get("/api/integration/read/accounts", headers={"Authorization": f"Bearer {secret}"}).status_code)
-        self.assertEqual(secrets, [tuple(row) for row in self.connection.execute("SELECT secret, active, revoked FROM scopedintegrationSecrets ORDER BY id")])
+        self.assertEqual(secrets, [tuple(row) for row in self.connection.execute("SELECT secret, active, revoked FROM integrationSecrets WHERE ledgerId = currentLedgerId() ORDER BY rowid")])
 
     def testIndependentLoginAccessAndPersistenceInExport(self):
         setUserEnabled(self.connection, self.auditor, False)
@@ -648,11 +611,8 @@ class LedgerManagementTests(unittest.TestCase):
         snapshot = Path(self.directory.name) / "disabled-export.db"
         ledger.exportLedgerDatabase(self.connection, snapshot)
         ledger.initializeDatabase(snapshot)
-        exported = ledger.connectInitialLedgerDatabase(snapshot)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(snapshot)) as exported:
             self.assertEqual((0, 1), tuple(exported.execute("SELECT u.enabled, a.enabled FROM users u JOIN ledgerAccess a ON a.userId = u.id WHERE u.id = ?", (self.auditor,)).fetchone()))
-        finally:
-            exported.close()
         self.application = createApp(snapshot)
         self.assertEqual(401, self.login("Auditor", "auditor password")[1].status_code)
 
@@ -679,6 +639,8 @@ class LedgerManagementTests(unittest.TestCase):
         setUserEnabled(self.connection, self.owner, False)
         self.assertEqual(timestamp, self.connection.execute("SELECT lastLoginAt FROM users WHERE id = ?", (self.owner,)).fetchone()[0])
 
+
+class LedgerAuditTests(LedgerManagementFixture, unittest.TestCase):
     def testAuditCombinedTransfersAndHistoricalSnapshotValues(self):
         first = ledger.createAccount(self.connection, "Original Checking", "cash")
         second = ledger.createAccount(self.connection, "Original Savings", "cash")
@@ -753,11 +715,8 @@ class LedgerManagementTests(unittest.TestCase):
         # No events are fabricated for a newly created initial ledger.
         emptyPath = Path(self.directory.name) / "empty.db"
         ledger.initializeDatabase(emptyPath)
-        connection = ledger.connectInitialLedgerDatabase(emptyPath)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(emptyPath)) as connection:
             self.assertEqual({"rows": [], "page": 1, "perPage": 50, "total": 0, "start": 0, "end": 0, "hasPrevious": False, "hasNext": False}, ledger.auditLogPage(connection))
-        finally:
-            connection.close()
         ledger.createCategory(self.connection, '<script>alert("x")</script>')
         owner, _ = self.login()
         response = owner.get("/api/audit-log")
@@ -1034,7 +993,7 @@ class LedgerNameTests(LedgerNameFixture, unittest.TestCase):
         self.assertEqual("Other’s Finances", self.connection.execute("SELECT name FROM ledgers WHERE id = ?", (otherLedger,)).fetchone()[0])
         exportedPath = Path(self.directory.name) / "exported.db"
         exportedPath.write_bytes(client.get("/api/backup").data)
-        with sqlite3.connect(exportedPath) as exported:
+        with closing(sqlite3.connect(exportedPath)) as exported:
             self.assertEqual([(self.ledgerId, "Other’s Finances")], exported.execute("SELECT * FROM ledgers").fetchall())
 
     def testApplicationDownloadRetainsSavedName(self):
@@ -1045,7 +1004,7 @@ class LedgerNameTests(LedgerNameFixture, unittest.TestCase):
         with zipfile.ZipFile(BytesIO(response.data)) as archive:
             exportedPath = Path(self.directory.name) / "package.db"
             exportedPath.write_bytes(archive.read("No-Part-Finance/finance.db"))
-        with sqlite3.connect(exportedPath) as exported:
+        with closing(sqlite3.connect(exportedPath)) as exported:
             self.assertEqual("Portable name", exported.execute("SELECT name FROM ledgers").fetchone()[0])
 
 class SharingTests(SharingFixture, unittest.TestCase):
@@ -1071,11 +1030,7 @@ class SharingTests(SharingFixture, unittest.TestCase):
         self.assertEqual(saved.get_json(), member.get("/api/session", headers=selected).get_json()["ledgerPreferences"])
         self.assertEqual(defaults, member.get("/api/session", headers=other).get_json()["ledgerPreferences"])
         self.assertEqual(-12535, self.connection.execute("SELECT amountCents FROM transactions WHERE id = ?", (transaction,)).fetchone()[0])
-        self.assertEqual(32, self.connection.execute("PRAGMA user_version").fetchone()[0])
-        report = owner.get("/transactions/print?period=all", headers=selected)
-        self.assertEqual(200, report.status_code)
-        self.assertIn("125,35\u00a0€", report.text)
-        self.assertIn("04.07.2026", report.text)
+        self.assertEqual(33, self.connection.execute("PRAGMA user_version").fetchone()[0])
         keyId = ledger.createIntegrationSecret(self.connection, "Fixture agent")
         secret = self.connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (keyId,)).fetchone()[0]
         bearer = {"Authorization": "Bearer " + secret}
@@ -1297,8 +1252,7 @@ class SharingTests(SharingFixture, unittest.TestCase):
         legacyPath = Path(self.directory.name) / "legacy.db"
         with patch.object(ledger, "schemaVersion", 26), patch.object(ledger, "migrateToVersion27"):
             ledger.initializeDatabase(legacyPath)
-        connection = ledger.connectDatabase(legacyPath)
-        try:
+        with closing(ledger.connectDatabase(legacyPath)) as connection:
             ownerId = createPreProfileOwner(connection, "Legacy", "legacy password")
             ledgerId = connection.execute("SELECT ledgerId FROM ledgerAccess WHERE userId = ?", (ownerId,)).fetchone()[0]
             ledger.bindLedger(connection, ledgerId)
@@ -1306,26 +1260,39 @@ class SharingTests(SharingFixture, unittest.TestCase):
                 connection.execute("INSERT INTO integrationSecrets (label, secret) VALUES ('Existing', 'synthetic-old-secret')")
                 connection.execute("INSERT INTO integrationSecrets (id, label, secret) VALUES (99, 'Deleted historical key', 'synthetic-deleted-secret')")
                 connection.execute("DELETE FROM integrationSecrets WHERE id = 99")
-            originalAudit = [tuple(row) for row in connection.execute("SELECT * FROM auditEvents")]
-        finally:
-            connection.close()
+            originalAudit = [dict(row) for row in connection.execute("SELECT * FROM auditEvents ORDER BY rowid")]
         ledger.initializeDatabase(legacyPath)
-        connection = ledger.connectDatabase(legacyPath)
-        try:
-            self.assertEqual((ownerId, 1, "synthetic-old-secret", 1, 0), tuple(connection.execute("SELECT creatorUserId, creatorMigrationAssigned, secret, active, revoked FROM integrationSecrets").fetchone()))
-            self.assertEqual(originalAudit, [tuple(row) for row in connection.execute("SELECT * FROM auditEvents")])
-            self.assertEqual(99, connection.execute("SELECT seq FROM sqlite_sequence WHERE name = 'integrationSecrets'").fetchone()[0])
+        with closing(ledger.connectDatabase(legacyPath)) as connection:
+            migratedOwnerId = connection.execute("SELECT id FROM users WHERE rowid = ?", (ownerId,)).fetchone()[0]
+            self.assertEqual((migratedOwnerId, 1, "synthetic-old-secret", 1, 0), tuple(connection.execute("SELECT creatorUserId, creatorMigrationAssigned, secret, active, revoked FROM integrationSecrets").fetchone()))
+            migratedAudit = [dict(row) for row in connection.execute("SELECT * FROM auditEvents ORDER BY rowid")]
+            self.assertEqual(len(originalAudit), len(migratedAudit))
+            migratedRecordIds = {}
+            for original, migrated in zip(originalAudit, migratedAudit):
+                self.assertTrue(ledger.isRecordUuid(migrated["id"]))
+                self.assertTrue(ledger.isRecordUuid(migrated["recordId"]))
+                previousId = migratedRecordIds.setdefault((original["recordType"], original["recordId"]), migrated["recordId"])
+                self.assertEqual(previousId, migrated["recordId"])
+                for field in ("ledgerId", "changedAt", "actorKind", "actorLabel", "action", "recordType", "operationId"):
+                    self.assertEqual(original[field], migrated[field])
+                for field in ("beforeValues", "afterValues"):
+                    previous = json.loads(original[field]) if original[field] else {}
+                    current = json.loads(migrated[field]) if migrated[field] else {}
+                    if "id" in previous:
+                        self.assertEqual(previousId, current.pop("id"))
+                        previous.pop("id")
+                    self.assertEqual(previous, current)
+            self.assertIsNone(connection.execute("SELECT seq FROM sqlite_sequence WHERE name = 'integrationSecrets'").fetchone())
+            activeId = connection.execute("SELECT id FROM integrationSecrets").fetchone()[0]
+            self.assertNotEqual(activeId, migratedRecordIds["integrationSecrets", "99"])
             self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
-        finally:
-            connection.close()
 
     def testConcurrentInvitationQuotaAndDecision(self):
         from concurrent.futures import ThreadPoolExecutor
         import threading
         barrier = threading.Barrier(8)
         def attempt(index):
-            connection = ledger.connectDatabase(self.path)
-            try:
+            with closing(ledger.connectDatabase(self.path)) as connection:
                 ledger.bindLedger(connection, self.ledgerId, "user", self.owner, "Owner")
                 barrier.wait()
                 try:
@@ -1334,8 +1301,6 @@ class SharingTests(SharingFixture, unittest.TestCase):
                     return "limited"
                 except ledger.ValidationError:
                     return "counted"
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=8) as executor:
             results = list(executor.map(attempt, range(8)))
         self.assertEqual(5, results.count("counted"))
@@ -1344,16 +1309,13 @@ class SharingTests(SharingFixture, unittest.TestCase):
         self.connection.commit()
         invitationId = self.invite()
         def acceptOnce(index):
-            connection = ledger.connectDatabase(self.path)
-            try:
+            with closing(ledger.connectDatabase(self.path)) as connection:
                 ledger.bindLedger(connection, self.otherLedger, "user", self.otherOwner, "Other")
                 try:
                     ledger.decideSharingInvitation(connection, invitationId, self.otherOwner, "accept")
                     return True
                 except ledger.SubmissionConflict:
                     return False
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=2) as executor:
             self.assertEqual([False, True], sorted(executor.map(acceptOnce, range(2))))
         self.assertEqual(1, self.connection.execute("SELECT COUNT(*) FROM ledgerAccess WHERE ledgerId = ? AND userId = ?", (self.ledgerId, self.otherOwner)).fetchone()[0])
@@ -1388,15 +1350,12 @@ class SharingTests(SharingFixture, unittest.TestCase):
         legacyPath = Path(self.directory.name) / "legacy-rollback.db"
         with patch.object(ledger, "schemaVersion", 26), patch.object(ledger, "migrateToVersion27"):
             ledger.initializeDatabase(legacyPath)
-        connection = ledger.connectDatabase(legacyPath)
-        try:
+        with closing(ledger.connectDatabase(legacyPath)) as connection:
             owner = createPreProfileOwner(connection, "Legacy", "legacy password")
             # A permitted empty initial schema has no keys; inject a migration failure
             # after the table rebuild to prove rollback restores that exact schema.
             original = connection.iterdump()
             baseline = "\n".join(original)
-        finally:
-            connection.close()
         originalMigration = ledger.migrateToVersion27
         def failingMigration(connection):
             originalMigration(connection)
@@ -1404,12 +1363,9 @@ class SharingTests(SharingFixture, unittest.TestCase):
         with patch.object(ledger, "migrateToVersion27", side_effect=failingMigration):
             with self.assertRaises(RuntimeError):
                 ledger.initializeDatabase(legacyPath)
-        connection = ledger.connectDatabase(legacyPath)
-        try:
+        with closing(ledger.connectDatabase(legacyPath)) as connection:
             self.assertEqual(26, connection.execute("PRAGMA user_version").fetchone()[0])
             self.assertEqual(baseline, "\n".join(connection.iterdump()))
-        finally:
-            connection.close()
 
 
 if __name__ == "__main__":

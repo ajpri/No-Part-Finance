@@ -7,6 +7,7 @@ from tests.test_support import ownerClient
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from app import createApp
 from database import deleteCategory, updateAccount, updateCategory, updateTransaction
@@ -14,7 +15,7 @@ from tests.test_support import copyProductionDatabase, createScenarioCategories
 from database import ValidationError, createAccount, createCategory, createTransaction, createTransfer, updateTransfer, deleteTransaction, reconcileAccountBalance, createTemplate, createBulkTransactions, createTransactionWithReimbursement, createSimulatorPlan, saveSimulatorRow, simulatorWorkspace, dashboardReport, initializeDatabase
 from tests.test_support import connectFixtureDatabase as connectDatabase
 
-class MoneyOperationTests(unittest.TestCase):
+class MoneyFixture:
     def setUp(self):
         initializeTestDatabase(self, "test.db")
         categoryIds = createScenarioCategories(self.connection)
@@ -40,6 +41,8 @@ class MoneyOperationTests(unittest.TestCase):
             (accountId,),
         ).fetchone()[0]
 
+
+class MoneyOperationTests(MoneyFixture, unittest.TestCase):
     def testOpeningBalancesInitializeOffsetsWithoutTransactions(self):
         self.assertEqual(50000, self.balance(self.cashAccountId))
         self.assertEqual(-15300, self.balance(self.creditAccountId))
@@ -95,7 +98,7 @@ class MoneyOperationTests(unittest.TestCase):
         )
         self.connection.commit()
         createTransaction(self.connection, self.cashAccountId, "2020-01-03", "Recorded cost", self.wantsCategoryId, "10.00")
-        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         self.assertEqual((61300, -35250), (self.balance(self.cashAccountId), self.balance(self.creditAccountId)))
         reportBefore = dashboardReport(self.connection, "custom", "2020-01-01", "2020-01-31")
         self.assertEqual((1000, 0, -1000), tuple(reportBefore[key] for key in ("expensesCents", "incomeCents", "netCents")))
@@ -105,28 +108,47 @@ class MoneyOperationTests(unittest.TestCase):
         self.connection.close()
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
-        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
         # Synthetic pre-External configuration exercises the supported upgrade with a temporary sibling backup.
         self.connection.execute("DELETE FROM accounts WHERE systemIdentity = 'external'")
-        useHistoricalSchema21(self.connection)
+        legacyAccountIds = useHistoricalSchema21(self.connection)
+        legacyTransactions = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
+        oldCategoryIds = dict(self.connection.execute("SELECT name, id FROM categories"))
         self.connection.execute("PRAGMA user_version = 17")
         self.connection.commit()
         self.connection.close()
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
-        self.assertEqual([row[1:] for row in ledgerBefore], [tuple(row)[1:] for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
-        self.assertEqual(offsetsBefore, [tuple(row) for row in self.connection.execute("SELECT id, balanceOffsetCents FROM accounts WHERE accountClass != 'system' ORDER BY id")])
+        migratedAccounts = dict(self.connection.execute(
+            "SELECT recordId, publicId FROM browserRecordIds WHERE recordType = 'accounts' AND active = 1"))
+        newIds = {old: migratedAccounts[number] for old, number in legacyAccountIds.items()}
+        self.cashAccountId = newIds[self.cashAccountId]
+        self.creditAccountId = newIds[self.creditAccountId]
+        newCategoryIds = dict(self.connection.execute("SELECT name, id FROM categories"))
+        migratedTransactions = dict(self.connection.execute(
+            "SELECT recordId, publicId FROM browserRecordIds WHERE recordType = 'transactions' AND active = 1"))
+        expectedTransactions = [
+            (migratedTransactions[row[0]], migratedAccounts[row[1]], *row[2:5], newCategoryIds["Wants"] if row[5] is not None else None, *row[6:])
+            for row in legacyTransactions
+        ]
+        self.assertEqual(expectedTransactions, [tuple(row)[1:] for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
+        expectedOffsets = {newIds[accountId]: cents for accountId, cents in offsetsBefore}
+        self.assertEqual(expectedOffsets, dict(self.connection.execute("SELECT id, balanceOffsetCents FROM accounts WHERE accountClass != 'system'")))
         self.assertEqual((30000, -18000), (self.balance(self.cashAccountId), self.balance(self.creditAccountId)))
-        self.assertEqual(reportBefore, dashboardReport(self.connection, "custom", "2020-01-01", "2020-01-31"))
-        backupPaths = list((self.databasePath.parent / "backups").glob("pre-migration-v17-to-v32-*.db"))
+        reportAfter = dashboardReport(self.connection, "custom", "2020-01-01", "2020-01-31")
+        for field in ("expensesCents", "incomeCents", "netCents"):
+            self.assertEqual(reportBefore[field], reportAfter[field])
+        def categoryTotals(report):
+            return [(row["name"], row["amountCents"], row["percentageHundredths"], row["perDayCents"])
+                    for row in report["categories"]]
+        self.assertEqual(categoryTotals(reportBefore), categoryTotals(reportAfter))
+        self.assertEqual(oldCategoryIds.keys(), newCategoryIds.keys())
+        backupPaths = list((self.databasePath.parent / "backups").glob("pre-migration-v17-to-v33-*.db"))
         self.assertEqual(1, len(backupPaths))
-        backupConnection = sqlite3.connect(backupPaths[0])
-        try:
-            self.assertEqual([row[1:] for row in ledgerBefore], backupConnection.execute("SELECT * FROM transactions ORDER BY id").fetchall())
+        with closing(sqlite3.connect(backupPaths[0])) as backupConnection:
+            self.assertEqual(legacyTransactions, backupConnection.execute("SELECT * FROM transactions ORDER BY rowid").fetchall())
             self.assertEqual(17, backupConnection.execute("PRAGMA user_version").fetchone()[0])
             self.assertEqual("ok", backupConnection.execute("PRAGMA integrity_check").fetchone()[0])
-        finally:
-            backupConnection.close()
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
         self.assertEqual("ok", self.connection.execute("PRAGMA integrity_check").fetchone()[0])
 
@@ -135,7 +157,7 @@ class MoneyOperationTests(unittest.TestCase):
         createTransaction(self.connection, self.cashAccountId, "2026-01-03", "Paycheck", self.incomeCategoryId, "1519.66")
         createTransaction(self.connection, self.cashAccountId, "2026-01-04", "Refund", self.wantsCategoryId, "-17.27")
         rows = self.connection.execute(
-            "SELECT description, amountCents FROM transactions WHERE categoryId IS NOT NULL ORDER BY id"
+            "SELECT description, amountCents FROM transactions WHERE categoryId IS NOT NULL ORDER BY rowid"
         ).fetchall()
         self.assertEqual([("Meal", -1173), ("Paycheck", 151966), ("Refund", 1727)], [tuple(row) for row in rows])
 
@@ -148,7 +170,7 @@ class MoneyOperationTests(unittest.TestCase):
         rows = self.connection.execute(
             """SELECT t.id, t.accountId, t.amountCents, t.transferId, t.pinned, c.name
             FROM transactions AS t JOIN categories AS c ON c.id = t.categoryId
-            WHERE t.id IN (?, ?) ORDER BY t.id""",
+            WHERE t.id IN (?, ?) ORDER BY t.rowid""",
             (expenseId, reimbursementId),
         ).fetchall()
         self.assertEqual(2, len(rows))
@@ -180,6 +202,8 @@ class MoneyOperationTests(unittest.TestCase):
             )
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
 
+
+class BulkAndPinTests(MoneyFixture, unittest.TestCase):
     def testBulkEntryIgnoresBlankRowsAndUsesNormalSignsAtomically(self):
         created = createBulkTransactions(self.connection, [
             {"date": "2026-08-20", "accountId": "", "description": "", "categoryId": "", "amount": ""},
@@ -190,7 +214,7 @@ class MoneyOperationTests(unittest.TestCase):
             {"date": "2026-08-23", "accountId": self.cashAccountId, "description": "Pass", "categoryId": self.passThroughCategoryId, "amount": "4.00"},
         ])
         self.assertEqual(4, created)
-        rows = self.connection.execute("SELECT description, amountCents, transferId FROM transactions ORDER BY id").fetchall()
+        rows = self.connection.execute("SELECT description, amountCents, transferId FROM transactions ORDER BY rowid").fetchall()
         self.assertEqual([("Expense", -1000, None), ("Income", 2000, None), ("Refund", 300, None), ("Pass", -400, None)], [tuple(row) for row in rows])
 
     def testBulkEntryReportsRowsAndWritesNothingOnValidationOrDatabaseFailure(self):
@@ -241,6 +265,8 @@ class MoneyOperationTests(unittest.TestCase):
         self.assertEqual([], dashboard["quickUpdates"])
         self.assertIn(transactionId, [row["id"] for row in dashboard["recentTransactions"]])
 
+
+class TransferTests(MoneyFixture, unittest.TestCase):
     def testPersonalLoanUsesCreditMathAndTransfers(self):
         loanId = createAccount(self.connection, "Personal Loan", "credit", "Personal Loan", openingBalance="1000.00")
         self.assertEqual(-100000, self.balance(loanId))
@@ -364,7 +390,7 @@ class MoneyOperationTests(unittest.TestCase):
             WHEN NEW.transferId IS NOT NULL AND NEW.description = 'Late failure' AND NEW.amountCents > 0
             BEGIN SELECT RAISE(ABORT, 'second insert failed'); END""")
         self.connection.commit()
-        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         simulatorBefore = tuple(self.connection.execute("SELECT * FROM simulatorRows WHERE id = ?", (rowId,)).fetchone())
         balancesBefore = (self.balance(self.cashAccountId), self.balance(self.creditAccountId))
         for operation in ("edit", "delete"):
@@ -380,7 +406,7 @@ class MoneyOperationTests(unittest.TestCase):
                         updateTransfer(self.connection, transferId, "2026-10-02", self.creditAccountId, self.cashAccountId, "20.00", "Late failure")
                     else:
                         deleteTransaction(self.connection, sourceId)
-                self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+                self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
                 self.assertEqual(simulatorBefore, tuple(self.connection.execute("SELECT * FROM simulatorRows WHERE id = ?", (rowId,)).fetchone()))
                 self.assertEqual(balancesBefore, (self.balance(self.cashAccountId), self.balance(self.creditAccountId)))
                 self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
@@ -403,7 +429,7 @@ class MoneyOperationTests(unittest.TestCase):
         transferId = createTransfer(self.connection, "2026-10-01", self.cashAccountId, self.creditAccountId, "10.00")
         archivedId = createAccount(self.connection, "Unavailable purse", "cash")
         updateAccount(self.connection, archivedId, "Unavailable purse", "cash", active=False)
-        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         balancesBefore = (self.balance(self.cashAccountId), self.balance(self.creditAccountId))
         invalidTransfers = [(self.cashAccountId, self.cashAccountId, "1.00", "2026-10-01"),
                             (self.cashAccountId, self.creditAccountId, "0", "2026-10-01"),
@@ -420,9 +446,11 @@ class MoneyOperationTests(unittest.TestCase):
                             createTransfer(self.connection, transactionDate, fromId, toId, amount)
                         else:
                             updateTransfer(self.connection, transferId, transactionDate, fromId, toId, amount)
-                    self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+                    self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
                     self.assertEqual(balancesBefore, (self.balance(self.cashAccountId), self.balance(self.creditAccountId)))
 
+
+class TransactionEditTests(MoneyFixture, unittest.TestCase):
     def testOrdinaryTransactionCanBeEditedAndDeleted(self):
         transactionId = createTransaction(
             self.connection, self.cashAccountId, "2026-01-02", "Meal", self.wantsCategoryId, "10.00"
@@ -438,15 +466,15 @@ class MoneyOperationTests(unittest.TestCase):
     def testUncategorizedHistoricalTransactionCanRemainUncategorizedWhenEdited(self):
         cursor = self.connection.execute(
             """INSERT INTO transactions (accountId, date, description, amountCents)
-            VALUES (?, ?, ?, ?)""",
+            VALUES (?, ?, ?, ?) RETURNING id""",
             (self.cashAccountId, "2026-01-02", "Imported adjustment", -2437),
-        )
+        ).fetchone()[0]
         self.connection.commit()
         updateTransaction(
-            self.connection, cursor.lastrowid, self.cashAccountId, "2026-01-03",
+            self.connection, cursor, self.cashAccountId, "2026-01-03",
             "Imported adjustment corrected", None, "-24.38",
         )
-        row = self.connection.execute("SELECT * FROM transactions WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        row = self.connection.execute("SELECT * FROM transactions WHERE id = ?", (cursor,)).fetchone()
         self.assertEqual((-2438, None), (row["amountCents"], row["categoryId"]))
 
     def testBalanceReconciliationUpdatesOffsetWithoutCreatingTransaction(self):
@@ -467,6 +495,8 @@ class MoneyOperationTests(unittest.TestCase):
             self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0],
         )
 
+
+class AccountAndCategoryTests(MoneyFixture, unittest.TestCase):
     def testArchivedEntitiesPreserveHistoryAndCannotReceiveNewTransactions(self):
         transactionId = createTransaction(
             self.connection, self.cashAccountId, "2026-01-02", "Meal", self.wantsCategoryId, "10.00"
@@ -558,7 +588,7 @@ class MoneyOperationTests(unittest.TestCase):
 
     def testAccountFieldNormalizationPreservesOpeningOffsetsAndExistingHistory(self):
         createTransaction(self.connection, self.cashAccountId, "2028-02-29", "Preserved purchase", self.wantsCategoryId, "1.00")
-        historyBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        historyBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         validCases = (
             ("cash", None), ("cash", "checking"), ("cash", "savings"), ("cash", "other"),
             ("credit", None), ("credit", "Credit Card"), ("credit", "Personal Loan"), ("credit", "Other"),
@@ -575,7 +605,7 @@ class MoneyOperationTests(unittest.TestCase):
                 self.assertEqual((f"Edited {index}", accountClass, subtype or None), (edited["name"], edited["accountClass"], edited["accountSubtype"]))
                 self.assertEqual(50000, edited["balanceOffsetCents"])
                 self.assertEqual(49900, self.balance(self.cashAccountId))
-                self.assertEqual(historyBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+                self.assertEqual(historyBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
 
     def testCreditLimitValidationAndSubtypeChangeClearsIt(self):
         cardId = createAccount(self.connection, "Limited Card", "credit", "Credit Card", creditLimit="1000.00")
@@ -597,13 +627,10 @@ class ImportedDatabaseIntegrationTests(unittest.TestCase):
     def testImportedHistoryLoadsAndFiltersWithoutMutation(self):
         allTransactions = self.client.get("/api/transactions?period=all")
         self.assertEqual(200, allTransactions.status_code)
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             expectedCount = connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
-            ledgerBefore = [tuple(row) for row in connection.execute("SELECT * FROM transactions ORDER BY id")]
-            history = connection.execute("SELECT accountId, description FROM transactions ORDER BY id LIMIT 1").fetchone()
-        finally:
-            connection.close()
+            ledgerBefore = [tuple(row) for row in connection.execute("SELECT * FROM transactions ORDER BY rowid")]
+            history = connection.execute("SELECT accountId, description FROM transactions ORDER BY rowid LIMIT 1").fetchone()
         self.assertLessEqual(len(allTransactions.get_json()), expectedCount)
         accountResponse = self.client.get("/api/accounts")
         self.assertEqual(200, accountResponse.status_code)
@@ -616,11 +643,8 @@ class ImportedDatabaseIntegrationTests(unittest.TestCase):
         self.assertTrue(filtered.get_json())
         self.assertTrue(all(history["description"].lower() in row["description"].lower() for row in filtered.get_json()))
         self.assertTrue(all(history["accountId"] in {row["accountId"], row.get("toAccountId")} for row in filtered.get_json()))
-        connection = connectDatabase(self.databasePath)
-        try:
-            self.assertEqual(ledgerBefore, [tuple(row) for row in connection.execute("SELECT * FROM transactions ORDER BY id")])
-        finally:
-            connection.close()
+        with closing(connectDatabase(self.databasePath)) as connection:
+            self.assertEqual(ledgerBefore, [tuple(row) for row in connection.execute("SELECT * FROM transactions ORDER BY rowid")])
 
     def testApiAddsRefundAndPreservesImportedDatabaseOriginal(self):
         accounts = self.client.get("/api/accounts").get_json()
@@ -634,34 +658,27 @@ class ImportedDatabaseIntegrationTests(unittest.TestCase):
             "categoryId": categoryId, "amount": "-5.00",
         })
         self.assertEqual(201, response.status_code)
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             amountCents = connection.execute(
                 "SELECT amountCents FROM transactions WHERE id = ?", (response.get_json()["id"],)
             ).fetchone()[0]
             self.assertEqual(500, amountCents)
-        finally:
-            connection.close()
 
     def testImportedHistoryIsPreservedWhenReconciliationUsesOffset(self):
         accounts = self.client.get("/api/accounts").get_json()
         target = next((account for account in accounts if account["accountClass"] in {"cash", "credit"}), None)
         if target is None:
             self.skipTest("Reconciliation requires a user-owned Account")
-        connection = connectDatabase(self.databasePath)
-        try:
-            ledgerBefore = [tuple(row) for row in connection.execute("SELECT * FROM transactions ORDER BY id")]
+        with closing(connectDatabase(self.databasePath)) as connection:
+            ledgerBefore = [tuple(row) for row in connection.execute("SELECT * FROM transactions ORDER BY rowid")]
             transactionBalance = connection.execute("SELECT COALESCE(SUM(amountCents), 0) FROM transactions WHERE accountId = ?", (target["id"],)).fetchone()[0]
-        finally:
-            connection.close()
         response = self.client.post(
             f"/api/accounts/{target['id']}/reconciliation",
             json={"actualBalance": "100.00"},
         )
         self.assertEqual(200, response.status_code)
-        connection = connectDatabase(self.databasePath)
-        try:
-            self.assertEqual(ledgerBefore, [tuple(row) for row in connection.execute("SELECT * FROM transactions ORDER BY id")])
+        with closing(connectDatabase(self.databasePath)) as connection:
+            self.assertEqual(ledgerBefore, [tuple(row) for row in connection.execute("SELECT * FROM transactions ORDER BY rowid")])
             expectedBalance = -10000 if target["accountClass"] == "credit" else 10000
             self.assertEqual(
                 expectedBalance - transactionBalance,
@@ -669,35 +686,32 @@ class ImportedDatabaseIntegrationTests(unittest.TestCase):
                     "SELECT balanceOffsetCents FROM accounts WHERE id = ?", (target["id"],)
                 ).fetchone()[0],
             )
-        finally:
-            connection.close()
 
 class IndependentConfigurationTests(unittest.TestCase):
     def setUp(self):
         initializeTestDatabase(self, "independent.db")
-        self.connection.executemany(
-            "INSERT INTO accounts (id, name, accountClass, balanceOffsetCents) VALUES (?, ?, ?, ?)",
-            [(101, "財布", "cash", 10000), (307, "Different liability", "credit", -2000)],
-        )
-        self.connection.executemany(
-            "INSERT INTO categories (id, name, reportingRole, parentCategoryId, offerReimbursement) VALUES (?, ?, ?, ?, ?)",
-            [(501, "Daily costs", "expense", None, 0), (509, "Income/Reimbursement", "expense", 501, 1),
-             (601, "Second rollup", "expense", None, 0), (607, "Salary", "expense", 601, 0),
-             (701, "Needs", "income", None, 0), (709, "Another income", "income", None, 0)],
-        )
-        self.connection.execute("INSERT INTO applicationSettings (key, value) VALUES ('reimbursementCategoryId', '709')")
+        self.independentCash = createAccount(self.connection, "財布", "cash", openingBalance="100")
+        self.independentCredit = createAccount(self.connection, "Different liability", "credit", openingBalance="20")
+        self.dailyCosts = createCategory(self.connection, "Daily costs")
+        self.sharedCosts = createCategory(self.connection, "Income/Reimbursement", self.dailyCosts, offerReimbursement=True)
+        self.secondRollup = createCategory(self.connection, "Second rollup")
+        self.salaryExpense = createCategory(self.connection, "Salary", self.secondRollup)
+        self.needsIncome = createCategory(self.connection, "Needs", reportingRole="income")
+        self.otherIncome = createCategory(self.connection, "Another income", reportingRole="income")
+        self.connection.execute("INSERT INTO applicationSettings (key, value) VALUES ('reimbursementCategoryId', ?)",
+                                (self.otherIncome,))
         self.connection.commit()
 
     def ledgerSnapshot(self):
-        return [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        return [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
 
     def testRenamesAndArchivesPreserveFinancialMeaningAndStableReferencesThroughRestart(self):
-        for accountId, categoryId, amount in [(101, 509, "50.00"), (101, 509, "-20.00"),
-                                               (307, 607, "10.00"), (101, 701, "100.00"),
-                                               (101, 701, "-10.00"), (307, 709, "5.00")]:
+        for accountId, categoryId, amount in [(self.independentCash, self.sharedCosts, "50.00"), (self.independentCash, self.sharedCosts, "-20.00"),
+                                               (self.independentCredit, self.salaryExpense, "10.00"), (self.independentCash, self.needsIncome, "100.00"),
+                                               (self.independentCash, self.needsIncome, "-10.00"), (self.independentCredit, self.otherIncome, "5.00")]:
             createTransaction(self.connection, accountId, "2026-10-01", "Independent entry", categoryId, amount)
-        transferId = createTransfer(self.connection, "2026-10-01", 101, 307, "25.00")
-        templateId = createTemplate(self.connection, "Independent preset", 101, "Preset", 509, "12.00")
+        transferId = createTransfer(self.connection, "2026-10-01", self.independentCash, self.independentCredit, "25.00")
+        templateId = createTemplate(self.connection, "Independent preset", self.independentCash, "Preset", self.sharedCosts, "12.00")
         ledgerBefore = self.ledgerSnapshot()
         templateBefore = tuple(self.connection.execute("SELECT * FROM transactionTemplates WHERE id = ?", (templateId,)).fetchone())
 
@@ -705,53 +719,53 @@ class IndependentConfigurationTests(unittest.TestCase):
             report = dashboardReport(self.connection, "custom", "2026-10-01", "2026-10-01")
             self.assertEqual((4000, 9500, 5500), tuple(report[key] for key in ("expensesCents", "incomeCents", "netCents")))
             categoryAmounts = {category["id"]: category["amountCents"] for category in report["categories"]}
-            self.assertEqual({501: 3000, 509: 3000, 601: 1000, 607: 1000}, categoryAmounts)
-            rollups = {category["id"]: category for category in report["categories"] if category["id"] in {501, 601}}
-            self.assertEqual((7500, 2500), (rollups[501]["percentageHundredths"], rollups[601]["percentageHundredths"]))
-            self.assertEqual((3000, 1000), (rollups[501]["perDayCents"], rollups[601]["perDayCents"]))
+            self.assertEqual({self.dailyCosts: 3000, self.sharedCosts: 3000, self.secondRollup: 1000, self.salaryExpense: 1000}, categoryAmounts)
+            rollups = {category["id"]: category for category in report["categories"] if category["id"] in {self.dailyCosts, self.secondRollup}}
+            self.assertEqual((7500, 2500), (rollups[self.dailyCosts]["percentageHundredths"], rollups[self.secondRollup]["percentageHundredths"]))
+            self.assertEqual((3000, 1000), (rollups[self.dailyCosts]["perDayCents"], rollups[self.secondRollup]["perDayCents"]))
             balances = dict(self.connection.execute("SELECT a.id, a.balanceOffsetCents + COALESCE(SUM(t.amountCents), 0) FROM accounts a LEFT JOIN transactions t ON t.accountId = a.id GROUP BY a.id"))
-            self.assertEqual((13500, 0), (balances[101], balances[307]))
+            self.assertEqual((13500, 0), (balances[self.independentCash], balances[self.independentCredit]))
             self.assertEqual((2, 0), tuple(self.connection.execute("SELECT COUNT(*), SUM(amountCents) FROM transactions WHERE transferId = ?", (transferId,)).fetchone()))
             self.assertEqual(ledgerBefore, self.ledgerSnapshot())
             self.assertEqual(templateBefore, tuple(self.connection.execute("SELECT * FROM transactionTemplates WHERE id = ?", (templateId,)).fetchone()))
-            self.assertEqual("709", self.connection.execute("SELECT value FROM applicationSettings WHERE key = 'reimbursementCategoryId'").fetchone()[0])
+            self.assertEqual(self.otherIncome, self.connection.execute("SELECT value FROM applicationSettings WHERE key = 'reimbursementCategoryId'").fetchone()[0])
             self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
             self.assertEqual("ok", self.connection.execute("PRAGMA integrity_check").fetchone()[0])
 
         assertFinancialResults()
-        updateAccount(self.connection, 101, "Renamed cash", "cash", active=False)
-        updateAccount(self.connection, 307, "Renamed credit", "credit")
-        for categoryId, role, parentId in [(501, "expense", None), (509, "expense", 501),
-                                            (601, "expense", None), (607, "expense", 601),
-                                            (701, "income", None), (709, "income", None)]:
+        updateAccount(self.connection, self.independentCash, "Renamed cash", "cash", active=False)
+        updateAccount(self.connection, self.independentCredit, "Renamed credit", "credit")
+        for categoryId, role, parentId in [(self.dailyCosts, "expense", None), (self.sharedCosts, "expense", self.dailyCosts),
+                                            (self.secondRollup, "expense", None), (self.salaryExpense, "expense", self.secondRollup),
+                                            (self.needsIncome, "income", None), (self.otherIncome, "income", None)]:
             updateCategory(self.connection, categoryId, f"Renamed {categoryId}", parentId,
-                           active=categoryId != 701, offerReimbursement=categoryId == 509, reportingRole=role)
+                           active=categoryId != self.needsIncome, offerReimbursement=categoryId == self.sharedCosts, reportingRole=role)
         assertFinancialResults()
         self.connection.close()
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
         assertFinancialResults()
-        self.assertEqual(("Renamed cash", 0), tuple(self.connection.execute("SELECT name, active FROM accounts WHERE id = 101").fetchone()))
-        self.assertEqual(("Renamed 701", 0), tuple(self.connection.execute("SELECT name, active FROM categories WHERE id = 701").fetchone()))
+        self.assertEqual(("Renamed cash", 0), tuple(self.connection.execute("SELECT name, active FROM accounts WHERE id = ?", (self.independentCash,)).fetchone()))
+        self.assertEqual((f"Renamed {self.needsIncome}", 0), tuple(self.connection.execute("SELECT name, active FROM categories WHERE id = ?", (self.needsIncome,)).fetchone()))
 
     def testRenamedReimbursementDestinationRetainsItsIdAndFutureSelectionDoesNotRewriteHistory(self):
-        updateCategory(self.connection, 709, "返金", reportingRole="income")
+        updateCategory(self.connection, self.otherIncome, "返金", reportingRole="income")
         expenseId, reimbursementId = createTransactionWithReimbursement(
-            self.connection, 101, "2026-10-01", "Shared cost", 509, "8.00", False,
-            307, "2026-10-01", "Returned", "3.00",
+            self.connection, self.independentCash, "2026-10-01", "Shared cost", self.sharedCosts, "8.00", False,
+            self.independentCredit, "2026-10-01", "Returned", "3.00",
         )
-        self.assertEqual([(expenseId, 509, -800), (reimbursementId, 709, 300)],
-                         [tuple(row) for row in self.connection.execute("SELECT id, categoryId, amountCents FROM transactions ORDER BY id")])
+        self.assertEqual([(expenseId, self.sharedCosts, -800), (reimbursementId, self.otherIncome, 300)],
+                         [tuple(row) for row in self.connection.execute("SELECT id, categoryId, amountCents FROM transactions ORDER BY rowid")])
         client = ownerClient(createApp(self.databasePath))
-        response = client.put("/api/settings/reimbursement-category", json={"categoryId": 701})
+        response = client.put("/api/settings/reimbursement-category", json={"categoryId": self.needsIncome})
         self.assertEqual(200, response.status_code)
         ledgerBefore = self.ledgerSnapshot()
         _, newReimbursementId = createTransactionWithReimbursement(
-            self.connection, 101, "2026-10-02", "Second cost", 509, "4.00", False,
-            101, "2026-10-02", "Second return", "2.00",
+            self.connection, self.independentCash, "2026-10-02", "Second cost", self.sharedCosts, "4.00", False,
+            self.independentCash, "2026-10-02", "Second return", "2.00",
         )
         self.assertEqual(ledgerBefore, self.ledgerSnapshot()[:2])
-        self.assertEqual((701, 200), tuple(self.connection.execute("SELECT categoryId, amountCents FROM transactions WHERE id = ?", (newReimbursementId,)).fetchone()))
+        self.assertEqual((self.needsIncome, 200), tuple(self.connection.execute("SELECT categoryId, amountCents FROM transactions WHERE id = ?", (newReimbursementId,)).fetchone()))
 
 class ExternalSystemAccountTests(unittest.TestCase):
     def setUp(self):
@@ -801,11 +815,11 @@ class ExternalSystemAccountTests(unittest.TestCase):
     def testOrdinaryEditsCannotMoveCategorizedOrUncategorizedHistoryToExternal(self):
         transactionId = createTransaction(self.connection, self.cashId, "2026-10-01", "Recorded cost", self.categoryId, "1.00")
         historicalId = self.connection.execute(
-            "INSERT INTO transactions (accountId, date, description, amountCents) VALUES (?, '2020-01-01', 'Balance Adjustment', 100)",
+            "INSERT INTO transactions (accountId, date, description, amountCents) VALUES (?, '2020-01-01', 'Balance Adjustment', 100) RETURNING id",
             (self.cashId,),
-        ).lastrowid
+        ).fetchone()[0]
         self.connection.commit()
-        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         for rowId, categoryId in ((transactionId, self.categoryId), (historicalId, None)):
             with self.subTest(categoryId=categoryId):
                 response = self.client.patch(f"/api/transactions/{rowId}", json={
@@ -813,7 +827,7 @@ class ExternalSystemAccountTests(unittest.TestCase):
                     "categoryId": categoryId, "amount": "1.00",
                 })
                 self.assertEqual(400, response.status_code)
-                self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+                self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
 
     def testExternalTransfersBothDirectionsEditDeleteAndReportingExclusion(self):
         creditId = createAccount(self.connection, "Independent debt", "credit", "Personal Loan", openingBalance="20.00")
@@ -882,14 +896,14 @@ class ExternalSystemAccountTests(unittest.TestCase):
         saveSimulatorRow(self.connection, planId, None, "transfer", self.externalId, self.cashId, label="Projected boundary", amount="3.00")
         workspace = simulatorWorkspace(self.connection, planId)
         self.assertNotIn(self.externalId, [account["id"] for account in workspace["plan"]["results"]])
-        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         self.connection.close()
         initializeDatabase(self.databasePath)
         self.connection = connectDatabase(self.databasePath)
         self.assertEqual([(self.externalId, "external", 0)], [tuple(row) for row in self.connection.execute(
             "SELECT id, systemIdentity, balanceOffsetCents FROM accounts WHERE accountClass = 'system'"
         )])
-        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
         self.assertEqual(2, self.connection.execute("SELECT COUNT(*) FROM transactions WHERE transferId = ?", (transferId,)).fetchone()[0])
 
     def testUpgradeRefusesUserOwnedExternalWithoutChangingHistory(self):
@@ -900,7 +914,7 @@ class ExternalSystemAccountTests(unittest.TestCase):
         self.connection.execute("PRAGMA user_version = 17")
         self.connection.commit()
         accountsBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM accounts ORDER BY id")]
-        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         self.connection.close()
         try:
             with self.assertRaisesRegex(RuntimeError, "Rename the existing user-owned account named External before upgrading"):
@@ -908,7 +922,7 @@ class ExternalSystemAccountTests(unittest.TestCase):
         finally:
             self.connection = connectDatabase(self.databasePath)
         self.assertEqual(accountsBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM accounts ORDER BY id")])
-        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
         self.assertEqual(17, self.connection.execute("PRAGMA user_version").fetchone()[0])
         self.assertEqual([], self.connection.execute("PRAGMA foreign_key_check").fetchall())
         self.assertEqual("ok", self.connection.execute("PRAGMA integrity_check").fetchone()[0])

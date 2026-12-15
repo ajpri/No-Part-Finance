@@ -1,11 +1,12 @@
 """Portable package contents, credential boundaries, and standalone startup."""
 
 import tests  # Enable the production-database guard before application imports.
-from tests.test_support import IdentityFixture, SharingFixture
+from tests.test_support import IdentityFixture, SharingFixture, expectMigratedUuidReferences
 from io import BytesIO
 from packageApplication import pwaIconFiles
 from tests.test_support import ownerClient
 import sqlite3
+from contextlib import closing
 import secrets
 import subprocess
 import sys
@@ -41,11 +42,8 @@ class PackagingTests(unittest.TestCase):
             sourcePath.write_text(f"maintained file: {relativePath}\n", encoding="utf-8")
         self.databasePath = self.repositoryPath / "finance.db"
         initializeDatabase(self.databasePath)
-        connection = connectDatabase(self.databasePath)
-        try:
+        with closing(connectDatabase(self.databasePath)) as connection:
             createAccount(connection, "Checking", "cash", "checking", openingBalance="123.45")
-        finally:
-            connection.close()
         self.createdAt = datetime(2026, 8, 22, 14, 25, 30)
 
     def tearDown(self):
@@ -112,13 +110,10 @@ class PackagingTests(unittest.TestCase):
         extractedPath = self.root / "extracted.db"
         with zipfile.ZipFile(result["archivePath"]) as archive:
             extractedPath.write_bytes(archive.read(f"{archiveRootName}/finance.db"))
-        connection = sqlite3.connect(extractedPath)
-        try:
+        with closing(sqlite3.connect(extractedPath)) as connection:
             self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
             self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
             self.assertEqual(2, connection.execute("SELECT COUNT(*) FROM accounts").fetchone()[0])
-        finally:
-            connection.close()
         self.assertEqual(originalBytes, self.databasePath.read_bytes())
 
     def testPackageWithoutDatabaseDoesNotRequireOrIncludeDatabase(self):
@@ -225,8 +220,7 @@ class ActualDistributionTests(unittest.TestCase):
             syntheticPath = root / "synthetic.db"
             application = createApp(syntheticPath)
             ownerClient(application)
-            connection = connectDatabase(syntheticPath)
-            try:
+            with closing(connectDatabase(syntheticPath)) as connection:
                 accountId = createAccount(connection, "Fictional release wallet", "cash", openingBalance="500.00")
                 categoryId = createCategory(connection, "Fictional release Expense")
                 historyMarker = secrets.token_urlsafe(32)
@@ -234,8 +228,6 @@ class ActualDistributionTests(unittest.TestCase):
                 secretId = createIntegrationSecret(connection, "Fictional release agent")
                 secret = connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (secretId,)).fetchone()[0]
                 passwordHash = connection.execute("SELECT passwordHash FROM users").fetchone()[0]
-            finally:
-                connection.close()
             originalBytes = syntheticPath.read_bytes()
             expectedNames = {f"{archiveRootName}/{relativePath}" for relativePath in includedFiles} | {f"{archiveRootName}/platform.conf.sample"} | {f"{archiveRootName}/{path}" for path in pwaIconFiles if (repositoryPath / path).is_file()}
             for sourcePath in (syntheticPath, root / "absent.db"):
@@ -259,13 +251,10 @@ class ActualDistributionTests(unittest.TestCase):
                 self.assertEqual(expectedNames | {f"{archiveRootName}/finance.db"}, set(archive.namelist()))
                 privatePath = root / "private-copy.db"
                 privatePath.write_bytes(archive.read(f"{archiveRootName}/finance.db"))
-            connection = connectDatabase(privatePath)
-            try:
+            with closing(connectDatabase(privatePath)) as connection:
                 self.assertEqual(secret, connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (secretId,)).fetchone()[0])
                 self.assertEqual(historyMarker, connection.execute("SELECT description FROM transactions").fetchone()[0])
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-            finally:
-                connection.close()
             self.assertEqual(originalBytes, syntheticPath.read_bytes())
             with zipfile.ZipFile(result["archivePath"]) as archive:
                 archive.extractall(root / "extracted")
@@ -314,15 +303,14 @@ class FullInstallationPackagingTests(SharingFixture, unittest.TestCase):
             archive.extractall(root / "extracted")
         extractedRoot = root / "extracted" / "No-Part-Finance"
         packagedPath = extractedRoot / "finance.db"
-        packaged = ledger.connectDatabase(packagedPath)
-        try:
+        with closing(ledger.connectDatabase(packagedPath)) as packaged:
             # Sanitized copies are vacuumed; schema-object order may change, but no definition or row may change.
-            self.assertEqual(sorted(baseline), sorted(packaged.iterdump()))
+            emptySequence = 'DELETE FROM "sqlite_sequence";'
+            self.assertEqual(sorted(line for line in baseline if line != emptySequence),
+                             sorted(line for line in packaged.iterdump() if line != emptySequence))
             self.assertEqual(3, packaged.execute("SELECT COUNT(*) FROM ledgers").fetchone()[0])
             self.assertEqual(4, packaged.execute("SELECT COUNT(*) FROM users").fetchone()[0])
             self.assertEqual(2, packaged.execute("SELECT COUNT(*) FROM sharingInvitations").fetchone()[0])
-        finally:
-            packaged.close()
         originalApplication = self.application
         self.application = createApp(packagedPath)
         self.assertEqual(200, self.login().get("/api/session").status_code)
@@ -331,11 +319,8 @@ class FullInstallationPackagingTests(SharingFixture, unittest.TestCase):
         self.application = originalApplication
         # Refresh the disposable extracted source using supported SQLite backup,
         # then run the real Linux wrapper. Its DB override must remain ignored.
-        packaged = sqlite3.connect(packagedPath)
-        try:
+        with closing(sqlite3.connect(packagedPath)) as packaged:
             self.connection.backup(packaged)
-        finally:
-            packaged.close()
         completed = subprocess.run(["sh", str(extractedRoot / "packageLinux.sh"), "--output", str(root / "linux-output")], cwd=root,
                                    env={**os.environ, "FINANCE_DATABASE_PATH": str(root / "unused-override.db")}, capture_output=True, text=True, timeout=30)
         self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
@@ -345,8 +330,9 @@ class FullInstallationPackagingTests(SharingFixture, unittest.TestCase):
         with zipfile.ZipFile(linuxArchive) as archive:
             snapshotPath = root / "linux-snapshot.db"
             snapshotPath.write_bytes(archive.read("No-Part-Finance/finance.db"))
-        with sqlite3.connect(snapshotPath) as snapshot:
-            self.assertEqual(sorted(baseline), sorted(snapshot.iterdump()))
+        with closing(sqlite3.connect(snapshotPath)) as snapshot:
+            self.assertEqual(sorted(line for line in baseline if line != emptySequence),
+                             sorted(line for line in snapshot.iterdump() if line != emptySequence))
         self.assertFalse((root / "unused-override.db").exists())
         self.assertEqual(baseline, list(self.connection.iterdump()))
         windowsScript = (projectRoot / "packageWindows.bat").read_text()
@@ -389,7 +375,7 @@ class PackageAndMigrationTests(IdentityFixture, unittest.TestCase):
             ledger.initializeDatabase(path)
         connection = ledger.connectInitialLedgerDatabase(path)
         with connection:
-            userId = connection.execute("INSERT INTO users (username, usernameKey, passwordHash, authVersion) VALUES ('Legacy', 'legacy', ?, 7)", (users.passwordHash("legacy password"),)).lastrowid
+            userId = connection.execute("INSERT INTO users (username, usernameKey, passwordHash, authVersion) VALUES ('Legacy', 'legacy', ?, 7) RETURNING id", (users.passwordHash("legacy password"),)).fetchone()[0]
             connection.execute("INSERT INTO ledgerAccess (userId, ledgerId, role) VALUES (?, currentLedgerId(), 'owner')", (userId,))
         account = ledger.createAccount(connection, "Cash", "cash", openingBalance="123.45")
         category = ledger.createCategory(connection, "Expense")
@@ -400,12 +386,16 @@ class PackageAndMigrationTests(IdentityFixture, unittest.TestCase):
         ledger.initializeDatabase(path)
         connection = ledger.connectInitialLedgerDatabase(path)
         for table, expected in before.items():
+            columns = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})")]
+            expected = expectMigratedUuidReferences(connection, table, expected, columns)
             self.assertEqual(expected, [tuple(row) for row in connection.execute(f"SELECT * FROM {table}")])
-        self.assertEqual(oldUser, tuple(connection.execute("SELECT * FROM users").fetchone())[:len(oldUser)])
+        newUser = tuple(connection.execute("SELECT * FROM users").fetchone())[:len(oldUser)]
+        self.assertTrue(ledger.isRecordUuid(newUser[0]))
+        self.assertEqual(oldUser[1:], newUser[1:])
         self.assertEqual("accepted", connection.execute("SELECT verificationStatus FROM users").fetchone()[0])
         self.assertEqual("", connection.execute("SELECT firstName FROM users").fetchone()[0])
         connection.close()
-        self.assertTrue(list((self.root / "backups").glob("pre-migration-v27-to-v32-*.db")))
+        self.assertTrue(list((self.root / "backups").glob("pre-migration-v27-to-v33-*.db")))
         ledger.initializeDatabase(path)
 
     def testExportAcceptanceUnchangedAndCredentialsExcluded(self):
@@ -428,7 +418,7 @@ class NotificationExportTests(PwaFixture, unittest.TestCase):
         self.assertEqual(200, response.status_code)
         exported = Path(self.directory.name) / "export.db"
         exported.write_bytes(response.get_data())
-        with sqlite3.connect(exported) as connection:
+        with closing(sqlite3.connect(exported)) as connection:
             self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM pushSubscriptions").fetchone()[0])
             self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM pushConfiguration").fetchone()[0])
             self.assertIsNone(connection.execute("PRAGMA foreign_key_check").fetchone())

@@ -1,22 +1,15 @@
 """Browser account forms, sessions, notification devices, and password recovery."""
 
 import tests  # Enable the production-database guard before application imports.
-import os
 from pathlib import Path
-import shutil
-import subprocess
+from tests.test_support import appFunction, appScript, runNodeCheck
 import unittest
 from flask import Flask, render_template_string
 
 class AccountFrontendTests(unittest.TestCase):
     def runJavascript(self, harness):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Node.js unavailable; set NODE_BINARY for frontend checks")
-        source = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        accountFunctions = "function renderMyAccount" + source.split("function renderMyAccount", 1)[1].split("function useSameTabNavigation", 1)[0]
-        completed = subprocess.run([nodePath, "-e", harness + "\n" + accountFunctions + "\ncheck().catch(error => { console.error(error); process.exitCode = 1; });"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+        accountFunctions = appScript("function renderMyAccount", "function useSameTabNavigation")
+        runNodeCheck(harness + "\n" + accountFunctions)
 
     def testSettingsDefaultFragmentsRolesAndNoLedger(self):
         self.runJavascript(r'''
@@ -114,28 +107,26 @@ async function check(){
 }
 ''')
 
-class SessionsFrontendTests(unittest.TestCase):
-    def javascript(self, source, harness):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Set NODE_BINARY for JavaScript handler tests")
-        result = subprocess.run([nodePath, "-e", harness + source + "\ncheck().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+def deviceTableHarness(selector):
+    return f'const tableSelector = "{selector}";' + r'''
+const rows=[];
+function element(){return {textContent:"",disabled:false,isConnected:true,children:[],dataset:{},append(...children){this.children.push(...children);},reset(){this.resetCount=(this.resetCount||0)+1;},close(){this.closed=true;},addEventListener(name,callback){this[name]=callback;}};}
+const controls={[tableSelector]:{replaceChildren(){rows.length=0;},insertRow(){const row={cells:[],insertCell(){const cell=element();this.cells.push(cell);return cell;}};rows.push(row);return row;}}};
+const document={querySelector(key){return controls[key] ||= element();},createElement:element};
+'''
 
+
+class SessionsFrontendTests(unittest.TestCase):
     def testSessionTableAndRevocation(self):
-        source = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        functions = "const deviceLabelStatusTimers" + source.split("const deviceLabelStatusTimers", 1)[1].split("let accountNotificationsRequestSequence", 1)[0]
-        self.javascript(functions, r'''
+        functions = appFunction("actionButton")
+        functions += appScript("const deviceLabelStatusTimers", "let accountNotificationsRequestSequence")
+        harness = deviceTableHarness("#accountSessionRows") + r'''
 const assert=require("node:assert/strict");
 let confirmationAccepted=true;const confirmations=[];function confirm(message){confirmations.push(message);return confirmationAccepted;}
 let browserSession={userId:9}, cleared, destination, nextError, accountSessionsRequestSequence=0;
 const location={assign(path){destination=path;}};
 const OfflineFinance={async clear(id){cleared=id;}};
 async function loadAccountNotifications(){}
-const rows=[];
-function element(){return {textContent:"",disabled:false,isConnected:true,children:[],dataset:{},append(child){this.children.push(child);},addEventListener(name,callback){this[name]=callback;}};}
-const controls={"#accountSessionRows":{replaceChildren(){rows.length=0;},insertRow(){const row={cells:[],insertCell(){const cell=element();this.cells.push(cell);return cell;}};rows.push(row);return row;}}};
-const document={querySelector(key){return controls[key] ||= element();},createElement:element};
 let requests=[],result={status:"ok",loggedOut:false};
 async function api(path,options){requests.push({path,options});if(nextError)throw nextError;return path.endsWith("logout")?result:[{id:"safe-id",client:"<script>Client</script>",lastIp:"127.0.0.1",signedInAt:2000000000,lastActiveAt:2000000001,current:true},{id:"second",client:"Unknown client",lastIp:null,current:false}];}
 async function check(){
@@ -167,12 +158,12 @@ async function check(){
  pending[0]([{id:"revoked",client:"Old",current:false}]);await older;
  assert.equal(rows.length,0,"Late refresh must not reappear after newer state");
 }
-''')
+'''
+        runNodeCheck(harness + functions)
 
     def testBackgroundOptionIsExplicitAndDoesNotLeak(self):
-        source = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        function = "async function api" + source.split("async function api", 1)[1].split("\n}\n", 1)[0] + "\n}"
-        self.javascript(function, r'''
+        function = appScript("async function api", "\n}\n") + "\n}"
+        harness = r'''
 const assert=require("node:assert/strict");
 let confirmationAccepted=true;const confirmations=[];function confirm(message){confirmations.push(message);return confirmationAccepted;}
 let browserSession={csrfToken:"csrf",ledgerId:"ledger"},offlineMode=false,offlineRecovery=false,lifecycleReady=false;
@@ -187,17 +178,15 @@ async function check(){
  assert.equal(requests[0].background,undefined);
  assert.equal(requests[0].headers["X-CSRF-Token"],"csrf");
 }
-''')
+'''
+        runNodeCheck(harness + function)
 
 class NotificationFrontendTests(unittest.TestCase):
     def testNotificationDevicesRemovalAndStaleRefresh(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Set NODE_BINARY for browser-handler tests")
-        source = Path("app.js").read_text()
-        functions = "const deviceLabelStatusTimers" + source.split("const deviceLabelStatusTimers", 1)[1].split("function accountSessionTime", 1)[0]
-        functions += "let accountNotificationsRequestSequence" + source.split("let accountNotificationsRequestSequence", 1)[1].split("async function loadMyAccount", 1)[0]
-        harness = r'''
+        functions = appFunction("actionButton")
+        functions += appScript("const deviceLabelStatusTimers", "function accountSessionTime")
+        functions += appScript("let accountNotificationsRequestSequence", "async function loadMyAccount")
+        harness = deviceTableHarness("#accountNotificationRows") + r'''
 const assert=require("node:assert/strict");
 let confirmationAccepted=true;const confirmations=[];function confirm(message){confirmations.push(message);return confirmationAccepted;}
 let browserSession={ledgerId:null},pushRefreshes=0,nextError;
@@ -206,10 +195,6 @@ function setTimeout(callback,delay){timers.set(++timerId,{callback,delay});retur
 function clearTimeout(id){timers.delete(id);}
 async function refreshPushSettings(){pushRefreshes++;}
 async function loadAccountSessions(){}
-const rows=[];
-function element(){return {textContent:"",disabled:false,isConnected:true,children:[],dataset:{},append(...children){this.children.push(...children);},reset(){this.resetCount=(this.resetCount||0)+1;},close(){this.closed=true;},addEventListener(name,callback){this[name]=callback;}};}
-const controls={"#accountNotificationRows":{replaceChildren(){rows.length=0;},insertRow(){const row={cells:[],insertCell(){const cell=element();this.cells.push(cell);return cell;}};rows.push(row);return row;}}};
-const document={querySelector(key){return controls[key] ||= element();},createElement:element};
 let requests=[],enrollments=[{id:"safe-id",client:"<script>Client</script>",ledgerName:"<script>Ledger</script>",label:"<script>Tablet</script>",current:true,sessionStatus:"signed-in"}];
 async function api(path,options){requests.push({path,options});if(nextError)throw nextError;return path.endsWith("disable")?{status:"ok"}:enrollments;}
 async function check(){
@@ -268,15 +253,10 @@ async function check(){
  assert.equal(rows.length,0);
 }
 '''
-        result = subprocess.run([nodePath, "-e", harness + functions + "\ncheck().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNodeCheck(harness + functions)
 
     def testCurrentLedgerEnrollmentAndTableRefresh(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Set NODE_BINARY for browser-handler tests")
-        source = Path("app.js").read_text()
-        functions = "async function refreshPushSettings" + source.split("async function refreshPushSettings", 1)[1].split('if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener', 1)[0]
+        functions = appScript("async function refreshPushSettings", 'if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener')
         harness = r'''
 const assert=require("node:assert/strict");
 const browserSession={role:"member",ledgerId:"one",ledgers:[{id:"one",label:"<Household>"}]};
@@ -309,15 +289,10 @@ async function check(){
  OfflineFinance.policy.pushNotificationsEnabled=false;await refreshPushSettings();assert.equal(controls["#enablePushButton"].hidden,true);
 }
 '''
-        result = subprocess.run([nodePath, "-e", harness + functions + "\ncheck().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNodeCheck(harness + functions)
 
     def testPermissionRevocationCleanupGuardsRetryAndCoalescing(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Set NODE_BINARY for browser-handler tests")
-        source = Path("app.js").read_text()
-        functions = "let notificationPermissionCheckPromise" + source.split("let notificationPermissionCheckPromise", 1)[1].split("async function refreshPushSettings", 1)[0]
+        functions = appScript("let notificationPermissionCheckPromise", "async function refreshPushSettings")
         harness = r'''
 const assert=require("node:assert/strict");
 let browserSession={userId:9,role:"auditor",ledgerId:null},offlineMode=false,currentPath="/settings";
@@ -350,8 +325,7 @@ async function check(){
  currentPath="/transactions";await reconcileNotificationPermission();assert.equal(tableRefreshes,4);assert.equal(requests.length,6);
 }
 '''
-        result = subprocess.run([nodePath, "-e", harness + functions + "\ncheck().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNodeCheck(harness + functions)
 
 class RecoveryFrontendTests(unittest.TestCase):
     def render(self, mode, recoveryEnabled=True, fields=None, message=""):
@@ -393,9 +367,6 @@ class RecoveryFrontendTests(unittest.TestCase):
         self.assertNotIn("<form", complete)
 
     def testResetFragmentTransferRemovalAndNoTokenRefresh(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Set NODE_BINARY for reset fragment handler checks")
         source = Path("authentication.js").read_text()
         function = "function preparePasswordReset" + source.split("function preparePasswordReset", 1)[1].split("preparePasswordReset();", 1)[0]
         harness = r'''
@@ -426,8 +397,7 @@ async function check(){
  form=null;preparePasswordReset();
 }
 '''
-        result = subprocess.run([nodePath, "-e", harness + function + "\ncheck().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNodeCheck(harness + function)
 
 
 if __name__ == "__main__":

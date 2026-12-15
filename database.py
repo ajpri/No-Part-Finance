@@ -14,6 +14,7 @@ import secrets
 import time
 import unicodedata
 from calendar import monthrange
+from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -21,7 +22,7 @@ from pathlib import Path
 from uuid import uuid4
 
 
-schemaVersion = 32
+schemaVersion = 33
 
 ledgerCurrencyOptions = {
     "USD": ("US dollar", "$"),
@@ -34,12 +35,12 @@ ledgerCurrencyOptions = {
     "MXN": ("Mexican peso", "MX$"),
 }
 ledgerLocaleOptions = {
-    "en-US": ("English (United States)", ",", ".", False, "%Y-%m-%d"),
-    "en-GB": ("English (United Kingdom)", ",", ".", False, "%d/%m/%Y"),
-    "en-CA": ("English (Canada)", ",", ".", False, "%Y-%m-%d"),
-    "en-AU": ("English (Australia)", ",", ".", False, "%d/%m/%Y"),
-    "de-DE": ("German (Germany)", ".", ",", True, "%d.%m.%Y"),
-    "fr-FR": ("French (France)", "\u202f", ",", True, "%d/%m/%Y"),
+    "en-US": ("English (United States)", ",", ".", False),
+    "en-GB": ("English (United Kingdom)", ",", ".", False),
+    "en-CA": ("English (Canada)", ",", ".", False),
+    "en-AU": ("English (Australia)", ",", ".", False),
+    "de-DE": ("German (Germany)", ".", ",", True),
+    "fr-FR": ("French (France)", "\u202f", ",", True),
 }
 ledgerPreferenceDefaults = {"displayCurrency": "USD", "fiscalYearStartMonth": 1, "locale": "en-US"}
 
@@ -283,31 +284,21 @@ def saveLedgerPreferences(connection, preferences):
 
 def formatLedgerNumber(hundredths, preferences=None, *, grouped=True):
     locale = preferences["locale"] if preferences else "en-US"
-    _, separator, decimal, _, _ = ledgerLocaleOptions[locale]
+    _, separator, decimal, _ = ledgerLocaleOptions[locale]
     whole, fraction = divmod(abs(hundredths), 100)
     digits = f"{whole:,}".replace(",", separator) if grouped else str(whole)
     return f"{'-' if hundredths < 0 else ''}{digits}{decimal}{fraction:02d}"
 
 
-def formatLedgerMoney(cents, preferences=None, signed=False):
+def formatLedgerMoney(cents, preferences=None):
     if cents is None:
         return "—"
     number = formatLedgerNumber(abs(cents), preferences)
-    sign = "-" if cents < 0 else "+" if signed and cents > 0 else ""
+    sign = "-" if cents < 0 else ""
     symbol = preferences["currencySymbol"] if preferences else "$"
     if preferences and preferences["currencyAfterAmount"]:
         return f"{sign}{number}\u00a0{symbol.strip()}"
     return f"{sign}{symbol}{number}"
-
-
-def formatLedgerDate(value, preferences):
-    if not value or preferences["locale"] == "en-US":
-        return value
-    try:
-        day = date.fromisoformat(value)
-    except ValueError:
-        return value
-    return day.strftime(ledgerLocaleOptions[preferences["locale"]][4])
 
 
 def localTimestamp(timestamp, includeOffset=False):
@@ -322,11 +313,7 @@ def hasTable(connection, table):
     return connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone() is not None
 
 
-def isUnpublishedVersion33(connection, version):
-    return version == 33 and hasTable(connection, "dailyBackupState") and hasTable(connection, "deviceLabels")
-
-
-def initializeDatabase(databasePath, *, allowUnpublishedVersion33=False):
+def initializeDatabase(databasePath):
     """Create or upgrade the schema without changing user-owned configuration."""
     databasePath = Path(databasePath)
     databasePath.parent.mkdir(parents=True, exist_ok=True)
@@ -338,8 +325,7 @@ def initializeDatabase(databasePath, *, allowUnpublishedVersion33=False):
         hasSchema = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts'"
         ).fetchone()
-        normalizeDraft = allowUnpublishedVersion33 and hasSchema and isUnpublishedVersion33(connection, currentVersion)
-        if currentVersion > schemaVersion and not normalizeDraft:
+        if currentVersion > schemaVersion:
             raise RuntimeError(
                 f"Database schema version {currentVersion} is newer than supported version {schemaVersion}"
             )
@@ -349,9 +335,18 @@ def initializeDatabase(databasePath, *, allowUnpublishedVersion33=False):
         ).fetchone()
         # An early 26.12 draft used 32 for daily-backup tracking alone.
         needsVersion32 = schemaVersion >= 32 and (
-            currentVersion < 32 or normalizeDraft or (currentVersion == 32 and version32SchemaNeedsCompletion(connection))
+            currentVersion < 32 or (currentVersion in (32, 33) and version32SchemaNeedsCompletion(connection))
         )
-        if hasSchema and (currentVersion < schemaVersion or needsSessionSchema or needsVersion32):
+        needsVersion33 = schemaVersion >= 33 and (currentVersion < 33 or needsVersion32 or version33SchemaNeedsCompletion(connection))
+        needsBrowserIds = schemaVersion >= 33 and (needsVersion33 or not hasTable(connection, "browserRecordIds"))
+        needsUuidKeys = schemaVersion >= 33 and (not hasSchema or any(
+            not recordUsesUuids(connection, table) for table in uuidKeyTables
+        ))
+        simulatorColumns = {row["name"] for row in connection.execute("PRAGMA table_info(simulatorRows)")}
+        needsSimulatorTemplateSelection = schemaVersion >= 33 and "selectedTemplateId" not in simulatorColumns
+        needsSimulatorGoalAllocation = schemaVersion >= 33 and "executedAllocationCents" not in simulatorColumns
+        if hasSchema and (currentVersion < schemaVersion or needsSessionSchema or needsVersion32 or needsVersion33
+                          or needsBrowserIds or needsUuidKeys or needsSimulatorTemplateSelection or needsSimulatorGoalAllocation):
             integrityResult = connection.execute("PRAGMA integrity_check").fetchone()[0]
             if integrityResult != "ok":
                 raise RuntimeError(f"Pre-migration database integrity check failed: {integrityResult}")
@@ -360,8 +355,7 @@ def initializeDatabase(databasePath, *, allowUnpublishedVersion33=False):
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             candidateBackupPath = backupsDirectory / f"pre-migration-v{currentVersion}-to-v{schemaVersion}-{timestamp}.db"
             try:
-                backupConnection = sqlite3.connect(candidateBackupPath)
-                try:
+                with closing(sqlite3.connect(candidateBackupPath)) as backupConnection:
                     connection.backup(backupConnection)
                     clearBrowserSessionsFromBackup(backupConnection)
                     backupIntegrity = backupConnection.execute("PRAGMA integrity_check").fetchall()
@@ -371,8 +365,6 @@ def initializeDatabase(databasePath, *, allowUnpublishedVersion33=False):
                     ).fetchone()
                     if backupIntegrity != [("ok",)] or backupVersion != currentVersion or not backupHasSchema:
                         raise RuntimeError("Pre-migration backup verification failed")
-                finally:
-                    backupConnection.close()
             except Exception:
                 logging.exception("Pre-migration backup creation or verification failed: %s", candidateBackupPath)
                 raise
@@ -462,7 +454,26 @@ def initializeDatabase(databasePath, *, allowUnpublishedVersion33=False):
                 connection.execute("BEGIN IMMEDIATE")
                 migrateBrowserSessions(connection)
         if needsVersion32:
-            migrateToVersion32(connection)
+            migrateToVersion32(connection, recordVersion=currentVersion < 33)
+            installLedgerContext(connection)
+        if needsVersion33:
+            migrateToVersion33(connection)
+            installLedgerContext(connection)
+        elif needsBrowserIds:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                installBrowserRecordIds(connection)
+        if needsUuidKeys:
+            migrateUuidKeys(connection)
+            installLedgerContext(connection)
+        if needsSimulatorTemplateSelection or needsSimulatorGoalAllocation:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if needsSimulatorTemplateSelection:
+                    connection.execute("""ALTER TABLE simulatorRows ADD COLUMN selectedTemplateId TEXT
+                        REFERENCES transactionTemplates(id) ON DELETE SET NULL""")
+                if needsSimulatorGoalAllocation:
+                    addSimulatorGoalAllocation(connection)
             installLedgerContext(connection)
         connection.commit()
         foreignKeyFailure = connection.execute("PRAGMA foreign_key_check").fetchone()
@@ -474,12 +485,10 @@ def initializeDatabase(databasePath, *, allowUnpublishedVersion33=False):
         connection.rollback()
         if backupPath is not None:
             try:
-                restoreConnection = sqlite3.connect(f"{backupPath.resolve().as_uri()}?mode=ro", uri=True)
-                try:
+                restoreUri = f"{backupPath.resolve().as_uri()}?mode=ro"
+                with closing(sqlite3.connect(restoreUri, uri=True)) as restoreConnection:
                     restoreConnection.backup(connection)
                     connection.commit()
-                finally:
-                    restoreConnection.close()
             except Exception as recoveryError:
                 logging.exception("Database upgrade failed (%s); recovery also failed; verified backup retained: %s", upgradeError, backupPath)
                 raise RuntimeError(
@@ -994,6 +1003,45 @@ def accountBalances(connection, activeOnly=False, accountIds=None):
     ).fetchall()
 
 
+uuidPattern = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def isRecordUuid(value):
+    return type(value) is str and uuidPattern.fullmatch(value) is not None
+
+
+uuidKeyTables = frozenset({
+    "accounts", "categories", "transactions", "transactionTemplates", "sinkingFundPlans",
+    "flexibleCategoryBudgets", "expectedIncomePlans", "plannedCreditPayments", "simulatorPlans",
+    "simulatorRows", "savingsGoals", "pendingSubmissions", "integrationSecrets", "users",
+    "auditEvents", "userEvents", "sharingInvitations", "ownershipTransfers", "pushSubscriptions",
+    "dailyBackupState", "pushConfiguration",
+})
+
+
+def recordUsesUuids(connection, table):
+    return any(row["name"] == "id" and row["type"] == "TEXT"
+               for row in connection.execute("SELECT name, type FROM pragma_table_info(?)", (table,)))
+
+
+def recordIdentifier(connection, table, value, errorMessage, *, optional=False):
+    if optional and value in (None, ""):
+        return None
+    if isRecordUuid(value):
+        return value
+    if not recordUsesUuids(connection, table):
+        return integerFieldValue(value, errorMessage, optional=optional)
+    raise ValidationError(errorMessage)
+
+
+def accountIdentifier(connection, value, errorMessage="Account ID must be a UUID", *, optional=False):
+    return recordIdentifier(connection, "accounts", value, errorMessage, optional=optional)
+
+
+def categoryIdentifier(connection, value, errorMessage="Category ID must be a UUID", *, optional=False):
+    return recordIdentifier(connection, "categories", value, errorMessage, optional=optional)
+
+
 def integerFieldValue(rawValue, errorMessage, optional=False):
     if optional and rawValue in (None, ""):
         return None
@@ -1015,7 +1063,7 @@ def getAccount(connection, accountId, activeRequired=False, *, field="accountId"
     if accountId in (None, ""):
         raise ValidationError("Choose an account." if label == "Account" else f"{label} is required.", field=field)
     try:
-        accountId = integerFieldValue(accountId, f"{label} is unavailable.")
+        accountId = accountIdentifier(connection, accountId, f"{label} is unavailable.")
     except ValidationError as error:
         raise ValidationError(str(error), field=field) from error
     account = connection.execute(
@@ -1028,19 +1076,17 @@ def getAccount(connection, accountId, activeRequired=False, *, field="accountId"
     return account
 
 
-def getSelectableCategory(connection, categoryId, allowArchived=False):
+def categoryWithChildrenFlag(connection, categoryId):
     requireLedger(connection)
-    categoryId = integerFieldValue(categoryId, "Category ID must be an integer", optional=True)
-    category = connection.execute(
-        """
-        SELECT c.*, EXISTS(
-            SELECT 1 FROM scopedcategories AS child WHERE child.parentCategoryId = c.id
-        ) AS hasChildren
-        FROM scopedcategories AS c
-        WHERE c.id = ?
-        """,
-        (categoryId,),
+    categoryId = categoryIdentifier(connection, categoryId, optional=True)
+    return connection.execute(
+        """SELECT c.*, EXISTS(SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id) AS hasChildren
+           FROM scopedcategories c WHERE c.id = ?""", (categoryId,)
     ).fetchone()
+
+
+def getSelectableCategory(connection, categoryId, allowArchived=False):
+    category = categoryWithChildrenFlag(connection, categoryId)
     if not category:
         raise ValidationError("Category is unavailable.", field="categoryId")
     if not allowArchived and not category["active"]:
@@ -1076,105 +1122,116 @@ def prepareTransaction(connection, accountId, transactionDate, description, cate
     )
 
 
-def createTransaction(connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned=False):
+def transactionMovement(values):
+    accountId, _, _, cents, _, _ = values
+    return accountId, cents
+
+
+def transferMovements(values):
+    fromId, toId, _, _, cents = values
+    return [(fromId, -cents), (toId, cents)]
+
+
+def insertTransaction(connection, values):
     requireLedger(connection)
-    transactionValues = prepareTransaction(
-        connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned
-    )
+    return connection.execute(
+        """INSERT INTO transactions (accountId, date, description, amountCents, categoryId, pinned)
+           VALUES (?, ?, ?, ?, ?, ?) RETURNING id""", values,
+    ).fetchone()["id"]
+
+
+def postTransaction(connection, values, goalChoice):
+    movement = transactionMovement(values)
+    applyPostingGoals(connection, [movement], [(*movement, goalChoice)])
+    return insertTransaction(connection, values)
+
+
+def createTransaction(connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned=False, *, goalChoice=None):
+    requireLedger(connection)
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        getSelectableCategory(connection, transactionValues[4])
-        cursor = connection.execute(
-            """
-            INSERT INTO transactions (accountId, date, description, amountCents, categoryId, pinned)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            transactionValues,
+        transactionValues = prepareTransaction(
+            connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned
         )
-    return cursor.lastrowid
+        return postTransaction(connection, transactionValues, goalChoice)
 
 
-def createTransactionWithReimbursement(
-    connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned,
-    reimbursementAccountId, reimbursementDate, reimbursementDescription, reimbursementAmount,
-):
-    requireLedger(connection)
-    expenseValues = prepareTransaction(
-        connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned
-    )
+def prepareReimbursement(connection, expenseCategoryId, accountId, transactionDate, description, amount):
     expenseCategory = connection.execute(
-        "SELECT name, offerReimbursement FROM scopedcategories WHERE id = ?", (expenseValues[4],)
+        "SELECT offerReimbursement FROM scopedcategories WHERE id = ?", (expenseCategoryId,)
     ).fetchone()
     if not expenseCategory["offerReimbursement"]:
         raise ValidationError("Reimbursement shortcut is not enabled for this category")
     reimbursementCategory = connection.execute(
-        """SELECT c.id FROM scopedapplicationSettings AS s JOIN scopedcategories AS c ON c.id = CAST(s.value AS INTEGER)
+        """SELECT c.id FROM scopedapplicationSettings AS s JOIN scopedcategories AS c ON c.id = s.value
            WHERE s.key = 'reimbursementCategoryId' AND c.active = 1 AND c.reportingRole = 'income'
              AND c.parentCategoryId IS NULL
              AND NOT EXISTS (SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id)"""
     ).fetchone()
     if not reimbursementCategory:
         raise ValidationError("Select a valid Reimbursement Category in Settings")
-    reimbursementValues = prepareTransaction(
-        connection, reimbursementAccountId, reimbursementDate, reimbursementDescription,
-        reimbursementCategory["id"], reimbursementAmount, reimbursement=True,
+    return prepareTransaction(
+        connection, accountId, transactionDate, description,
+        reimbursementCategory["id"], amount, reimbursement=True,
     )
+
+
+def createTransactionWithReimbursement(
+    connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned,
+    reimbursementAccountId, reimbursementDate, reimbursementDescription, reimbursementAmount, *, goalChoice=None, reimbursementGoalChoice=None,
+):
+    requireLedger(connection)
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        getSelectableCategory(connection, expenseValues[4])
-        getSelectableCategory(connection, reimbursementValues[4])
-        cursors = []
-        for transactionValues in (expenseValues, reimbursementValues):
-            cursors.append(connection.execute(
-                """
-                INSERT INTO transactions
-                    (accountId, date, description, amountCents, categoryId, pinned)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                transactionValues,
-            ))
-    return cursors[0].lastrowid, cursors[1].lastrowid
+        expenseValues = prepareTransaction(
+            connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned
+        )
+        reimbursementValues = prepareReimbursement(
+            connection, expenseValues[4], reimbursementAccountId, reimbursementDate, reimbursementDescription, reimbursementAmount,
+        )
+        movements = [transactionMovement(expenseValues), transactionMovement(reimbursementValues)]
+        applyPostingGoals(connection, movements, [(*movements[0], goalChoice), (*movements[1], reimbursementGoalChoice)])
+        return insertTransaction(connection, expenseValues), insertTransaction(connection, reimbursementValues)
 
 
 def createBulkTransactions(connection, transactionRows):
     requireLedger(connection)
     if not isinstance(transactionRows, list):
         raise ValidationError("Bulk rows must be a list")
-    preparedRows = []
-    rowErrors = []
-    for rowNumber, transactionRow in enumerate(transactionRows, 1):
-        if not isinstance(transactionRow, dict):
-            rowErrors.append({"row": rowNumber, "error": "Row must be an object."})
-            continue
-        if any(key in transactionRow for key in ("transferId", "fromAccountId", "toAccountId")):
-            rowErrors.append({"row": rowNumber, "error": "transfers are not supported in Bulk Entry"})
-            continue
-        nonDateValues = [
-            transactionRow.get("accountId"), transactionRow.get("description"),
-            transactionRow.get("categoryId"), transactionRow.get("amount"),
-        ]
-        if not any(str(value or "").strip() for value in nonDateValues):
-            continue
-        try:
-            prepared = prepareTransaction(
-                connection, transactionRow.get("accountId"), transactionRow.get("date"),
-                transactionRow.get("description"), transactionRow.get("categoryId"),
-                transactionRow.get("amount"), False,
-            )
-            if prepared[3] == 0:
-                raise ValidationError("Amount must be nonzero", field="amount")
-            preparedRows.append(prepared)
-        except (ValidationError, TypeError, ValueError) as error:
-            rowErrors.append({"row": rowNumber, "field": getattr(error, "field", None), "error": str(error)})
-    if rowErrors:
-        summary = "; ".join(f"Row {item['row']}: {item['error']}" for item in rowErrors)
-        raise ValidationError(summary, rows=rowErrors)
-    if not preparedRows:
-        raise ValidationError("Enter at least one transaction")
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        for transactionValues in preparedRows:
-            getSelectableCategory(connection, transactionValues[4])
+        preparedRows = []
+        rowErrors = []
+        for rowNumber, transactionRow in enumerate(transactionRows, 1):
+            if not isinstance(transactionRow, dict):
+                rowErrors.append({"row": rowNumber, "error": "Row must be an object."})
+                continue
+            if any(key in transactionRow for key in ("transferId", "fromAccountId", "toAccountId")):
+                rowErrors.append({"row": rowNumber, "error": "transfers are not supported in Bulk Entry"})
+                continue
+            nonDateValues = [
+                transactionRow.get("accountId"), transactionRow.get("description"),
+                transactionRow.get("categoryId"), transactionRow.get("amount"),
+            ]
+            if not any(str(value or "").strip() for value in nonDateValues):
+                continue
+            try:
+                prepared = prepareTransaction(
+                    connection, transactionRow.get("accountId"), transactionRow.get("date"),
+                    transactionRow.get("description"), transactionRow.get("categoryId"),
+                    transactionRow.get("amount"), False,
+                )
+                if prepared[3] == 0:
+                    raise ValidationError("Amount must be nonzero", field="amount")
+                preparedRows.append(prepared)
+            except (ValidationError, TypeError, ValueError) as error:
+                rowErrors.append({"row": rowNumber, "field": getattr(error, "field", None), "error": str(error)})
+        if rowErrors:
+            summary = "; ".join(f"Row {item['row']}: {item['error']}" for item in rowErrors)
+            raise ValidationError(summary, rows=rowErrors)
+        if not preparedRows:
+            raise ValidationError("Enter at least one transaction")
+        applyPostingGoals(connection, [transactionMovement(values) for values in preparedRows])
         connection.executemany(
             """
             INSERT INTO transactions
@@ -1186,38 +1243,43 @@ def createBulkTransactions(connection, transactionRows):
     return len(preparedRows)
 
 
+def requireTransaction(connection, transactionId):
+    row = connection.execute("SELECT * FROM scopedtransactions WHERE id = ?", (transactionId,)).fetchone()
+    if not row:
+        raise ValidationError("Transaction does not exist")
+    return row
+
+
 def updateTransaction(connection, transactionId, accountId, transactionDate, description, categoryId, enteredAmount, pinned=False):
     requireLedger(connection)
-    existing = connection.execute(
-        "SELECT * FROM scopedtransactions WHERE id = ?", (transactionId,)
-    ).fetchone()
-    if not existing:
-        raise ValidationError("Transaction does not exist")
-    if existing["transferId"]:
-        raise ValidationError("Edit linked transfers through the transfer operation")
-    validateDate(transactionDate, field="date")
-    description = requireText(description, "Description", field="description")
-    account = getAccount(connection, accountId)
-    if not account["active"] and account["id"] != existing["accountId"]:
-        raise ValidationError("Account is archived", field="accountId")
-    if account["accountClass"] == "system":
-        raise ValidationError("System Accounts may only be used for transfers")
-    enteredAmountCents = parseMoneyCents(enteredAmount, field="amount")
-    if categoryId in (None, ""):
-        if existing["categoryId"] is not None:
-            raise ValidationError("Choose a category.", field="categoryId")
-        category = None
-        storedAmountCents = enteredAmountCents
-    else:
-        category = getSelectableCategory(
-            connection, categoryId,
-            allowArchived=integerFieldValue(categoryId, "Category ID must be an integer") == existing["categoryId"],
-        )
-        storedAmountCents = storedAmountForCategory(category["reportingRole"], enteredAmountCents)
     with connection:
         connection.execute("BEGIN IMMEDIATE")
+        existing = requireTransaction(connection, transactionId)
+        if existing["transferId"]:
+            raise ValidationError("Edit linked transfers through the transfer operation")
+        validateDate(transactionDate, field="date")
+        description = requireText(description, "Description", field="description")
+        account = getAccount(connection, accountId)
+        if not account["active"] and account["id"] != existing["accountId"]:
+            raise ValidationError("Account is archived", field="accountId")
+        if account["accountClass"] == "system":
+            raise ValidationError("System Accounts may only be used for transfers")
+        enteredAmountCents = parseMoneyCents(enteredAmount, field="amount")
+        if categoryId in (None, ""):
+            if existing["categoryId"] is not None:
+                raise ValidationError("Choose a category.", field="categoryId")
+            category = None
+            storedAmountCents = enteredAmountCents
+        else:
+            category = getSelectableCategory(
+                connection, categoryId,
+                allowArchived=categoryIdentifier(connection, categoryId) == existing["categoryId"],
+            )
+            storedAmountCents = storedAmountForCategory(category["reportingRole"], enteredAmountCents)
         if category is not None:
             getSelectableCategory(connection, category["id"], allowArchived=category["id"] == existing["categoryId"])
+        if category is not None:
+            applyPostingGoals(connection, [(existing["accountId"], -existing["amountCents"]), (account["id"], storedAmountCents)])
         connection.execute(
             """
             UPDATE transactions
@@ -1231,17 +1293,18 @@ def updateTransaction(connection, transactionId, accountId, transactionDate, des
 
 def deleteTransaction(connection, transactionId):
     requireLedger(connection)
-    existing = connection.execute(
-        "SELECT transferId FROM scopedtransactions WHERE id = ?", (transactionId,)
-    ).fetchone()
-    if not existing:
-        raise ValidationError("Transaction does not exist")
     with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing = requireTransaction(connection, transactionId)
         linkedIds = [transactionId]
         if existing["transferId"]:
-            linkedIds = [row[0] for row in connection.execute(
-                "SELECT id FROM scopedtransactions WHERE transferId = ?", (existing["transferId"],)
-            )]
+            posted = connection.execute(
+                "SELECT id, accountId, amountCents FROM scopedtransactions WHERE transferId = ?", (existing["transferId"],)
+            ).fetchall()
+            linkedIds = [row["id"] for row in posted]
+            applyPostingGoals(connection, [(row["accountId"], -row["amountCents"]) for row in posted])
+        elif existing["categoryId"] is not None:
+            applyPostingGoals(connection, [(existing["accountId"], -existing["amountCents"])])
         connection.executemany(
             "UPDATE simulatorRows SET executed = 0, executedTransactionId = NULL WHERE ledgerId = currentLedgerId() AND (executedTransactionId = ?)",
             ((linkedId,) for linkedId in linkedIds),
@@ -1292,50 +1355,59 @@ def insertTransfer(connection, values, transferId=None):
     fromId, toId, transactionDate, description, amountCents = values
     transferId = transferId or str(uuid4())
     statement = "INSERT INTO transactions (accountId, date, description, amountCents, categoryId, transferId) VALUES (?, ?, ?, ?, NULL, ?)"
-    sourceCursor = connection.execute(statement, (fromId, transactionDate, description, -amountCents, transferId))
+    sourceId = connection.execute(statement + " RETURNING id", (fromId, transactionDate, description, -amountCents, transferId)).fetchone()["id"]
     connection.execute(statement, (toId, transactionDate, description, amountCents, transferId))
-    return transferId, sourceCursor.lastrowid
+    return transferId, sourceId
 
 
-def createTransfer(connection, transactionDate, fromAccountId, toAccountId, enteredAmount, description="Transfer"):
+def postTransfer(connection, values, fromGoalChoice, toGoalChoice):
+    movements = transferMovements(values)
+    applyPostingGoals(connection, movements, [(*movements[0], fromGoalChoice), (*movements[1], toGoalChoice)])
+    return insertTransfer(connection, values)
+
+
+def createTransfer(connection, transactionDate, fromAccountId, toAccountId, enteredAmount, description="Transfer", *, fromGoalChoice=None, toGoalChoice=None):
     requireLedger(connection)
-    values = prepareTransfer(connection, transactionDate, fromAccountId, toAccountId, enteredAmount, description)
     with connection:
-        return insertTransfer(connection, values)[0]
+        connection.execute("BEGIN IMMEDIATE")
+        values = prepareTransfer(connection, transactionDate, fromAccountId, toAccountId, enteredAmount, description)
+        return postTransfer(connection, values, fromGoalChoice, toGoalChoice)[0]
+
+
+def prepareRevisedTransfer(connection, transactionDate, fromAccountId, toAccountId, enteredAmount, description):
+    # Edits and Simulator recordings validate both IDs before checking account availability.
+    validateDate(transactionDate)
+    description = requireText(description, "Description")
+    amountCents = parseMoneyCents(enteredAmount, positiveOnly=True)
+    selectedFromAccountId = accountIdentifier(connection, fromAccountId, "Transfer Account IDs must be UUIDs")
+    selectedToAccountId = accountIdentifier(connection, toAccountId, "Transfer Account IDs must be UUIDs")
+    if selectedFromAccountId == selectedToAccountId:
+        raise ValidationError("Transfer accounts must be different")
+    return selectedFromAccountId, selectedToAccountId, transactionDate, description, amountCents
 
 
 def updateTransfer(connection, transferId, transactionDate, fromAccountId, toAccountId, enteredAmount, description="Transfer"):
     requireLedger(connection)
-    transferRows = connection.execute(
-        "SELECT * FROM scopedtransactions WHERE transferId = ? ORDER BY amountCents", (transferId,)
-    ).fetchall()
-    if not validTransferRows(transferRows):
-        raise ValidationError("Transfer is incomplete or invalid")
-    validateDate(transactionDate)
-    description = requireText(description, "Description")
-    amountCents = parseMoneyCents(enteredAmount, positiveOnly=True)
-    selectedFromAccountId = integerFieldValue(fromAccountId, "Transfer Account IDs must be integers")
-    selectedToAccountId = integerFieldValue(toAccountId, "Transfer Account IDs must be integers")
-    if selectedFromAccountId == selectedToAccountId:
-        raise ValidationError("Transfer accounts must be different")
-    currentAccountIds = {row["accountId"] for row in transferRows}
-    fromAccount = getAccount(
-        connection, fromAccountId, activeRequired=selectedFromAccountId not in currentAccountIds,
-        field="fromAccountId", label="From Account",
-    )
-    toAccount = getAccount(
-        connection, toAccountId, activeRequired=selectedToAccountId not in currentAccountIds,
-        field="toAccountId", label="To Account",
-    )
-    linkedSimulatorRowIds = [row["id"] for row in connection.execute(
-        "SELECT id FROM scopedsimulatorRows WHERE executedTransactionId IN (?, ?)",
-        (transferRows[0]["id"], transferRows[1]["id"]),
-    )]
     with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        transferRows = connection.execute(
+            "SELECT * FROM scopedtransactions WHERE transferId = ? ORDER BY amountCents", (transferId,)
+        ).fetchall()
+        if not validTransferRows(transferRows):
+            raise ValidationError("Transfer is incomplete or invalid")
+        values = prepareRevisedTransfer(connection, transactionDate, fromAccountId, toAccountId, enteredAmount, description)
+        fromId, toId = values[:2]
+        currentAccountIds = {row["accountId"] for row in transferRows}
+        getAccount(connection, fromId, activeRequired=fromId not in currentAccountIds, field="fromAccountId", label="From Account")
+        getAccount(connection, toId, activeRequired=toId not in currentAccountIds, field="toAccountId", label="To Account")
+        linkedSimulatorRowIds = [row["id"] for row in connection.execute(
+            "SELECT id FROM scopedsimulatorRows WHERE executedTransactionId IN (?, ?)",
+            (transferRows[0]["id"], transferRows[1]["id"]),
+        )]
+        movements = [(row["accountId"], -row["amountCents"]) for row in transferRows]
+        applyPostingGoals(connection, movements + transferMovements(values))
         connection.execute("DELETE FROM transactions WHERE ledgerId = currentLedgerId() AND (transferId = ?)", (transferId,))
-        _, sourceTransactionId = insertTransfer(
-            connection, (fromAccount["id"], toAccount["id"], transactionDate, description, amountCents), transferId
-        )
+        _, sourceTransactionId = insertTransfer(connection, values, transferId)
         if linkedSimulatorRowIds:
             connection.executemany(
                 "UPDATE simulatorRows SET executed = 1, executedTransactionId = ? WHERE ledgerId = currentLedgerId() AND (id = ?)",
@@ -1423,7 +1495,9 @@ def minimumStatus(minimumBalanceCents, cautionPercent, balanceCents, preferences
     return {"state": state, "label": label, "greenThresholdCents": greenThresholdCents}
 
 
-def validateAccountFields(name, accountClass, accountSubtype):
+def validateAccountFields(name, accountClass, accountSubtype, pinnedForSelection=False):
+    if type(pinnedForSelection) is not bool:
+        raise ValidationError("Pin in account selectors must be Boolean")
     name = requireText(name, "Account name")
     if name.casefold() == "external":
         raise ValidationError("External is reserved for the built-in System Account")
@@ -1439,9 +1513,7 @@ def validateAccountFields(name, accountClass, accountSubtype):
 
 def createAccount(connection, name, accountClass, accountSubtype=None, displayOrder=0, openingBalance=None, creditLimit=None, minimumBalance=None, minimumCautionPercent=None, utilizationWarning=None, pinnedForSelection=False):
     requireLedger(connection)
-    if type(pinnedForSelection) is not bool:
-        raise ValidationError("Pin in account selectors must be Boolean")
-    name, accountSubtype = validateAccountFields(name, accountClass, accountSubtype)
+    name, accountSubtype = validateAccountFields(name, accountClass, accountSubtype, pinnedForSelection)
     displayOrder = integerFieldValue(displayOrder, "Display order must be an integer")
     openingAmountCents = 0
     creditLimitCents = creditLimitValue(accountClass, accountSubtype, creditLimit)
@@ -1461,12 +1533,12 @@ def createAccount(connection, name, accountClass, accountSubtype=None, displayOr
                     name, accountClass, accountSubtype, displayOrder, balanceOffsetCents, creditLimitCents,
                     minimumBalanceCents, minimumCautionPercent, utilizationWarningBasisPoints, pinnedForSelection
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
                 """,
                 (name, accountClass, accountSubtype, displayOrder, openingAmountCents, creditLimitCents,
                  minimumBalanceCents, minimumCautionPercent, utilizationWarningBasisPoints, int(pinnedForSelection)),
             )
-            accountId = cursor.lastrowid
+            accountId = cursor.fetchone()["id"]
         return accountId
     except sqlite3.IntegrityError as error:
         raise ValidationError("Account name must be unique") from error
@@ -1481,9 +1553,7 @@ def updateAccount(connection, accountId, name, accountClass, accountSubtype=None
         raise ValidationError("Archived Accounts cannot be pinned")
     if existingAccount["accountClass"] == "system":
         raise ValidationError("System Accounts are managed by No Part Finance and cannot be modified")
-    if type(pinnedForSelection) is not bool:
-        raise ValidationError("Pin in account selectors must be Boolean")
-    name, accountSubtype = validateAccountFields(name, accountClass, accountSubtype)
+    name, accountSubtype = validateAccountFields(name, accountClass, accountSubtype, pinnedForSelection)
     creditLimitCents = creditLimitValue(accountClass, accountSubtype, creditLimit)
     utilizationWarningBasisPoints = utilizationWarningValue(accountClass, accountSubtype, creditLimitCents, utilizationWarning)
     minimumBalanceCents, minimumCautionPercent = cashMinimumValues(accountClass, minimumBalance, minimumCautionPercent)
@@ -1493,7 +1563,7 @@ def updateAccount(connection, accountId, name, accountClass, accountSubtype=None
     ).fetchone():
         raise ValidationError("Archive or remove the active Sinking Fund plan before archiving this account")
     if not active and connection.execute(
-        """SELECT 1 FROM scopedexpectedIncomePlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
+        """SELECT 1 FROM expectedIncomePlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
            WHERE p.active = 1 AND tt.accountId = ?""", (accountId,)
     ).fetchone():
         raise ValidationError("Archive or remove the active expected income plan before archiving this account")
@@ -1546,6 +1616,13 @@ def reconcileAccountBalance(connection, accountId, actualBalance):
     return newOffsetCents, differenceCents
 
 
+def categoryHasActiveSinkingFund(connection, categoryId):
+    return connection.execute(
+        """SELECT 1 FROM scopedsinkingFundPlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
+           WHERE p.active = 1 AND tt.categoryId = ?""", (categoryId,)
+    ).fetchone() is not None
+
+
 def validateRollupParent(connection, parentCategoryId):
     requireLedger(connection)
     if not parentCategoryId:
@@ -1564,37 +1641,28 @@ def validateRollupParent(connection, parentCategoryId):
 def createCategory(connection, name, parentCategoryId=None, displayOrder=0, offerReimbursement=False, reportingRole="expense"):
     requireLedger(connection)
     name = requireText(name, "Category name")
-    parentCategoryId = integerFieldValue(parentCategoryId, "Parent Category ID must be an integer", optional=True)
+    parentCategoryId = categoryIdentifier(connection, parentCategoryId, "Parent Category ID must be a UUID", optional=True)
     if reportingRole not in ("expense", "income"):
         raise ValidationError("Reporting role must be Expense or Income")
     if reportingRole == "income" and parentCategoryId:
         raise ValidationError("Income categories must be standalone")
     if parentCategoryId:
-        if connection.execute(
-            """SELECT 1 FROM scopedsinkingFundPlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
-               WHERE p.active = 1 AND tt.categoryId = ?""", (parentCategoryId,)
-        ).fetchone():
+        if categoryHasActiveSinkingFund(connection, parentCategoryId):
             raise ValidationError("Archive or remove the active Sinking Fund plan before making its category a rollup")
         if connection.execute(
             "SELECT 1 FROM scopedflexibleCategoryBudgets WHERE active = 1 AND categoryId = ?", (parentCategoryId,)
         ).fetchone():
             raise ValidationError("Remove the active flexible category budget before making its category a rollup")
-        parent = connection.execute(
-            "SELECT * FROM scopedcategories WHERE id = ?", (parentCategoryId,)
-        ).fetchone()
-        if not parent or parent["parentCategoryId"] is not None or parent["reportingRole"] != "expense":
-            raise ValidationError("Parent must be an existing top-level category")
     try:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             validateRollupParent(connection, parentCategoryId)
             cursor = connection.execute(
-                "INSERT INTO categories (name, parentCategoryId, displayOrder, offerReimbursement, reportingRole) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO categories (name, parentCategoryId, displayOrder, offerReimbursement, reportingRole) VALUES (?, ?, ?, ?, ?) RETURNING id",
                 (name, parentCategoryId, integerFieldValue(displayOrder, "Display order must be an integer"), 1 if offerReimbursement else 0, reportingRole),
             )
-        return cursor.lastrowid
-    except ValidationError:
-        raise
+            categoryId = cursor.fetchone()["id"]
+        return categoryId
     except sqlite3.IntegrityError as error:
         if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
             raise ValidationError("That category name is already in use.", field="name") from error
@@ -1611,8 +1679,8 @@ def updateCategory(connection, categoryId, name, parentCategoryId=None, displayO
     name = requireText(name, "Category name")
     if reportingRole not in ("expense", "income"):
         raise ValidationError("Reporting role must be Expense or Income")
-    parentCategoryId = integerFieldValue(parentCategoryId, "Parent Category ID must be an integer", optional=True)
-    if parentCategoryId == int(categoryId):
+    parentCategoryId = categoryIdentifier(connection, parentCategoryId, "Parent Category ID must be a UUID", optional=True)
+    if parentCategoryId == category["id"]:
         raise ValidationError("A category cannot be its own parent")
     hasChildren = connection.execute(
         "SELECT 1 FROM scopedcategories WHERE parentCategoryId = ? LIMIT 1", (categoryId,)
@@ -1624,34 +1692,21 @@ def updateCategory(connection, categoryId, name, parentCategoryId=None, displayO
         raise ValidationError("Reporting Role cannot change after a category has transactions")
     if reportingRole == "income" and (parentCategoryId or hasChildren):
         raise ValidationError("Income categories must be standalone")
-    referencedByActivePlan = connection.execute(
-        """SELECT 1 FROM scopedsinkingFundPlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
-           WHERE p.active = 1 AND tt.categoryId = ?""", (categoryId,)
-    ).fetchone()
-    if referencedByActivePlan and (not active or reportingRole != "expense" or parentCategoryId):
+    if categoryHasActiveSinkingFund(connection, categoryId) and (not active or reportingRole != "expense" or parentCategoryId):
         raise ValidationError("Archive or remove the active Sinking Fund plan before changing this category")
     if connection.execute(
         "SELECT 1 FROM scopedflexibleCategoryBudgets WHERE active = 1 AND categoryId = ?", (categoryId,)
     ).fetchone() and (not active or reportingRole != "expense" or parentCategoryId or hasChildren):
         raise ValidationError("Remove the active flexible category budget before changing this category")
     if connection.execute(
-        """SELECT 1 FROM scopedexpectedIncomePlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
+        """SELECT 1 FROM expectedIncomePlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
            WHERE p.active = 1 AND tt.categoryId = ?""", (categoryId,)
     ).fetchone() and (not active or reportingRole != "income" or parentCategoryId or hasChildren):
         raise ValidationError("Archive or remove the active expected income plan before changing this category")
-    if parentCategoryId and connection.execute(
-        """SELECT 1 FROM scopedsinkingFundPlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
-           WHERE p.active = 1 AND tt.categoryId = ?""", (parentCategoryId,)
-    ).fetchone():
+    if parentCategoryId and categoryHasActiveSinkingFund(connection, parentCategoryId):
         raise ValidationError("Archive or remove the active Sinking Fund plan before making its category a rollup")
     if parentCategoryId and hasChildren:
         raise ValidationError("A rollup category cannot become a child")
-    if parentCategoryId:
-        parent = connection.execute(
-            "SELECT * FROM scopedcategories WHERE id = ?", (parentCategoryId,)
-        ).fetchone()
-        if not parent or parent["parentCategoryId"] is not None or parent["reportingRole"] != "expense":
-            raise ValidationError("Parent must be an existing top-level category")
     try:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1664,8 +1719,6 @@ def updateCategory(connection, categoryId, name, parentCategoryId=None, displayO
                 )""",
                 (name, parentCategoryId, integerFieldValue(displayOrder, "Display order must be an integer"), 1 if active else 0, 1 if offerReimbursement else 0, reportingRole, categoryId),
             )
-    except ValidationError:
-        raise
     except sqlite3.IntegrityError as error:
         if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
             raise ValidationError("That category name is already in use.", field="name") from error
@@ -1785,6 +1838,80 @@ def lastYearHasTransactions(connection, today):
         "SELECT 1 FROM scopedtransactions WHERE date BETWEEN ? AND ? LIMIT 1",
         (lastYearStart, lastYearEnd),
     ).fetchone() is not None
+
+
+def expenseBreakdowns(connection, periodStart, periodEnd, categoryResults, accountResults):
+    expenseAccountCategoryRows = connection.execute(
+        """
+        SELECT t.accountId, t.categoryId, -SUM(t.amountCents) AS amountCents
+        FROM scopedtransactions AS t
+        JOIN scopedcategories AS c ON c.id = t.categoryId
+        WHERE t.transferId IS NULL
+          AND c.reportingRole = 'expense'
+          AND t.date BETWEEN ? AND ?
+        GROUP BY t.accountId, t.categoryId
+        """,
+        (periodStart, periodEnd),
+    ).fetchall()
+    categoryById = {row["id"]: row for row in categoryResults}
+    categoryOrder = []
+    for category in [row for row in categoryResults if row["parentCategoryId"] is None]:
+        categoryOrder.append(category["id"])
+        categoryOrder.extend(
+            row["id"] for row in categoryResults if row["parentCategoryId"] == category["id"]
+        )
+    categoryOrderIndex = {categoryId: index for index, categoryId in enumerate(categoryOrder)}
+    accountById = {row["id"]: row for row in accountResults}
+    accountOrderIndex = {row["id"]: index for index, row in enumerate(accountResults)}
+    pairsByAccount = {}
+    pairsByCategory = {}
+    for row in expenseAccountCategoryRows:
+        category = categoryById[row["categoryId"]]
+        parent = categoryById.get(category["parentCategoryId"])
+        account = accountById[row["accountId"]]
+        pairsByAccount.setdefault(row["accountId"], []).append({
+            "id": category["id"],
+            "name": category["name"],
+            "displayName": f"{parent['name']} › {category['name']}" if parent else category["name"],
+            "amountCents": row["amountCents"],
+            "isZero": row["amountCents"] == 0,
+        })
+        pairsByCategory.setdefault(row["categoryId"], []).append({
+            "id": account["id"],
+            "name": account["name"],
+            "active": account["active"],
+            "amountCents": row["amountCents"],
+            "isZero": row["amountCents"] == 0,
+        })
+    expensesByAccountAndCategory = []
+    for account in accountResults:
+        representedCategories = pairsByAccount.get(account["id"], [])
+        if not representedCategories:
+            continue
+        representedCategories.sort(key=lambda row: categoryOrderIndex[row["id"]])
+        expensesByAccountAndCategory.append({
+            "id": account["id"],
+            "name": account["name"],
+            "active": account["active"],
+            "amountCents": sum(row["amountCents"] for row in representedCategories),
+            "categories": representedCategories,
+        })
+    expensesByCategoryAndAccount = []
+    for categoryId in categoryOrder:
+        representedAccounts = pairsByCategory.get(categoryId, [])
+        if not representedAccounts:
+            continue
+        representedAccounts.sort(key=lambda row: accountOrderIndex[row["id"]])
+        category = categoryById[categoryId]
+        parent = categoryById.get(category["parentCategoryId"])
+        expensesByCategoryAndAccount.append({
+            "id": category["id"],
+            "name": category["name"],
+            "displayName": f"{parent['name']} › {category['name']}" if parent else category["name"],
+            "amountCents": sum(row["amountCents"] for row in representedAccounts),
+            "accounts": representedAccounts,
+        })
+    return expensesByAccountAndCategory, expensesByCategoryAndAccount
 
 
 def dashboardReport(connection, period="thisMonth", startDate=None, endDate=None, today=None):
@@ -1923,76 +2050,9 @@ def dashboardReport(connection, period="thisMonth", startDate=None, endDate=None
             "isZero": displayChangeCents == 0,
         })
     balanceChangeGroups = accountChangeGroups(balanceChangeAccountResults)
-    expenseAccountCategoryRows = connection.execute(
-        """
-        SELECT t.accountId, t.categoryId, -SUM(t.amountCents) AS amountCents
-        FROM scopedtransactions AS t
-        JOIN scopedcategories AS c ON c.id = t.categoryId
-        WHERE t.transferId IS NULL
-          AND c.reportingRole = 'expense'
-          AND t.date BETWEEN ? AND ?
-        GROUP BY t.accountId, t.categoryId
-        """,
-        (periodStart, periodEnd),
-    ).fetchall()
-    categoryById = {row["id"]: row for row in categoryResults}
-    categoryOrder = []
-    for category in [row for row in categoryResults if row["parentCategoryId"] is None]:
-        categoryOrder.append(category["id"])
-        categoryOrder.extend(
-            row["id"] for row in categoryResults if row["parentCategoryId"] == category["id"]
-        )
-    categoryOrderIndex = {categoryId: index for index, categoryId in enumerate(categoryOrder)}
-    accountById = {row["id"]: row for row in accountResults}
-    accountOrderIndex = {row["id"]: index for index, row in enumerate(accountResults)}
-    pairsByAccount = {}
-    pairsByCategory = {}
-    for row in expenseAccountCategoryRows:
-        category = categoryById[row["categoryId"]]
-        parent = categoryById.get(category["parentCategoryId"])
-        account = accountById[row["accountId"]]
-        pairsByAccount.setdefault(row["accountId"], []).append({
-            "id": category["id"],
-            "name": category["name"],
-            "displayName": f"{parent['name']} › {category['name']}" if parent else category["name"],
-            "amountCents": row["amountCents"],
-            "isZero": row["amountCents"] == 0,
-        })
-        pairsByCategory.setdefault(row["categoryId"], []).append({
-            "id": account["id"],
-            "name": account["name"],
-            "active": account["active"],
-            "amountCents": row["amountCents"],
-            "isZero": row["amountCents"] == 0,
-        })
-    expensesByAccountAndCategory = []
-    for account in accountResults:
-        representedCategories = pairsByAccount.get(account["id"], [])
-        if not representedCategories:
-            continue
-        representedCategories.sort(key=lambda row: categoryOrderIndex[row["id"]])
-        expensesByAccountAndCategory.append({
-            "id": account["id"],
-            "name": account["name"],
-            "active": account["active"],
-            "amountCents": sum(row["amountCents"] for row in representedCategories),
-            "categories": representedCategories,
-        })
-    expensesByCategoryAndAccount = []
-    for categoryId in categoryOrder:
-        representedAccounts = pairsByCategory.get(categoryId, [])
-        if not representedAccounts:
-            continue
-        representedAccounts.sort(key=lambda row: accountOrderIndex[row["id"]])
-        category = categoryById[categoryId]
-        parent = categoryById.get(category["parentCategoryId"])
-        expensesByCategoryAndAccount.append({
-            "id": category["id"],
-            "name": category["name"],
-            "displayName": f"{parent['name']} › {category['name']}" if parent else category["name"],
-            "amountCents": sum(row["amountCents"] for row in representedAccounts),
-            "accounts": representedAccounts,
-        })
+    expensesByAccountAndCategory, expensesByCategoryAndAccount = expenseBreakdowns(
+        connection, periodStart, periodEnd, categoryResults, accountResults
+    )
     return {
         "periodStart": periodStart,
         "periodEnd": periodEnd,
@@ -2052,12 +2112,12 @@ def insertTemplate(connection, name, account, description, category, amountCents
             """
             INSERT INTO transactionTemplates
                 (name, accountId, description, categoryId, enteredAmountCents, prefillAmount)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?) RETURNING id
             """,
             (name, account["id"] if account else None, description, category["id"] if category else None,
              amountCents, 1 if prefillAmount else 0),
         )
-        return cursor.lastrowid
+        return cursor.fetchone()["id"]
     except sqlite3.IntegrityError as error:
         if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
             raise ValidationError("That template name is already in use.", field="name") from error
@@ -2120,7 +2180,7 @@ def budgetTemplateEditVersion(template):
 
 def saveBudgetPlanTemplate(connection, templateId, draft, linkedTemplateId=None):
     if draft is None:
-        return integerFieldValue(templateId, "Template ID must be an integer", optional=linkedTemplateId is None)
+        return recordIdentifier(connection, "transactionTemplates", templateId, "Template ID must be a UUID", optional=linkedTemplateId is None)
     if not isinstance(draft, dict):
         raise ValidationError("Enter valid template details.", field="templateId")
     if linkedTemplateId is not None and draft.get("linkedTemplateId") != linkedTemplateId:
@@ -2139,7 +2199,7 @@ def saveBudgetPlanTemplate(connection, templateId, draft, linkedTemplateId=None)
     if templateId in (None, ""):
         return insertTemplate(connection, *prepareTemplateValues(connection, *values),
                               prefillAmount=draft.get("prefillAmount", True))
-    templateId = integerFieldValue(templateId, "Template ID must be an integer")
+    templateId = recordIdentifier(connection, "transactionTemplates", templateId, "Template ID must be a UUID")
     template = connection.execute("SELECT * FROM scopedtransactionTemplates WHERE id = ?", (templateId,)).fetchone()
     if not template or draft.get("editVersion") != budgetTemplateEditVersion(template):
         raise SubmissionConflict("This template changed. Refresh Budget and reopen it.")
@@ -2169,7 +2229,7 @@ def deleteTemplate(connection, templateId):
 
 def planningTemplateValues(connection, templateId, reportingRole):
     requireLedger(connection)
-    templateId = integerFieldValue(templateId, "Template ID must be an integer", optional=True)
+    templateId = recordIdentifier(connection, "transactionTemplates", templateId, "Template ID must be a UUID", optional=True)
     template = connection.execute(
         """SELECT tt.*, a.active AS accountActive, c.active AS categoryActive, c.reportingRole,
                   EXISTS(SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id) AS hasChildren
@@ -2279,12 +2339,7 @@ def applicationSettingInteger(connection, key, defaultValue):
 
 
 def validateFlexibleCategory(connection, categoryId):
-    requireLedger(connection)
-    categoryId = integerFieldValue(categoryId, "Category ID must be an integer", optional=True)
-    category = connection.execute(
-        """SELECT c.*, EXISTS(SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId = c.id) AS hasChildren
-           FROM scopedcategories c WHERE c.id = ?""", (categoryId,)
-    ).fetchone()
+    category = categoryWithChildrenFlag(connection, categoryId)
     if not category or not category["active"] or category["reportingRole"] != "expense" or category["hasChildren"]:
         raise ValidationError("Flexible budgets require an active selectable Expense category")
     return category
@@ -2299,10 +2354,10 @@ def createFlexibleCategoryBudget(connection, categoryId, monthlyTarget):
             connection.execute("BEGIN IMMEDIATE")
             validateFlexibleCategory(connection, categoryId)
             cursor = connection.execute(
-                "INSERT INTO flexibleCategoryBudgets (categoryId, monthlyTargetCents) VALUES (?, ?)",
+                "INSERT INTO flexibleCategoryBudgets (categoryId, monthlyTargetCents) VALUES (?, ?) RETURNING id",
                 (category["id"], targetCents),
             )
-        return cursor.lastrowid
+            return cursor.fetchone()["id"]
     except sqlite3.IntegrityError as error:
         raise ValidationError("A category may have only one active flexible budget") from error
 
@@ -2351,10 +2406,10 @@ def createExpectedIncomePlan(connection, templateId, expectedDate, *, templateDr
         templateId = saveBudgetPlanTemplate(connection, templateId, templateDraft)
         validateCompleteIncomeTemplate(connection, templateId)
         cursor = connection.execute(
-            "INSERT INTO expectedIncomePlans (templateId, expectedDate) VALUES (?, ?)",
+            "INSERT INTO expectedIncomePlans (templateId, expectedDate) VALUES (?, ?) RETURNING id",
             (templateId, expectedDate),
         )
-        return cursor.lastrowid
+        return cursor.fetchone()["id"]
 
 
 def updateExpectedIncomePlan(connection, planId, templateId, expectedDate, active=True, *, templateDraft=None):
@@ -2398,10 +2453,10 @@ def createPlannedCreditPayment(connection, expectedDate, accountId, description,
     amountCents = parseMoneyCents(amount, positiveOnly=True)
     with connection:
         cursor = connection.execute(
-            "INSERT INTO plannedCreditPayments (expectedDate, accountId, description, amountCents) VALUES (?, ?, ?, ?)",
+            "INSERT INTO plannedCreditPayments (expectedDate, accountId, description, amountCents) VALUES (?, ?, ?, ?) RETURNING id",
             (expectedDate, account["id"], description, amountCents),
         )
-    return cursor.lastrowid
+        return cursor.fetchone()["id"]
 
 
 def updatePlannedCreditPayment(connection, planId, expectedDate, accountId, description, amount, active=True):
@@ -2409,7 +2464,7 @@ def updatePlannedCreditPayment(connection, planId, expectedDate, accountId, desc
     if not connection.execute("SELECT 1 FROM scopedplannedCreditPayments WHERE id = ?", (planId,)).fetchone():
         raise ValidationError("Planned credit payment does not exist")
     validateDate(expectedDate)
-    accountId = integerFieldValue(accountId, "Account ID must be an integer")
+    accountId = accountIdentifier(connection, accountId)
     if active:
         validateCreditPaymentAccount(connection, accountId)
     description = requireText(description, "Description")
@@ -2429,22 +2484,53 @@ def deletePlannedCreditPayment(connection, planId):
         raise ValidationError("Planned credit payment does not exist")
 
 
+def addSimulatorGoalAllocation(connection):
+    definition = connection.execute("SELECT sql FROM sqlite_schema WHERE name = 'simulatorRows'").fetchone()[0]
+    definition = definition[definition.index("("):]
+    for old, new in (
+        ("'transfer', 'buffer'", "'transfer', 'buffer', 'goalAllocation'"),
+        ("amountCents > 0", "(amountCents > 0 OR (rowType = 'goalAllocation' AND amountCents < 0))"),
+        ("label TEXT,", """label TEXT,
+            goalId TEXT REFERENCES savingsGoals(id) ON DELETE SET NULL,
+            executedAllocationCents INTEGER CHECK (
+                (executedAllocationCents IS NULL AND (rowType != 'goalAllocation' OR executed = 0)) OR
+                (rowType = 'goalAllocation' AND executed = 1 AND typeof(executedAllocationCents) = 'integer' AND executedAllocationCents != 0)),"""),
+    ):
+        if definition.count(old) != 1:
+            raise RuntimeError("Unexpected Simulator row schema")
+        definition = definition.replace(old, new)
+    definition = definition.rstrip().removesuffix(")") + ", FOREIGN KEY (ledgerId, goalId) REFERENCES savingsGoals(ledgerId, id))"
+    objects = connection.execute("""SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND
+        ((tbl_name = 'simulatorRows' AND type IN ('index', 'trigger')) OR name = 'simulatorTransactionUnlink')
+        ORDER BY rowid""").fetchall()
+    columns = ", ".join(row["name"] for row in connection.execute("PRAGMA table_info(simulatorRows)"))
+    connection.execute("DROP VIEW IF EXISTS temp.scopedsimulatorRows")
+    connection.execute("DROP TRIGGER IF EXISTS simulatorTransactionUnlink")
+    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS savingsGoalsLedgerId ON savingsGoals(ledgerId, id)")
+    connection.execute("CREATE TABLE simulatorRowsNext " + definition)
+    connection.execute(f"INSERT INTO simulatorRowsNext (rowid, {columns}) SELECT rowid, {columns} FROM simulatorRows")
+    connection.execute("DROP TABLE simulatorRows")
+    connection.execute("ALTER TABLE simulatorRowsNext RENAME TO simulatorRows")
+    for row in objects:
+        connection.execute(row["sql"])
+
+
 def createSimulatorPlan(connection, name, planDate, duplicatePlanId=None):
     requireLedger(connection)
     name = requireText(name, "Plan Name")
     validateDate(planDate)
     with connection:
         cursor = connection.execute(
-            "INSERT INTO simulatorPlans (name, planDate) VALUES (?, ?)", (name, planDate)
+            "INSERT INTO simulatorPlans (name, planDate) VALUES (?, ?) RETURNING id", (name, planDate)
         )
-        planId = cursor.lastrowid
+        planId = cursor.fetchone()["id"]
         if duplicatePlanId is not None:
             if not connection.execute("SELECT 1 FROM scopedsimulatorPlans WHERE id = ?", (duplicatePlanId,)).fetchone():
                 raise ValidationError("Source plan does not exist")
             connection.execute(
                 """INSERT INTO simulatorRows
-                   (planId, rowType, rowOrder, fromAccountId, toAccountId, categoryId, label, amountCents, amountMode, executed, executedTransactionId)
-                   SELECT ?, rowType, rowOrder, fromAccountId, toAccountId, categoryId, label, amountCents, amountMode, 0, NULL
+                   (planId, rowType, rowOrder, fromAccountId, toAccountId, categoryId, label, amountCents, amountMode, executed, executedTransactionId, selectedTemplateId, goalId)
+                   SELECT ?, rowType, rowOrder, fromAccountId, toAccountId, categoryId, label, amountCents, amountMode, 0, NULL, selectedTemplateId, goalId
                    FROM scopedsimulatorRows WHERE planId = ? ORDER BY rowOrder, id""",
                 (planId, duplicatePlanId),
             )
@@ -2473,12 +2559,12 @@ def deleteSimulatorPlan(connection, planId):
 
 
 def saveSimulatorRow(connection, planId, rowId, rowType, fromAccountId=None, toAccountId=None,
-                     categoryId=None, label=None, amount=None):
+                     categoryId=None, label=None, amount=None, *, selectedTemplateId=None, goalId=None):
     requireLedger(connection)
-    fromAccountId = integerFieldValue(fromAccountId, "Selected account or category does not exist", optional=True)
-    toAccountId = integerFieldValue(toAccountId, "Selected account or category does not exist", optional=True)
-    categoryId = integerFieldValue(categoryId, "Selected account or category does not exist", optional=True)
-    if rowType not in {"live", "income", "spend", "transfer", "payoff", "buffer"}:
+    fromAccountId = accountIdentifier(connection, fromAccountId, "Selected account or category does not exist", optional=True)
+    toAccountId = accountIdentifier(connection, toAccountId, "Selected account or category does not exist", optional=True)
+    categoryId = categoryIdentifier(connection, categoryId, "Selected account or category does not exist", optional=True)
+    if rowType not in {"live", "income", "spend", "transfer", "payoff", "buffer", "goalAllocation"}:
         raise ValidationError("Type is required")
     payoffMode = rowType == "payoff"
     storedRowType = "transfer" if payoffMode else rowType
@@ -2494,7 +2580,14 @@ def saveSimulatorRow(connection, planId, rowId, rowType, fromAccountId=None, toA
         if existing["executed"]:
             raise ValidationError("Executed rows are read-only")
     fromId = toId = category = rowLabel = amountCents = None
-    if storedRowType == "live":
+    if storedRowType != "goalAllocation":
+        goalId = None
+    if storedRowType == "goalAllocation":
+        goalId = readSavingsGoal(connection, goalId)["id"]
+        amountCents = parseMoneyCents(amount)
+        if not amountCents:
+            raise ValidationError("Enter a nonzero goal allocation.")
+    elif storedRowType == "live":
         account = getAccount(connection, fromAccountId, activeRequired=existing is None or fromAccountId != existing["fromAccountId"])
         if account["accountClass"] != "cash":
             raise ValidationError("Live balance requires a Cash account")
@@ -2506,7 +2599,7 @@ def saveSimulatorRow(connection, planId, rowId, rowType, fromAccountId=None, toA
             raise ValidationError("That Cash account already has a Live balance row")
         fromId = account["id"]
     else:
-        rowLabel = requireText(label, "Label")
+        rowLabel = "Buffer" if rowType == "buffer" and not str(label or "").strip() else requireText(label, "Label")
         amountCents = None if payoffMode else parseMoneyCents(amount, positiveOnly=True)
         if storedRowType == "income":
             account = getAccount(connection, toAccountId, activeRequired=existing is None or toAccountId != existing["toAccountId"])
@@ -2548,11 +2641,25 @@ def saveSimulatorRow(connection, planId, rowId, rowType, fromAccountId=None, toA
                 raise ValidationError(f"{storedRowType.title()} requires a compatible category")
             category = selectedCategory["id"]
     with connection:
+        templateId = recordIdentifier(connection, "transactionTemplates", selectedTemplateId, "Choose a valid Simulator template.", optional=True)
+        if templateId is not None:
+            if storedRowType not in {"income", "spend"}:
+                raise ValidationError("Only Income and Spend rows can keep a template selection.")
+            connection.execute("BEGIN IMMEDIATE")
+            template = connection.execute(
+                """SELECT t.active, c.reportingRole FROM scopedtransactionTemplates t
+                   LEFT JOIN scopedcategories c ON c.id = t.categoryId WHERE t.id = ?""",
+                (templateId,),
+            ).fetchone()
+            retainingSelection = existing and existing["selectedTemplateId"] == templateId and existing["rowType"] == storedRowType
+            requiredRole = "income" if storedRowType == "income" else "expense"
+            if not template or (not retainingSelection and (not template["active"] or template["reportingRole"] not in (None, requiredRole))):
+                raise ValidationError("Choose an active template compatible with this Simulator row.")
         if existing:
             connection.execute(
-                """UPDATE simulatorRows SET rowType=?, fromAccountId=?, toAccountId=?, categoryId=?, label=?, amountCents=?, amountMode=?
+                """UPDATE simulatorRows SET rowType=?, fromAccountId=?, toAccountId=?, categoryId=?, label=?, amountCents=?, amountMode=?, selectedTemplateId=?, goalId=?
                    WHERE ledgerId = currentLedgerId() AND (id=? AND planId=?)""",
-                (storedRowType, fromId, toId, category, rowLabel, amountCents, "payoff" if payoffMode else "fixed", rowId, planId),
+                (storedRowType, fromId, toId, category, rowLabel, amountCents, "payoff" if payoffMode else "fixed", templateId, goalId, rowId, planId),
             )
             return rowId
         nextOrder = connection.execute(
@@ -2560,11 +2667,11 @@ def saveSimulatorRow(connection, planId, rowId, rowType, fromAccountId=None, toA
         ).fetchone()[0]
         cursor = connection.execute(
             """INSERT INTO simulatorRows
-               (planId,rowType,rowOrder,fromAccountId,toAccountId,categoryId,label,amountCents,amountMode)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (planId, storedRowType, nextOrder, fromId, toId, category, rowLabel, amountCents, "payoff" if payoffMode else "fixed"),
+               (planId,rowType,rowOrder,fromAccountId,toAccountId,categoryId,label,amountCents,amountMode,selectedTemplateId,goalId)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
+            (planId, storedRowType, nextOrder, fromId, toId, category, rowLabel, amountCents, "payoff" if payoffMode else "fixed", templateId, goalId),
         )
-    return cursor.lastrowid
+        return cursor.fetchone()["id"]
 
 
 def deleteSimulatorRow(connection, planId, rowId):
@@ -2622,6 +2729,8 @@ def setSimulatorRowExecuted(connection, planId, rowId, executed):
         raise ValidationError("Worksheet row does not exist")
     if row["rowType"] in {"live", "buffer"}:
         raise ValidationError("Planning-only rows do not have execution state")
+    if row["rowType"] == "goalAllocation":
+        raise ValidationError("Apply the allocation to mark this row Executed.")
     if not executed and row["executedTransactionId"] is not None:
         raise ValidationError("Delete the linked ledger event before returning this row to Planned")
     with connection:
@@ -2632,57 +2741,47 @@ def setSimulatorRowExecuted(connection, planId, rowId, executed):
 
 
 def recordSimulatorTransaction(connection, planId, rowId, accountId, transactionDate,
-                               description, categoryId, enteredAmount, pinned=False):
+                               description, categoryId, enteredAmount, pinned=False, *, goalChoice=None):
     requireLedger(connection)
-    row = connection.execute(
-        "SELECT * FROM scopedsimulatorRows WHERE id = ? AND planId = ?", (rowId, planId)
-    ).fetchone()
-    if not row or row["rowType"] not in {"income", "spend"} or row["executed"]:
-        raise ValidationError("Planned Income or Spend row does not exist")
-    transactionValues = prepareTransaction(
-        connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned
-    )
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        getSelectableCategory(connection, transactionValues[4])
-        cursor = connection.execute(
-            "INSERT INTO transactions (accountId,date,description,amountCents,categoryId,pinned) VALUES (?,?,?,?,?,?)",
-            transactionValues,
+        row = connection.execute(
+            "SELECT * FROM scopedsimulatorRows WHERE id = ? AND planId = ?", (rowId, planId)
+        ).fetchone()
+        if not row or row["rowType"] not in {"income", "spend"} or row["executed"]:
+            raise ValidationError("Planned Income or Spend row does not exist")
+        transactionValues = prepareTransaction(
+            connection, accountId, transactionDate, description, categoryId, enteredAmount, pinned
         )
+        transactionId = postTransaction(connection, transactionValues, goalChoice)
         connection.execute(
             "UPDATE simulatorRows SET executed=1, executedTransactionId=? WHERE ledgerId = currentLedgerId() AND (id=? AND planId=?)",
-            (cursor.lastrowid, rowId, planId),
+            (transactionId, rowId, planId),
         )
-    return cursor.lastrowid
+        return transactionId
 
 
 def recordSimulatorTransfer(connection, planId, rowId, transactionDate, fromAccountId,
-                            toAccountId, enteredAmount, description):
+                            toAccountId, enteredAmount, description, *, fromGoalChoice=None, toGoalChoice=None):
     requireLedger(connection)
-    row = connection.execute(
-        "SELECT * FROM scopedsimulatorRows WHERE id = ? AND planId = ?", (rowId, planId)
-    ).fetchone()
-    if not row or row["rowType"] != "transfer" or row["executed"]:
-        raise ValidationError("Planned Transfer, Payment, or Payoff row does not exist")
-    validateDate(transactionDate)
-    description = requireText(description, "Description")
-    amountCents = parseMoneyCents(enteredAmount, positiveOnly=True)
-    selectedFromAccountId = integerFieldValue(fromAccountId, "Transfer Account IDs must be integers")
-    selectedToAccountId = integerFieldValue(toAccountId, "Transfer Account IDs must be integers")
-    if selectedFromAccountId == selectedToAccountId:
-        raise ValidationError("Transfer accounts must be different")
-    fromAccount = getAccount(connection, fromAccountId, activeRequired=True)
-    toAccount = getAccount(connection, toAccountId, activeRequired=True)
     with connection:
-        transferId, sourceTransactionId = insertTransfer(
-            connection, (fromAccount["id"], toAccount["id"], transactionDate, description, amountCents)
-        )
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT * FROM scopedsimulatorRows WHERE id = ? AND planId = ?", (rowId, planId)
+        ).fetchone()
+        if not row or row["rowType"] != "transfer" or row["executed"]:
+            raise ValidationError("Planned Transfer, Payment, or Payoff row does not exist")
+        values = prepareRevisedTransfer(connection, transactionDate, fromAccountId, toAccountId, enteredAmount, description)
+        fromId, toId, _, description, amountCents = values
+        getAccount(connection, fromId, activeRequired=True)
+        getAccount(connection, toId, activeRequired=True)
+        transferId, sourceTransactionId = postTransfer(connection, values, fromGoalChoice, toGoalChoice)
         if row["amountMode"] == "payoff":
             connection.execute(
                 """UPDATE simulatorRows SET rowType='transfer', amountMode='fixed',
                    fromAccountId=?, toAccountId=?, label=?, amountCents=?, executed=1,
                    executedTransactionId=? WHERE ledgerId = currentLedgerId() AND (id=? AND planId=?)""",
-                (fromAccount["id"], toAccount["id"], description, amountCents,
+                (fromId, toId, description, amountCents,
                  sourceTransactionId, rowId, planId),
             )
         else:
@@ -2693,17 +2792,29 @@ def recordSimulatorTransfer(connection, planId, rowId, transactionDate, fromAcco
     return transferId, sourceTransactionId
 
 
+def projectedSavingsGoals(goals, allocationByGoal):
+    projectedGoals = defaultdict(list)
+    for goal in goals:
+        projected = goal["savedCents"] + allocationByGoal[goal["id"]]
+        target = goal["targetCents"]
+        projectedGoals[goal["accountId"]].append({
+            "id": goal["id"], "name": goal["name"], "projectedSavedCents": projected, "targetCents": target,
+            "outsideLimits": projected < 0 or (target is not None and projected > target),
+        })
+    return projectedGoals
+
+
 def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True):
     requireLedger(connection)
     reimbursementSetting = connection.execute(
-        """SELECT c.id FROM scopedapplicationSettings s JOIN scopedcategories c ON c.id=CAST(s.value AS INTEGER)
+        """SELECT c.id FROM scopedapplicationSettings s JOIN scopedcategories c ON c.id=s.value
            WHERE s.key='reimbursementCategoryId' AND c.active=1 AND c.reportingRole='income'
              AND c.parentCategoryId IS NULL
              AND NOT EXISTS (SELECT 1 FROM scopedcategories child WHERE child.parentCategoryId=c.id)"""
     ).fetchone()
     reimbursementCategoryId = reimbursementSetting["id"] if reimbursementSetting else None
     plans = [dict(row) for row in connection.execute(
-        "SELECT * FROM scopedsimulatorPlans ORDER BY planDate, id"
+        "SELECT * FROM simulatorPlans WHERE ledgerId = currentLedgerId() ORDER BY planDate, rowid"
     )]
     if not plans:
         return {"plans": [], "plan": None, "reimbursementCategoryId": reimbursementCategoryId}
@@ -2726,7 +2837,7 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
            WHERE r.planId=?
            ORDER BY CASE WHEN amountMode = 'payoff' THEN 5
                          ELSE CASE rowType WHEN 'live' THEN 1 WHEN 'income' THEN 2 WHEN 'spend' THEN 3
-                                           WHEN 'transfer' THEN 4 WHEN 'buffer' THEN 6 END
+                                           WHEN 'transfer' THEN 4 WHEN 'goalAllocation' THEN 6 WHEN 'buffer' THEN 7 END
                     END, rowOrder, id""",
         (selected["id"],),
     )]
@@ -2744,9 +2855,12 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
            FROM scopedaccounts a LEFT JOIN scopedtransactions t ON t.accountId=a.id GROUP BY a.id"""
     ).fetchall()
     balances = {row["id"]: dict(row) for row in balanceRows}
+    savingsGoals = savingsGoalsSummary(connection, accounts=balanceRows)
+    goalsById = {goal["id"]: goal for goal in savingsGoals["goals"]}
+    allocationByGoal = defaultdict(int)
     accountOrder = []
-    changes = {}
-    bufferCentsByAccount = {}
+    changes = defaultdict(int)
+    bufferCentsByAccount = defaultdict(int)
     liveAccountIds = {
         row["fromAccountId"] for row in rows
         if row["rowType"] == "live" and row["fromAccountId"]
@@ -2782,6 +2896,19 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
                         row["fromAccountId"] = linked["accountId"]
                     row["categoryId"] = linked["categoryId"]
         amount = row["amountCents"] or 0
+        if row["rowType"] == "goalAllocation":
+            goal = goalsById.get(row["goalId"])
+            row["goalUnavailable"] = goal is None
+            row["label"] = goal["name"] if goal else "Goal unavailable"
+            row["goalAccountName"] = goal["accountName"] if goal else None
+            row["effectiveAmountCents"] = row["executedAllocationCents"] if row["executed"] else amount
+            row["amountValue"] = moneyInputValue(row["effectiveAmountCents"])
+            if goal:
+                if not row["executed"]:
+                    allocationByGoal[goal["id"]] += amount
+                if goal["accountId"] not in accountOrder:
+                    accountOrder.append(goal["accountId"])
+            continue
         row["effectiveAmountCents"] = amount
         if row["executed"]:
             continue
@@ -2793,13 +2920,15 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
             if balances[row["fromAccountId"]]["accountClass"] == "cash":
                 liveTotal += balances[row["fromAccountId"]]["balanceCents"]
         elif row["rowType"] == "income":
-            incomeTotal += amount; changes[row["toAccountId"]] = changes.get(row["toAccountId"], 0) + amount
+            incomeTotal += amount
+            changes[row["toAccountId"]] += amount
         elif row["rowType"] == "spend":
-            spendingTotal += amount; changes[row["fromAccountId"]] = changes.get(row["fromAccountId"], 0) - amount
+            spendingTotal += amount
+            changes[row["fromAccountId"]] -= amount
         elif row["rowType"] == "buffer":
             # A Buffer is an allocation margin, not money projected to leave its Cash account.
             spendingTotal += amount
-            bufferCentsByAccount[row["fromAccountId"]] = bufferCentsByAccount.get(row["fromAccountId"], 0) + amount
+            bufferCentsByAccount[row["fromAccountId"]] += amount
         elif row["rowType"] == "transfer":
             fromIsLiveCash = row["fromAccountId"] in liveAccountIds
             toIsLiveCash = row["toAccountId"] in liveAccountIds
@@ -2813,20 +2942,23 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
                     paymentAndCashTransferTotal -= amount
             else:
                 paymentAndCashTransferTotal += amount
-            changes[row["fromAccountId"]] = changes.get(row["fromAccountId"], 0) - amount
-            changes[row["toAccountId"]] = changes.get(row["toAccountId"], 0) + amount
+            changes[row["fromAccountId"]] -= amount
+            changes[row["toAccountId"]] += amount
     # A payoff is derived after every fixed planned change, so it reaches zero
     # without making worksheet row order financially meaningful.
     for row in rows:
         if row["rowType"] != "payoff" or row["executed"]:
             continue
         destinationId = row["toAccountId"]
-        projectedBeforePayoff = balances[destinationId]["balanceCents"] + changes.get(destinationId, 0)
+        projectedBeforePayoff = balances[destinationId]["balanceCents"] + changes[destinationId]
         payoffAmount = max(0, -projectedBeforePayoff)
         row["effectiveAmountCents"] = payoffAmount
         paymentAndCashTransferTotal += payoffAmount
-        changes[row["fromAccountId"]] = changes.get(row["fromAccountId"], 0) - payoffAmount
-        changes[destinationId] = changes.get(destinationId, 0) + payoffAmount
+        changes[row["fromAccountId"]] -= payoffAmount
+        changes[destinationId] += payoffAmount
+    projectedGoals = projectedSavingsGoals(savingsGoals["goals"], allocationByGoal)
+    savingsGoalsCents = sum(goal["projectedSavedCents"] for accountId in liveAccountIds
+                           for goal in projectedGoals.get(accountId, ()))
     results = []
     groupedAccountOrder = sorted(
         accountOrder,
@@ -2838,7 +2970,8 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
     )
     preferences = ledgerPreferences(connection)
     for accountId in groupedAccountOrder:
-        account = balances[accountId]; change = changes.get(accountId, 0)
+        account = balances[accountId]
+        change = changes[accountId]
         if account["accountClass"] == "system":
             continue
         projectedBalanceCents = account["balanceCents"] + change
@@ -2847,8 +2980,13 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
             "plannedChangeCents": change,
             "displayPlannedChangeCents": -change if account["accountClass"] == "credit" else change,
             "projectedBalanceCents": projectedBalanceCents,
-            "bufferCents": bufferCentsByAccount.get(accountId, 0),
+            "bufferCents": bufferCentsByAccount[accountId],
         }
+        if accountId in projectedGoals:
+            result["projectedGoals"] = projectedGoals[accountId]
+            result["projectedUnassignedCents"] = projectedBalanceCents - sum(
+                goal["projectedSavedCents"] for goal in result["projectedGoals"]
+            )
         result["minimumStatus"] = minimumStatus(account["minimumBalanceCents"], account["minimumCautionPercent"], projectedBalanceCents, preferences)
         if account["accountClass"] == "credit" and account["accountSubtype"] == "Credit Card" and account["creditLimitCents"]:
             owedCents = max(0, -projectedBalanceCents)
@@ -2862,8 +3000,17 @@ def simulatorWorkspace(connection, requestedPlanId=None, repairMissingLinks=True
     selected["results"] = results
     selected["totals"] = {"startingCashCents": liveTotal, "plannedIncomeCents": incomeTotal, "plannedSpendingCents": spendingTotal,
                           "transfersPaymentsCents": paymentAndCashTransferTotal,
-                          "unallocatedMoneyCents": liveTotal + incomeTotal - spendingTotal - paymentAndCashTransferTotal}
-    return {"plans": plans, "plan": selected, "reimbursementCategoryId": reimbursementCategoryId}
+                          "savingsGoalsCents": savingsGoalsCents,
+                          "unallocatedMoneyCents": liveTotal + incomeTotal - spendingTotal - paymentAndCashTransferTotal - savingsGoalsCents}
+    return {"plans": plans, "plan": selected, "reimbursementCategoryId": reimbursementCategoryId, "savingsGoals": savingsGoals}
+
+
+def validateSinkingFundFrequency(connection, frequency, *, active, creating):
+    if not isinstance(frequency, str) or frequency not in {"monthly", "quarterly", "yearly"}:
+        raise ValidationError("Frequency must be Monthly, Quarterly, or Yearly", field="frequency")
+    if active and frequency != "monthly" and not connection.execute("SELECT 1 FROM scopedapplicationSettings WHERE key = 'paychecksPerYear'").fetchone():
+        action = "creating" if creating else "activating"
+        raise ValidationError(f"Set Paychecks Per Year before {action} a Sinking Fund plan", field="frequency")
 
 
 def createSinkingFundPlan(connection, templateId, frequency, expectedDate, *, templateDraft=None):
@@ -2871,18 +3018,15 @@ def createSinkingFundPlan(connection, templateId, frequency, expectedDate, *, te
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             requireLedger(connection)
-            if not isinstance(frequency, str) or frequency not in {"monthly", "quarterly", "yearly"}:
-                raise ValidationError("Frequency must be Monthly, Quarterly, or Yearly", field="frequency")
-            if frequency != "monthly" and not connection.execute("SELECT 1 FROM scopedapplicationSettings WHERE key = 'paychecksPerYear'").fetchone():
-                raise ValidationError("Set Paychecks Per Year before creating a Sinking Fund plan", field="frequency")
+            validateSinkingFundFrequency(connection, frequency, active=True, creating=True)
             validateDate(expectedDate, field="expectedDate")
             templateId = saveBudgetPlanTemplate(connection, templateId, templateDraft)
             validateCompleteExpenseTemplate(connection, templateId)
             cursor = connection.execute(
-                "INSERT INTO sinkingFundPlans (templateId, frequency, expectedDate) VALUES (?, ?, ?)",
+                "INSERT INTO sinkingFundPlans (templateId, frequency, expectedDate) VALUES (?, ?, ?) RETURNING id",
                 (templateId, frequency, expectedDate),
             )
-            return cursor.lastrowid
+            return cursor.fetchone()["id"]
     except sqlite3.IntegrityError as error:
         if error.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
             raise ValidationError("A template may have only one active Sinking Fund plan", field="templateId") from error
@@ -2964,10 +3108,7 @@ def updateSinkingFundPlan(connection, planId, templateId, frequency, expectedDat
             plan = connection.execute("SELECT templateId FROM scopedsinkingFundPlans WHERE id = ?", (planId,)).fetchone()
             if not plan:
                 raise ValidationError("Sinking Fund plan does not exist")
-            if not isinstance(frequency, str) or frequency not in {"monthly", "quarterly", "yearly"}:
-                raise ValidationError("Frequency must be Monthly, Quarterly, or Yearly", field="frequency")
-            if active and frequency != "monthly" and not connection.execute("SELECT 1 FROM scopedapplicationSettings WHERE key = 'paychecksPerYear'").fetchone():
-                raise ValidationError("Set Paychecks Per Year before activating a Sinking Fund plan", field="frequency")
+            validateSinkingFundFrequency(connection, frequency, active=active, creating=False)
             validateDate(expectedDate, field="expectedDate")
             templateId = saveBudgetPlanTemplate(connection, templateId, templateDraft, plan["templateId"])
             if active or templateDraft is not None:
@@ -3078,12 +3219,12 @@ def sinkingFundSummary(connection, today=None):
                   a.active AS accountActive, c.name AS categoryName,
                   c.displayOrder AS categoryDisplayOrder, c.parentCategoryId,
                   parent.name AS parentCategoryName
-           FROM scopedsinkingFundPlans p
+           FROM sinkingFundPlans p
            JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
            LEFT JOIN scopedaccounts a ON a.id = tt.accountId
            LEFT JOIN scopedcategories c ON c.id = tt.categoryId
            LEFT JOIN scopedcategories parent ON parent.id = c.parentCategoryId
-           ORDER BY p.id"""
+           WHERE p.ledgerId = currentLedgerId() ORDER BY p.rowid"""
     ).fetchall()
     plans = []
     for row in rows:
@@ -3139,8 +3280,8 @@ def sinkingFundSummary(connection, today=None):
     categorySuggestions = {row["id"]: row["suggestionCents"] for row in flexibleCategories}
     flexibleRows = connection.execute(
         """SELECT b.*, c.name AS categoryName, c.displayOrder
-           FROM scopedflexibleCategoryBudgets b JOIN scopedcategories c ON c.id = b.categoryId
-           ORDER BY c.displayOrder, c.name, b.id"""
+           FROM flexibleCategoryBudgets b JOIN scopedcategories c ON c.id = b.categoryId
+           WHERE b.ledgerId = currentLedgerId() ORDER BY c.displayOrder, c.name, b.rowid"""
     ).fetchall()
     flexibleBudgets = []
     for row in flexibleRows:
@@ -3151,9 +3292,9 @@ def sinkingFundSummary(connection, today=None):
     incomeRows = connection.execute(
         """SELECT p.*, tt.name, tt.accountId, tt.description, tt.categoryId, tt.enteredAmountCents,
                   a.name AS accountName, c.name AS categoryName
-           FROM scopedexpectedIncomePlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
+           FROM expectedIncomePlans p JOIN scopedtransactionTemplates tt ON tt.id = p.templateId
            LEFT JOIN scopedaccounts a ON a.id = tt.accountId LEFT JOIN scopedcategories c ON c.id = tt.categoryId
-           ORDER BY p.id"""
+           WHERE p.ledgerId = currentLedgerId() ORDER BY p.rowid"""
     ).fetchall()
     expectedIncomePlans = []
     for row in incomeRows:
@@ -3162,8 +3303,8 @@ def sinkingFundSummary(connection, today=None):
         expectedIncomePlans.append(item)
 
     paymentRows = connection.execute(
-        """SELECT p.*, a.name AS accountName FROM scopedplannedCreditPayments p
-           JOIN scopedaccounts a ON a.id = p.accountId ORDER BY p.id"""
+        """SELECT p.*, a.name AS accountName FROM plannedCreditPayments p
+           JOIN scopedaccounts a ON a.id = p.accountId WHERE p.ledgerId = currentLedgerId() ORDER BY p.rowid"""
     ).fetchall()
     plannedCreditPayments = []
     for row in paymentRows:
@@ -3200,21 +3341,32 @@ def sinkingFundSummary(connection, today=None):
     totalMonthlyRecurringCents = sum(plan["enteredAmountCents"] for plan in activeMonthlyPlans)
     totalMonthlyContributionCents = sum(plan["monthlyContributionCents"] for plan in activeSinkingFunds)
     paymentAccountTotals = {}
+    categoryTotals = {}
     for plan in activeMonthlyPlans:
         accountId = plan["accountId"]
-        item = paymentAccountTotals.setdefault(accountId, {
+        account = paymentAccountTotals.setdefault(accountId, {
             "accountId": accountId,
             "accountName": plan["accountName"] if accountId is not None else "Unassigned",
             "accountClass": plan["accountClass"],
             "amountCents": 0,
             "items": [],
         })
-        item["amountCents"] += plan["enteredAmountCents"]
-        item["items"].append({
-            "id": plan["id"], "name": plan["name"],
-            "upcomingExpectedDate": plan["upcomingExpectedDate"],
-            "amountCents": plan["enteredAmountCents"],
+        categoryId = plan["categoryId"]
+        category = categoryTotals.setdefault(categoryId, {
+            "categoryId": categoryId,
+            "categoryName": plan["categoryName"],
+            "parentCategoryName": plan["parentCategoryName"],
+            "displayOrder": plan["categoryDisplayOrder"],
+            "amountCents": 0,
+            "items": [],
         })
+        for item in (account, category):
+            item["amountCents"] += plan["enteredAmountCents"]
+            item["items"].append({
+                "id": plan["id"], "name": plan["name"],
+                "upcomingExpectedDate": plan["upcomingExpectedDate"],
+                "amountCents": plan["enteredAmountCents"],
+            })
     monthlyRecurringByPaymentAccount = sorted(
         paymentAccountTotals.values(),
         key=lambda item: (
@@ -3224,23 +3376,6 @@ def sinkingFundSummary(connection, today=None):
             item["accountId"] or 0,
         ),
     )
-    categoryTotals = {}
-    for plan in activeMonthlyPlans:
-        categoryId = plan["categoryId"]
-        item = categoryTotals.setdefault(categoryId, {
-            "categoryId": categoryId,
-            "categoryName": plan["categoryName"],
-            "parentCategoryName": plan["parentCategoryName"],
-            "displayOrder": plan["categoryDisplayOrder"],
-            "amountCents": 0,
-            "items": [],
-        })
-        item["amountCents"] += plan["enteredAmountCents"]
-        item["items"].append({
-            "id": plan["id"], "name": plan["name"],
-            "upcomingExpectedDate": plan["upcomingExpectedDate"],
-            "amountCents": plan["enteredAmountCents"],
-        })
     monthlyRecurringByCategory = sorted(
         categoryTotals.values(),
         key=lambda item: (
@@ -3332,7 +3467,7 @@ def savingsGoalSelection(requestValues, items, goal):
     if not isinstance(keys, list) or not keys:
         raise ValidationError("Choose at least one Budget item.", field="selectedBudgetKeys")
     if any(not isinstance(key, str) or not re.fullmatch(
-        r"(?:removed:)?(?:plan|flexible|payment|income):[1-9][0-9]{0,18}", key
+        rf"(?:removed:)?(?:plan|flexible|payment|income):{uuidPattern.pattern}", key
     ) for key in keys) or len(keys) != len(set(keys)):
         raise ValidationError("Choose each valid Budget item only once.", field="selectedBudgetKeys")
     selected = {}
@@ -3425,7 +3560,7 @@ def savingsGoalProgress(goal, target, today):
 
 def savingsGoalsSummary(connection, budget=None, accounts=None, today=None, *, includeBudgetItems=False):
     today = today or date.today()
-    rows = connection.execute("SELECT * FROM scopedsavingsGoals ORDER BY id").fetchall()
+    rows = connection.execute("SELECT * FROM savingsGoals WHERE ledgerId = currentLedgerId() ORDER BY rowid").fetchall()
     if budget is None and (includeBudgetItems or any(row["budgetMonths"] is not None for row in rows)):
         budget = sinkingFundSummary(connection, today)
     budgetItems = savingsGoalBudgetItems(budget) if budget is not None and (
@@ -3439,7 +3574,7 @@ def savingsGoalsSummary(connection, budget=None, accounts=None, today=None, *, i
         if account["accountClass"] == "cash":
             byAccount[account["id"]] = {
                 "accountId": account["id"], "accountName": account["name"], "balanceCents": account["balanceCents"],
-                "count": 0, "savedCents": 0,
+                "count": 0, "savedCents": 0, "targetCents": 0,
             }
     for row in rows:
         account = byAccount[row["accountId"]]
@@ -3447,6 +3582,7 @@ def savingsGoalsSummary(connection, budget=None, accounts=None, today=None, *, i
         goal = {
             **dict(row), **target, **savingsGoalProgress(row, target["targetCents"], today),
             "ignoreExpectedIncome": bool(row["ignoreExpectedIncome"]), "accountName": account["accountName"],
+            "autoIncoming": bool(row["autoIncoming"]), "coverShortfalls": bool(row["coverShortfalls"]),
             "targetBasis": "fixed" if row["fixedTargetCents"] is not None else "budget",
             "savedValue": moneyInputValue(row["savedCents"]),
             "fixedTargetValue": moneyInputValue(row["fixedTargetCents"]) if row["fixedTargetCents"] is not None else "",
@@ -3458,6 +3594,10 @@ def savingsGoalsSummary(connection, budget=None, accounts=None, today=None, *, i
         goal["selectedBudgetKeys"] = list(json.loads(selection)) if selection is not None else []
         account["count"] += 1
         account["savedCents"] += goal["savedCents"]
+        if account["targetCents"] is None or goal["targetCents"] is None:
+            account["targetCents"] = None
+        else:
+            account["targetCents"] += goal["targetCents"]
         goals.append(goal)
     accountTotals = []
     for account in byAccount.values():
@@ -3478,6 +3618,7 @@ def savingsGoalsSummary(connection, budget=None, accounts=None, today=None, *, i
 
 
 def readSavingsGoal(connection, goalId):
+    goalId = recordIdentifier(connection, "savingsGoals", goalId, "Savings goal is unavailable.")
     goal = connection.execute("SELECT * FROM scopedsavingsGoals WHERE id = ?", (goalId,)).fetchone()
     if goal is None:
         raise ValidationError("Savings goal is unavailable.")
@@ -3522,8 +3663,7 @@ def savingsGoalTargetPreview(connection, requestValues):
         connection.execute("BEGIN")
         goal = None
         if requestValues.get("goalId") is not None:
-            goalId = integerFieldValue(requestValues["goalId"], "Savings goal is unavailable.")
-            goal = readSavingsGoal(connection, goalId)
+            goal = readSavingsGoal(connection, requestValues["goalId"])
             checkSavingsGoalRevision(goal, requestValues.get("revision"))
         result = savingsGoalTargetForRequest(connection, requestValues, fields, goal)
         if result["targetCents"] is None:
@@ -3556,6 +3696,87 @@ def validateSavingsGoalAllocation(savedCents, oldSavedCents, addedToAccountCents
         raise ValidationError("The account does not have enough unassigned money.", field="saved")
 
 
+def goalPostingPlan(summary, movements, explicit=(), suppressed=()):
+    """Calculate earmarks against the posted balance and the complete proposed cash change."""
+    goals = {goal["id"]: goal for goal in summary["goals"]}
+    changes = defaultdict(int)
+    cashChanges = defaultdict(int)
+    earmarkChanges = defaultdict(int)
+    suppressed = set(suppressed)
+    for accountId, cents in movements:
+        cashChanges[accountId] += cents
+    for goalId, cents in explicit:
+        changes[goalId] += cents
+        suppressed.add(goals[goalId]["accountId"])
+    accounts = {account["accountId"]: account for account in summary["accounts"]}
+    for goal in goals.values():
+        accountId = goal["accountId"]
+        if accountId in suppressed:
+            continue
+        unassigned = accounts[accountId]["unassignedCents"]
+        cashChange = cashChanges[accountId]
+        if cashChange > 0 and goal["autoIncoming"] and goal["targetCents"] is not None:
+            changes[goal["id"]] = max(0, min(cashChange, unassigned + cashChange, goal["targetCents"] - goal["savedCents"]))
+        elif cashChange < 0 and goal["coverShortfalls"]:
+            # A prior shortfall does not consume earmarks from an unrelated posting.
+            changes[goal["id"]] = -min(goal["savedCents"], max(0, -cashChange - max(0, unassigned)))
+    invalid = {}
+    increasedAccounts = set()
+    for goalId, cents in changes.items():
+        goal = goals[goalId]
+        earmarkChanges[goal["accountId"]] += cents
+        if cents > 0:
+            increasedAccounts.add(goal["accountId"])
+        try:
+            validateSavingsGoalAllocation(goal["savedCents"] + cents, goal["savedCents"], 0, goal["targetCents"], 0)
+        except ValidationError as error:
+            invalid[goalId] = str(error)
+    unassignedAfter = {accountId: account["unassignedCents"] + cashChanges[accountId] - earmarkChanges[accountId]
+                       for accountId, account in accounts.items()}
+    return {"changes": dict(changes), "invalid": invalid, "unassigned": unassignedAfter,
+            "shortfalls": {accountId: -unassignedAfter[accountId] for accountId in increasedAccounts if unassignedAfter[accountId] < 0}}
+
+
+def applyPostingGoals(connection, movements, choices=(), explicit=()):
+    adjustments = list(explicit)
+    suppressed = set()
+    for accountId, cents, choice in choices:
+        if choice is None:
+            continue
+        if choice == "unassigned":
+            suppressed.add(accountId)
+            continue
+        if not isinstance(choice, dict) or set(choice) != {"goalId", "goalRevision"} or not cents:
+            raise ValidationError("Choose a Savings Goal and enter a nonzero amount.", field="goalId")
+        goal = readSavingsGoal(connection, choice["goalId"])
+        checkSavingsGoalRevision(goal, choice["goalRevision"])
+        if goal["accountId"] != accountId:
+            raise ValidationError("Choose a Savings Goal on the selected account.", field="goalId")
+        if cents < 0 and -cents > goal["savedCents"]:
+            raise ValidationError("The goal does not have that much saved.", field="goalId")
+        adjustments.append((goal["id"], cents))
+    if not adjustments:
+        # Older schemas can still be populated by historical import and recovery callers.
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 33:
+            return
+        if not connection.execute(
+            "SELECT 1 FROM scopedsavingsGoals WHERE autoIncoming = 1 OR coverShortfalls = 1 LIMIT 1"
+        ).fetchone():
+            return
+    summary = savingsGoalsSummary(connection)
+    plan = goalPostingPlan(summary, movements, adjustments, suppressed)
+    if plan["invalid"]:
+        raise ValidationError(next(iter(plan["invalid"].values())), field="goalId")
+    if plan["shortfalls"]:
+        accountId, cents = min(plan["shortfalls"].items())
+        account = next(account for account in summary["accounts"] if account["accountId"] == accountId)
+        amount = formatLedgerMoney(cents, ledgerPreferences(connection))
+        raise ValidationError(f"{account['accountName']} is short by {amount} for the selected Savings Goal adjustments.", field="goalId")
+    for goalId, cents in plan["changes"].items():
+        if cents:
+            connection.execute("UPDATE savingsGoals SET savedCents = savedCents + ?, revision = revision + 1 WHERE ledgerId = currentLedgerId() AND id = ?", (cents, goalId))
+
+
 def requireSavingsGoalEditor(connection):
     ledgerId = requireLedger(connection)
     if connection.actorKind == "integration":
@@ -3574,6 +3795,8 @@ def saveSavingsGoal(connection, requestValues, goalId=None):
         unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in name
     ):
         raise ValidationError("Name must contain 1 through 100 characters without control characters.", field="name")
+    name = name.strip()
+    nameKey = name.casefold()
     fields = savingsGoalTargetFields(requestValues)
     targetDate = requestValues.get("targetDate")
     if targetDate not in (None, ""):
@@ -3586,6 +3809,23 @@ def saveSavingsGoal(connection, requestValues, goalId=None):
         if goal is not None:
             checkSavingsGoalRevision(goal, requestValues.get("revision"))
         account = savingsGoalAccount(connection, requestValues.get("accountId"))
+        existingNames = connection.execute(
+            "SELECT name FROM scopedsavingsGoals WHERE accountId = ? AND id IS NOT ?",
+            (account["id"], goalId),
+        )
+        if any(existing["name"].strip().casefold() == nameKey for existing in existingNames):
+            raise ValidationError("A savings goal with this name already exists on this account.", field="name")
+        automation = []
+        for field, label in (("autoIncoming", "Auto-add incoming"), ("coverShortfalls", "Cover shortfalls")):
+            enabled = requestValues.get(field, bool(goal[field]) if goal else False)
+            if type(enabled) is not bool:
+                raise ValidationError(f"{label} must be true or false.", field=field)
+            if enabled and connection.execute(
+                f"SELECT 1 FROM scopedsavingsGoals WHERE accountId = ? AND {field} = 1 AND id != ?",
+                (account["id"], goalId or 0),
+            ).fetchone():
+                raise ValidationError(f"Another goal on this account already uses {label}.", field=field)
+            automation.append(int(enabled))
         targetResult = savingsGoalTargetForRequest(connection, requestValues, fields, goal)
         target = targetResult["targetCents"]
         oldSaved = goal["savedCents"] if goal is not None else 0
@@ -3597,22 +3837,22 @@ def saveSavingsGoal(connection, requestValues, goalId=None):
             raise ValidationError("Saved amount cannot exceed the target amount.", field="saved")
         addedToAccount = savedCents - oldSaved if goal is not None and goal["accountId"] == account["id"] else savedCents
         validateSavingsGoalAllocation(savedCents, oldSaved, addedToAccount, target, savingsGoalUnassigned(connection, account))
-        values = (account["id"], name.strip(), fields["fixedTargetCents"], fields["budgetMonths"],
+        values = (account["id"], name, fields["fixedTargetCents"], fields["budgetMonths"],
                   int(fields["ignoreExpectedIncome"]), fields["roundingCents"], targetDate or None, savedCents,
-                  fields["selectedBudgetItems"])
+                  fields["selectedBudgetItems"], *automation)
         if goal is None:
             goalId = connection.execute("""INSERT INTO savingsGoals
-                (accountId, name, fixedTargetCents, budgetMonths, ignoreExpectedIncome, roundingCents, targetDate, savedCents, selectedBudgetItems)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", values).lastrowid
+                (accountId, name, fixedTargetCents, budgetMonths, ignoreExpectedIncome, roundingCents, targetDate, savedCents, selectedBudgetItems, autoIncoming, coverShortfalls)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id""", values).fetchone()["id"]
         else:
             connection.execute("""UPDATE savingsGoals SET accountId = ?, name = ?, fixedTargetCents = ?, budgetMonths = ?,
                 ignoreExpectedIncome = ?, roundingCents = ?, targetDate = ?, savedCents = ?,
-                selectedBudgetItems = ?, revision = revision + 1
+                selectedBudgetItems = ?, autoIncoming = ?, coverShortfalls = ?, revision = revision + 1
                 WHERE ledgerId = currentLedgerId() AND id = ?""", (*values, goalId))
     return goalId
 
 
-def savingsGoalAllocation(connection, goalId, requestValues, *, save=False):
+def savingsGoalAllocation(connection, goalId, requestValues, *, save=False, simulatorRow=None):
     def prepare():
         goal = readSavingsGoal(connection, goalId)
         checkSavingsGoalRevision(goal, requestValues.get("revision"))
@@ -3644,16 +3884,27 @@ def savingsGoalAllocation(connection, goalId, requestValues, *, save=False):
             if save:
                 raise
             result.update(validationMessage=str(error), validationField="allocate")
-        return result
+        return result, netIncrease
 
     with connection:
         connection.execute("BEGIN IMMEDIATE" if save else "BEGIN")
         if save:
             requireSavingsGoalEditor(connection)
-        result = prepare()
-        if save:
+        if simulatorRow:
+            planId, rowId = simulatorRow
+            row = connection.execute("""SELECT goalId, executed FROM scopedsimulatorRows
+                WHERE id = ? AND planId = ? AND rowType = 'goalAllocation'""", (rowId, planId)).fetchone()
+            if not row or row["executed"] or row["goalId"] != goalId:
+                raise SubmissionConflict("This Simulator row changed. Refresh the plan and try again.")
+        result, netIncrease = prepare()
+        if save and (not simulatorRow or netIncrease):
             connection.execute("""UPDATE savingsGoals SET savedCents = ?, revision = revision + 1
                 WHERE ledgerId = currentLedgerId() AND id = ?""", (result["savedCents"], goalId))
+            if simulatorRow:
+                connection.execute("""UPDATE simulatorRows SET executed = 1, executedAllocationCents = ?
+                    WHERE ledgerId = currentLedgerId() AND id = ? AND planId = ?""", (netIncrease, rowId, planId))
+        if simulatorRow:
+            result["executed"] = bool(netIncrease)
     return result
 
 
@@ -3706,41 +3957,64 @@ def createIntegrationSecret(connection, label):
     label = integrationLabel(label)
     with connection:
         return connection.execute(
-            "INSERT INTO integrationSecrets (label, secret, creatorUserId) VALUES (?, ?, ?)",
+            "INSERT INTO integrationSecrets (label, secret, creatorUserId) VALUES (?, ?, ?) RETURNING id",
             (label, secrets.token_urlsafe(32), connection.actorId if connection.actorKind == "user" else connection.execute("SELECT userId FROM ledgerAccess WHERE ledgerId = currentLedgerId() AND role = 'owner'").fetchone()[0]),
-        ).lastrowid
+        ).fetchone()["id"]
 
 
 def pendingKind(submitted):
-    return "transfer" if submitted.get("type") == "transfer" else "transaction"
+    return submitted.get("type") if submitted.get("type") in ("transfer", "goal") else "transaction"
 
 
 def pendingFields(kind):
+    if kind == "goal":
+        return ("goalId", "goalRevision", "amount")
     return ("date", "fromAccountId", "toAccountId", "description", "amount") if kind == "transfer" else ("date", "accountId", "description", "categoryId", "amount")
 
 
-def submissionContent(submitted, manual=False):
+def validSubmissionRecordId(connection, table, value):
+    if recordUsesUuids(connection, table):
+        return isRecordUuid(value)
+    return type(value) is int and 1 <= value <= 9223372036854775807
+
+
+def submissionContent(connection, submitted, manual=False):
     if not isinstance(submitted, dict):
         raise ValidationError("Submission must be an object")
     kind = pendingKind(submitted)
     fields = {"submissionId", *pendingFields(kind)}
-    if kind == "transfer":
+    if kind == "goal" and manual:
+        raise ValidationError("Goal proposals are submitted by integrations.")
+    if kind in {"transfer", "goal"}:
         fields.add("type")
     elif manual:
         fields.add("pinned")
     if manual and kind == "transaction" and submitted.get("categoryId") in (None, "", 0):
         raise ValidationError("Choose a category.", field="categoryId")
     if set(submitted) != fields:
+        if kind == "goal":
+            raise ValidationError("Submit only submissionId, type, goalId, goalRevision, and amount for a Savings Goal proposal.")
         raise ValidationError("Submit exactly the supported ordinary or transfer fields; transfers have type transfer and no Category")
     if not isinstance(submitted["submissionId"], str) or not 1 <= len(submitted["submissionId"]) <= 128 or not submitted["submissionId"].strip():
         raise ValidationError("Submission ID must contain 1 through 128 characters")
+    if kind == "goal":
+        if not validSubmissionRecordId(connection, "savingsGoals", submitted["goalId"]):
+            raise ValidationError("Goal ID must be a UUID.", field="goalId")
+        if type(submitted["goalRevision"]) is not int or not 1 <= submitted["goalRevision"] <= 9223372036854775807:
+            raise ValidationError("Goal revision must be a positive integer.", field="goalRevision")
+        pendingGoalAmount(submitted)
+        return json.dumps(submitted, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     idFields = ("fromAccountId", "toAccountId") if kind == "transfer" else ("accountId", "categoryId")
     for field in idFields:
-        if type(submitted[field]) is not int or submitted[field] <= 0:
+        value = submitted[field]
+        table = "categories" if field == "categoryId" else "accounts"
+        if not validSubmissionRecordId(connection, table, value):
             if not manual:
-                raise ValidationError("Account and Category IDs must be positive integers")
+                label = "Category ID must be a UUID" if field == "categoryId" else "Account IDs must be UUIDs"
+                raise ValidationError(label, field=field)
             label = {"fromAccountId": "From Account", "toAccountId": "To Account", "accountId": "Account", "categoryId": "Category"}[field]
-            raise ValidationError(f"{label} is required.", field=field)
+            message = f"{label} is required." if value in (None, "") else f"{label} is unavailable."
+            raise ValidationError(message, field=field)
     if any(not isinstance(submitted[field], str) for field in ("date", "description", "amount")):
         raise ValidationError("Date, Description, and Amount must be strings; Amount is entered USD, not ledger cents")
     if manual and kind == "transaction" and type(submitted["pinned"]) is not bool:
@@ -3748,8 +4022,27 @@ def submissionContent(submitted, manual=False):
     return json.dumps(submitted, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def pendingGoalAmount(row):
+    if not isinstance(row.get("amount"), str):
+        raise ValidationError("Proposed amount must be entered as money text.", field="amount")
+    cents = parseMoneyCents(row["amount"], field="amount")
+    if not cents:
+        raise ValidationError("Proposed amount must be nonzero.", field="amount")
+    return cents
+
+
+def reviewedGoal(connection, row):
+    goal = readSavingsGoal(connection, row.get("goalId"))
+    if type(row.get("goalRevision")) is not int or row["goalRevision"] != goal["revision"]:
+        raise SubmissionConflict("Review the current Savings Goal and save the row before approval.", code="pendingGoalStale", field="goalId")
+    return goal
+
+
 def preparePending(connection, kind, row, pinned=False):
     requireLedger(connection)
+    if kind == "goal":
+        goal = reviewedGoal(connection, row)
+        return (goal["id"], pendingGoalAmount(row)), None
     if kind == "transfer":
         return prepareTransfer(connection, row.get("date"), row.get("fromAccountId"), row.get("toAccountId"), row.get("amount"), row.get("description")), None
     values = prepareTransaction(connection, row.get("accountId"), row.get("date"), row.get("description"), row.get("categoryId"), row.get("amount"), pinned)
@@ -3759,10 +4052,10 @@ def preparePending(connection, kind, row, pinned=False):
 def insertPending(connection, integrationId, submitted, originalContent, role, sourceSnapshot=None):
     requireLedger(connection)
     cursor = connection.execute(
-        "INSERT INTO pendingSubmissions (integrationId, submissionId, originalContent, originalRole, kind, source, pinned, sourceSnapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO pendingSubmissions (integrationId, submissionId, originalContent, originalRole, kind, source, pinned, sourceSnapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         (integrationId, submitted["submissionId"], originalContent, role, pendingKind(submitted), "manual" if integrationId is None else "integration", int(submitted.get("pinned", False)), sourceSnapshot),
     )
-    return dict(connection.execute("SELECT * FROM scopedpendingSubmissions WHERE id = ?", (cursor.lastrowid,)).fetchone())
+    return dict(connection.execute("SELECT * FROM scopedpendingSubmissions WHERE id = ?", (cursor.fetchone()["id"],)).fetchone())
 
 
 def integrationTransferReview(connection, submitted):
@@ -3776,7 +4069,16 @@ def integrationTransferReview(connection, submitted):
 
 def submitPendingEntry(connection, integrationId, submitted):
     requireLedger(connection)
-    originalContent = submissionContent(submitted, manual=integrationId is None)
+    paired = integrationId is None and isinstance(submitted, dict) and "reimbursement" in submitted
+    entry = {key: value for key, value in submitted.items() if key != "reimbursement"} if paired else submitted
+    originalContent = submissionContent(connection, entry, manual=integrationId is None)
+    kind = pendingKind(entry)
+    if paired:
+        reimbursement = submitted["reimbursement"]
+        if kind != "transaction" or not isinstance(reimbursement, dict) or set(reimbursement) != {"accountId", "date", "description", "amount"}:
+            raise ValidationError("Reimbursement requires an account, date, description, and amount for a transaction.")
+        # Keep both drafts in the immutable request identity for retries.
+        originalContent = json.dumps(submitted, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute("SELECT * FROM scopedpendingSubmissions WHERE integrationId IS ? AND submissionId = ?", (integrationId, submitted["submissionId"])).fetchone()
@@ -3786,10 +4088,24 @@ def submitPendingEntry(connection, integrationId, submitted):
                     raise SubmissionConflict("Already submitted. Check Pending or Transactions.", code="pendingAlreadySubmitted")
                 raise SubmissionConflict("Submission ID already used with different content")
             return dict(existing), False
-        review = integrationTransferReview(connection, submitted) if integrationId is not None and pendingKind(submitted) == "transfer" else submitted
-        values, role = preparePending(connection, pendingKind(submitted), review, submitted.get("pinned", False))
-        proposal = insertPending(connection, integrationId, submitted, originalContent, role)
-        if review != submitted:
+        review = integrationTransferReview(connection, entry) if integrationId is not None and kind == "transfer" else entry
+        values, role = preparePending(connection, kind, review, entry.get("pinned", False))
+        if kind == "goal":
+            goal = readSavingsGoal(connection, values[0])
+            savingsGoalAccount(connection, goal["accountId"])
+            budget = sinkingFundSummary(connection) if goal["budgetMonths"] is not None else None
+            target = savingsGoalTarget(goal, budget)["targetCents"]
+            validateSavingsGoalAllocation(goal["savedCents"] + values[1], goal["savedCents"], 0, target, 0)
+        if paired:
+            reimbursementValues = prepareReimbursement(
+                connection, values[4], reimbursement["accountId"], reimbursement["date"], reimbursement["description"], reimbursement["amount"],
+            )
+            companion = {**reimbursement, "submissionId": str(uuid4()), "categoryId": reimbursementValues[4], "pinned": False}
+            companionContent = submissionContent(connection, companion, manual=True)
+        proposal = insertPending(connection, integrationId, entry, originalContent, role)
+        if paired:
+            insertPending(connection, None, companion, companionContent, "income")
+        if review != entry:
             # Keep original request content for retry identity; only review content is normalized.
             connection.execute("UPDATE pendingSubmissions SET reviewContent = ? WHERE ledgerId = currentLedgerId() AND (id = ?)", (json.dumps(review, ensure_ascii=False, sort_keys=True), proposal["id"]))
             proposal = dict(connection.execute("SELECT * FROM scopedpendingSubmissions WHERE id = ?", (proposal["id"],)).fetchone())
@@ -3798,7 +4114,10 @@ def submitPendingEntry(connection, integrationId, submitted):
 
 def pendingCounts(rows):
     transactions = sum(row["kind"] == "transaction" for row in rows)
-    return {"count": len(rows), "transactionCount": transactions, "transferCount": len(rows) - transactions}
+    transfers = sum(row["kind"] == "transfer" for row in rows)
+    goals = len(rows) - transactions - transfers
+    return {"count": len(rows), "transactionCount": transactions, "transferCount": transfers,
+            **({"goalCount": goals} if goals else {})}
 
 
 def pendingReviewSummary(rows):
@@ -3828,9 +4147,10 @@ def pendingReviewRows(connection):
     requireLedger(connection)
     reviewRows = []
     for proposal in connection.execute(
-        "SELECT p.*, s.label FROM scopedpendingSubmissions p LEFT JOIN scopedintegrationSecrets s ON s.id = p.integrationId WHERE p.status = 'Pending' ORDER BY p.id"
+        "SELECT p.*, s.label FROM pendingSubmissions p LEFT JOIN scopedintegrationSecrets s ON s.id = p.integrationId WHERE p.ledgerId = currentLedgerId() AND p.status = 'Pending' ORDER BY p.rowid"
     ):
         submitted = json.loads(proposal["reviewContent"] or proposal["originalContent"])
+        submitted.pop("reimbursement", None)
         review = {**submitted, "id": proposal["id"], "kind": proposal["kind"], "source": proposal["source"], "pinned": bool(proposal["pinned"]), "submissionId": proposal["submissionId"], "label": "Manual" if proposal["source"] == "manual" else proposal["label"], "originalRole": proposal["originalRole"], "reviewVersion": proposal["reviewVersion"]}
         category = connection.execute("SELECT reportingRole FROM scopedcategories WHERE id = ?", (submitted.get("categoryId"),)).fetchone()
         review["currentRole"] = category["reportingRole"] if category else None
@@ -3842,8 +4162,50 @@ def pendingReviewRows(connection):
         except ValidationError as error:
             review["ledgerAmountCents"] = None
             review["validationError"] = str(error)
+        if review["kind"] == "goal":
+            review["goalStale"] = review["validationError"] is not None
         reviewRows.append(review)
     return reviewRows
+
+
+def pendingGoalProjection(connection, rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not validSubmissionRecordId(connection, "pendingSubmissions", row.get("id")) for row in rows):
+        raise ValidationError("Submit the reviewed Pending rows.")
+    with connection:
+        connection.execute("BEGIN")
+        summary = savingsGoalsSummary(connection)
+        goals = {goal["id"]: goal for goal in summary["goals"]}
+        adjustments, movements, invalid, unavailable = [], [], {}, set()
+        for row in rows:
+            kind = row.get("kind")
+            if kind == "goal":
+                goalId = row.get("goalId")
+                goal = goals.get(goalId) if isRecordUuid(goalId) or type(goalId) is int else None
+                try:
+                    if not goal:
+                        raise ValidationError("Savings goal is unavailable.")
+                    cents = pendingGoalAmount(row)
+                    if row.get("selected") is True:
+                        adjustments.append((goalId, cents))
+                    else:
+                        validateSavingsGoalAllocation(goal["savedCents"] + cents, goal["savedCents"], 0, goal["targetCents"], 0)
+                except ValidationError as error:
+                    invalid[row["id"]] = str(error)
+                    if goal and row.get("selected") is True:
+                        unavailable.add(goal["accountId"])
+            elif row.get("selected") is True and kind in {"transaction", "transfer"}:
+                try:
+                    values, _ = preparePending(connection, kind, row)
+                    movements.extend(transferMovements(values) if kind == "transfer" else [transactionMovement(values)])
+                except ValidationError:
+                    fields = ("fromAccountId", "toAccountId") if kind == "transfer" else ("accountId",)
+                    unavailable.update(row[field] for field in fields if isRecordUuid(row.get(field)) or type(row.get(field)) is int)
+        plan = goalPostingPlan(summary, movements, adjustments)
+        for row in rows:
+            if row.get("kind") == "goal" and row.get("selected") is True and (isRecordUuid(row.get("goalId")) or type(row.get("goalId")) is int) and row["goalId"] in plan["invalid"]:
+                invalid[row["id"]] = plan["invalid"][row["goalId"]]
+        return {"savingsGoals": summary, "invalid": invalid,
+                "unassigned": {key: None if key in unavailable else value for key, value in plan["unassigned"].items()}}
 
 
 def validatePendingReviewVersion(proposal, reviewVersion):
@@ -3858,9 +4220,9 @@ def validatedReview(connection, proposal, row):
         raise ValidationError("Proposal kind is fixed; submit only its review fields")
     content = {key: row.get(key) for key in fields}
     submitted = {"submissionId": proposal["submissionId"], **content}
-    if proposal["kind"] == "transfer":
-        submitted["type"] = "transfer"
-    submissionContent(submitted)
+    if proposal["kind"] in {"transfer", "goal"}:
+        submitted["type"] = proposal["kind"]
+    submissionContent(connection, submitted)
     values, role = preparePending(connection, proposal["kind"], content, bool(proposal["pinned"]))
     if proposal["kind"] == "transaction" and row.get("reviewedRole") != role:
         raise SubmissionConflict("Category Reporting Role changed. Check the amount sign.", field="categoryId", code="pendingRoleChanged")
@@ -3874,19 +4236,19 @@ def savePendingReview(connection, proposalId, row, integrationUpdate=False):
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         proposal = connection.execute("SELECT * FROM scopedpendingSubmissions WHERE id = ?", (proposalId,)).fetchone()
-        if not proposal and integrationUpdate:
+        if integrationUpdate and (not proposal or proposal["kind"] == "goal"):
             return None
         if not proposal or proposal["status"] != "Pending":
             raise SubmissionConflict("This item is no longer Pending. Refresh the list.", code="pendingStale", rowId=proposalId)
         requiredFields = {*pendingFields(proposal["kind"]), "reviewVersion"}
-        if not integrationUpdate or proposal["kind"] == "transaction":
+        if proposal["kind"] != "goal" and (not integrationUpdate or proposal["kind"] == "transaction"):
             requiredFields.add("reviewedRole")
         if set(row) != requiredFields:
             raise ValidationError("Submit only the fields for this proposal kind and review metadata")
         validatePendingReviewVersion(proposal, row["reviewVersion"])
         if integrationUpdate and proposal["kind"] == "transfer":
             # Validate the request shape/types before replacing only its description.
-            submissionContent({"submissionId": proposal["submissionId"], "type": "transfer", **{key: row[key] for key in pendingFields("transfer")}})
+            submissionContent(connection, {"submissionId": proposal["submissionId"], "type": "transfer", **{key: row[key] for key in pendingFields("transfer")}})
             row = integrationTransferReview(connection, row)
         content, values = validatedReview(connection, proposal, row)
         nextVersion = proposal["reviewVersion"] + 1
@@ -3900,8 +4262,8 @@ def decidePendingTransactions(connection, decision, rows, approveAll=False):
         raise ValidationError("Approve All is only available for approval")
     if decision not in {"approve", "reject"} or not isinstance(rows, list) or not rows:
         raise ValidationError("Select proposals and choose Approve or Reject")
-    if any(not isinstance(row, dict) or type(row.get("id")) is not int for row in rows):
-        raise ValidationError("Each selected proposal requires an integer ID")
+    if any(not isinstance(row, dict) or not validSubmissionRecordId(connection, "pendingSubmissions", row.get("id")) for row in rows):
+        raise ValidationError("Each selected proposal requires a UUID")
     proposalIds = [row["id"] for row in rows]
     if len(set(proposalIds)) != len(proposalIds):
         raise ValidationError("A proposal may only be selected once")
@@ -3911,6 +4273,9 @@ def decidePendingTransactions(connection, decision, rows, approveAll=False):
             pendingIds = {proposal["id"] for proposal in connection.execute("SELECT id FROM scopedpendingSubmissions WHERE status = 'Pending'")}
             if pendingIds != set(proposalIds):
                 raise SubmissionConflict("The Pending list changed. Refresh it.", code="pendingStale")
+        decisions = []
+        movements = []
+        adjustments = []
         for row in rows:
             proposal = connection.execute("SELECT * FROM scopedpendingSubmissions WHERE id = ?", (row["id"],)).fetchone()
             if not proposal or proposal["status"] != "Pending":
@@ -3920,18 +4285,32 @@ def decidePendingTransactions(connection, decision, rows, approveAll=False):
                 savedContent = json.loads(proposal["reviewContent"] or proposal["originalContent"])
                 if any(row.get(field) != savedContent[field] for field in pendingFields(proposal["kind"])):
                     raise SubmissionConflict("Save or cancel this row’s edits before approving all.", rowId=row["id"])
-            transactionId = transferId = None
+            kind = proposal["kind"]
+            values = None
             if decision == "approve":
                 try:
-                    content, values = validatedReview(connection, proposal, row)
+                    if kind == "goal":
+                        reviewedGoal(connection, json.loads(proposal["reviewContent"] or proposal["originalContent"]))
+                    _, values = validatedReview(connection, proposal, row)
                 except ValidationError as error:
                     error.rowId = row["id"]
                     raise
-                if proposal["kind"] == "transfer":
-                    transferId, _ = insertTransfer(connection, values)
+                if kind == "transfer":
+                    movements.extend(transferMovements(values))
+                elif kind == "transaction":
+                    movements.append(transactionMovement(values))
                 else:
-                    transactionId = connection.execute("INSERT INTO transactions (accountId, date, description, amountCents, categoryId, pinned) VALUES (?, ?, ?, ?, ?, ?)", values).lastrowid
-            connection.execute("UPDATE pendingSubmissions SET status = ?, transactionId = ?, transferId = ? WHERE ledgerId = currentLedgerId() AND (id = ?)", ("Approved" if decision == "approve" else "Rejected", transactionId, transferId, row["id"]))
+                    adjustments.append(values)
+            decisions.append((row["id"], kind, values))
+        if decision == "approve":
+            applyPostingGoals(connection, movements, explicit=adjustments)
+        for proposalId, kind, values in decisions:
+            transactionId = transferId = None
+            if values is not None and kind == "transfer":
+                transferId, _ = insertTransfer(connection, values)
+            elif values is not None and kind == "transaction":
+                transactionId = insertTransaction(connection, values)
+            connection.execute("UPDATE pendingSubmissions SET status = ?, transactionId = ?, transferId = ? WHERE ledgerId = currentLedgerId() AND (id = ?)", ("Approved" if decision == "approve" else "Rejected", transactionId, transferId, proposalId))
     return len(rows)
 
 
@@ -3966,7 +4345,7 @@ def moveLedgerToPending(connection, requestId, snapshot, transactionId=None, tra
         connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute("SELECT * FROM scopedpendingSubmissions WHERE source = 'manual' AND submissionId = ?", (requestId,)).fetchone()
         if existing:
-            if existing["sourceSnapshot"] != originalSnapshot:
+            if json.loads(existing["sourceSnapshot"] or "null") != snapshot:
                 raise SubmissionConflict("Move identity already used with another event")
             # Retry before source lookup: a reused ledger ID is never removed.
             return dict(existing), False
@@ -3982,7 +4361,8 @@ def moveLedgerToPending(connection, requestId, snapshot, transactionId=None, tra
             role = first["reportingRole"]
             enteredCents = storedAmountForCategory(role, first["amountCents"])
             submitted.update(accountId=first["accountId"], categoryId=first["categoryId"], amount=moneyInputValue(enteredCents), pinned=bool(first["pinned"]))
-        proposal = insertPending(connection, None, submitted, submissionContent(submitted, manual=True), role, originalSnapshot)
+        proposal = insertPending(connection, None, submitted, submissionContent(connection, submitted, manual=True), role, originalSnapshot)
+        applyPostingGoals(connection, [(row["accountId"], -row["amountCents"]) for row in current])
         for sourceRow in current:
             connection.execute("UPDATE simulatorRows SET executed = 0, executedTransactionId = NULL WHERE ledgerId = currentLedgerId() AND (executedTransactionId = ?)", (sourceRow["id"],))
             connection.execute("DELETE FROM transactions WHERE ledgerId = currentLedgerId() AND (id = ?)", (sourceRow["id"],))
@@ -4063,15 +4443,52 @@ ledgerTables = (
 )
 
 
+browserRecordTables = frozenset({
+    "accounts", "categories", "transactions", "transactionTemplates", "sinkingFundPlans",
+    "flexibleCategoryBudgets", "expectedIncomePlans", "plannedCreditPayments", "simulatorPlans",
+    "simulatorRows", "savingsGoals", "pendingSubmissions",
+})
+
+
+randomUuidSql = """lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' ||
+        substr(hex(randomblob(2)), 2) || '-' || substr('89ab', (random() & 3) + 1, 1) ||
+        substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))"""
+
+
+def installBrowserRecordIds(connection):
+    # The browser UUID is independent of the row ID, which some legacy tables can reuse.
+    connection.execute("""CREATE TABLE IF NOT EXISTS browserRecordIds (
+        publicId TEXT PRIMARY KEY NOT NULL, ledgerId TEXT NOT NULL REFERENCES ledgers(id) ON DELETE CASCADE,
+        recordType TEXT NOT NULL, recordId INTEGER NOT NULL, active INTEGER NOT NULL CHECK(active IN (0, 1))
+    )""")
+    connection.execute("""CREATE UNIQUE INDEX IF NOT EXISTS activeBrowserRecordId
+        ON browserRecordIds(ledgerId, recordType, recordId) WHERE active = 1""")
+    connection.execute("""CREATE INDEX IF NOT EXISTS browserRecordLookup
+        ON browserRecordIds(ledgerId, recordType, recordId, active)""")
+    tables = browserRecordTables - {table for table in uuidKeyTables if recordUsesUuids(connection, table)}
+    for table in sorted(tables):
+        connection.execute(f"""INSERT INTO browserRecordIds (publicId, ledgerId, recordType, recordId, active)
+            SELECT {randomUuidSql}, row.ledgerId, '{table}', row.id, 1 FROM {table} AS row
+            WHERE NOT EXISTS (SELECT 1 FROM browserRecordIds b
+                WHERE b.ledgerId = row.ledgerId AND b.recordType = '{table}' AND b.recordId = row.id AND b.active = 1)""")
+        connection.execute(f"""CREATE TRIGGER IF NOT EXISTS browserIdInsert_{table} AFTER INSERT ON {table}
+            BEGIN INSERT INTO browserRecordIds (publicId, ledgerId, recordType, recordId, active)
+                VALUES ({randomUuidSql}, NEW.ledgerId, '{table}', NEW.id, 1); END""")
+        connection.execute(f"""CREATE TRIGGER IF NOT EXISTS browserIdDelete_{table} AFTER DELETE ON {table}
+            BEGIN UPDATE browserRecordIds SET active = 0 WHERE ledgerId = OLD.ledgerId
+                AND recordType = '{table}' AND recordId = OLD.id AND active = 1; END""")
+
+
 def createDailyBackupState(connection):
-    connection.execute("""CREATE TABLE IF NOT EXISTS dailyBackupState (
-        id INTEGER PRIMARY KEY CHECK(id = 1),
+    key = singletonKeys["dailyBackupState"]
+    connection.execute(f"""CREATE TABLE IF NOT EXISTS dailyBackupState (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ('{key}') CHECK(id = '{key}'),
         backupDate TEXT NOT NULL,
         failed INTEGER NOT NULL CHECK(failed IN (0, 1)))""")
 
 
 def dailyBackupFailure(connection):
-    return bool(connection.execute("SELECT 1 FROM dailyBackupState WHERE id = 1 AND failed = 1").fetchone())
+    return bool(connection.execute("SELECT 1 FROM dailyBackupState WHERE failed = 1").fetchone())
 
 
 def backupDatabaseBeforeWrite(databasePath, destinationPath):
@@ -4088,9 +4505,9 @@ def backupDatabaseBeforeWrite(databasePath, destinationPath):
             verifyDailyBackup(destination)
 
 
-def verifyDailyBackup(connection, *, allowUnpublishedVersion33=False):
+def verifyDailyBackup(connection, *, existingCopy=False):
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version != schemaVersion and not (allowUnpublishedVersion33 and isUnpublishedVersion33(connection, version)):
+    if version != schemaVersion and not (existingCopy and 32 <= version < schemaVersion):
         raise sqlite3.DatabaseError("Daily backup has an unexpected schema version")
     if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         raise sqlite3.DatabaseError("Daily backup failed the integrity check")
@@ -4125,7 +4542,6 @@ class LedgerConnection(sqlite3.Connection):
     auditOperation = None
     dailyBackupDatabase = None
     dailyBackupWriteStarted = False
-
     def execute(self, statement, parameters=(), /):
         return self.executeWithDailyBackup(super().execute, statement, parameters)
 
@@ -4146,12 +4562,12 @@ class LedgerConnection(sqlite3.Connection):
         if not self.in_transaction:
             super().execute("BEGIN IMMEDIATE")
         day = date.today().isoformat()
-        previous = super().execute("SELECT backupDate FROM dailyBackupState WHERE id = 1").fetchone()
+        previous = super().execute("SELECT backupDate FROM dailyBackupState").fetchone()
         schemaWrite = verb in {"CREATE", "DROP", "ALTER"}
         if previous and previous[0] >= day:
             changesBefore = self.total_changes
             result = execute(statement, parameters)
-            self.dailyBackupWriteStarted = schemaWrite or self.total_changes != changesBefore
+            self.dailyBackupWriteStarted = schemaWrite or (verb == "INSERT" and result.description is not None) or self.total_changes != changesBefore
             return result
 
         databasePath = self.dailyBackupDatabase
@@ -4161,14 +4577,14 @@ class LedgerConnection(sqlite3.Connection):
         try:
             changesBefore = self.total_changes
             result = execute(statement, parameters)
-            if self.total_changes == changesBefore and not schemaWrite:
+            if self.total_changes == changesBefore and not schemaWrite and not (verb == "INSERT" and result.description is not None):
                 return result
             if not failure and stagedPath:
                 try:
                     stagedPath.replace(backupPath)
                 except OSError as error:
                     failure = error
-            super().execute("""INSERT INTO dailyBackupState (id, backupDate, failed) VALUES (1, ?, ?)
+            super().execute("""INSERT INTO dailyBackupState (backupDate, failed) VALUES (?, ?)
                 ON CONFLICT(id) DO UPDATE SET backupDate = excluded.backupDate, failed = excluded.failed""",
                 (day, int(failure is not None)))
             self.dailyBackupWriteStarted = True
@@ -4194,7 +4610,7 @@ class LedgerConnection(sqlite3.Connection):
                     raise OSError("Daily backup path is a symbolic link")
                 if backupPath.exists():
                     with closing(sqlite3.connect(backupPath.as_uri() + "?mode=ro", uri=True)) as existing:
-                        verifyDailyBackup(existing, allowUnpublishedVersion33=True)
+                        verifyDailyBackup(existing, existingCopy=True)
                     return None, None
                 backupPath.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(prefix=".daily-backup-", suffix=".tmp",
@@ -4294,6 +4710,8 @@ def installLedgerContext(connection):
     connection.create_function("auditActorId", 0, lambda: str(connection.actorId))
     connection.create_function("auditActorLabel", 0, lambda: connection.actorLabel)
     connection.create_function("auditOperationId", 0, connection.operationIdentity)
+    # Legacy schema-33 copies may still contain their browser registry trigger.
+    connection.create_function("rememberBrowserId", 3, lambda *_: None)
     if connection.execute("PRAGMA user_version").fetchone()[0] < 22:
         return
     connection.execute("CREATE TEMP VIEW IF NOT EXISTS scopedusers AS SELECT u.*, a.role FROM users u JOIN ledgerAccess a ON a.userId = u.id WHERE a.ledgerId = currentLedgerId()")
@@ -4567,7 +4985,7 @@ def exportLedgerDatabase(sourceConnection, destinationPath):
             userSelection = "SELECT userId FROM ledgerAccess WHERE ledgerId = ? UNION SELECT creatorUserId FROM integrationSecrets WHERE ledgerId = ?"
             destination = sqlite3.connect(destinationPath)
             definitions = snapshot.execute("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type = 'table' DESC").fetchall()
-            allowedTables = ("browserSessions", "recoveryEligibility", "passwordRecoveryLinks", "passwordRecoveryAttempts", "pushConfiguration", "pushSubscriptions", *ledgerTables, "savingsGoals", "ledgers", "users", "ledgerAccess", "auditEvents", "sharingInvitations", "ownershipTransfers", "invitationAttempts", "userEvents", "verificationChallenges", "verificationState", "verificationSendAttempts", "registrationAttempts")
+            allowedTables = ("browserRecordIds", "browserSessions", "recoveryEligibility", "passwordRecoveryLinks", "passwordRecoveryAttempts", "pushConfiguration", "pushSubscriptions", *ledgerTables, "savingsGoals", "ledgers", "users", "ledgerAccess", "auditEvents", "sharingInvitations", "ownershipTransfers", "invitationAttempts", "userEvents", "verificationChallenges", "verificationState", "verificationSendAttempts", "registrationAttempts")
             for definition in definitions:
                 if definition["type"] == "table" and definition["name"] in allowedTables:
                     destination.execute(definition["sql"])
@@ -4582,7 +5000,7 @@ def exportLedgerDatabase(sourceConnection, destinationPath):
                     rows = snapshot.execute(f"SELECT * FROM {table} WHERE userId IN ({userSelection})", (ledgerId, ledgerId)).fetchall()
                 else:
                     column = "id" if table == "ledgers" else "ledgerId"
-                    rows = snapshot.execute(f"SELECT * FROM {table} WHERE {column} = ?", (ledgerId,)).fetchall()
+                    rows = snapshot.execute(f"SELECT * FROM {table} WHERE {column} = ? ORDER BY rowid", (ledgerId,)).fetchall()
                 if rows:
                     columnNames = ", ".join(f'"{column}"' for column in rows[0].keys())
                     placeholders = ", ".join("?" for _ in rows[0])
@@ -4604,11 +5022,6 @@ def exportLedgerDatabase(sourceConnection, destinationPath):
                     destination.execute(definition["sql"])
             createDailyBackupState(destination)
             createDeviceLabelTable(destination)
-            # Preserve allocated IDs without copying another ledger's financial rows.
-            for table in allowedTables:
-                sequence = snapshot.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (table,)).fetchone()
-                if sequence:
-                    destination.execute("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?", (sequence[0], table))
             destination.execute(f"PRAGMA user_version = {schemaVersion}")
             if destination.execute("PRAGMA foreign_key_check").fetchone() or destination.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise RuntimeError("Export database integrity verification failed")
@@ -4627,7 +5040,7 @@ def exportLedgerDatabase(sourceConnection, destinationPath):
 
 # Recorded snapshots take precedence over current-category fallbacks for legacy rows.
 auditGroupSql = """WITH sourceEvents AS (
-    SELECT *
+    SELECT *, rowid AS auditOrder
     FROM auditEvents WHERE ledgerId = currentLedgerId()
         AND NOT (recordType = 'transactions' AND action = 'update'
             AND beforeValues IS NOT NULL AND afterValues IS NOT NULL
@@ -4638,15 +5051,15 @@ auditGroupSql = """WITH sourceEvents AS (
         COALESCE(json_extract(p.afterValues, '$.kind'), 'transaction') AS kind,
         t.afterValues AS transactionValues
     FROM sourceEvents p JOIN sourceEvents t ON t.recordType = 'transactions' AND t.action = 'insert'
-        AND t.id < p.id AND t.actorKind = p.actorKind AND t.actorId = p.actorId AND t.actorLabel = p.actorLabel
+        AND t.auditOrder < p.auditOrder AND t.actorKind = p.actorKind AND t.actorId = p.actorId AND t.actorLabel = p.actorLabel
     WHERE p.recordType = 'pendingSubmissions' AND p.action = 'update'
         AND json_extract(p.beforeValues, '$.status') = 'Pending' AND json_extract(p.afterValues, '$.status') = 'Approved'
         AND ((p.operationId IS NOT NULL AND t.operationId = p.operationId)
             OR (p.operationId IS NULL AND t.operationId IS NULL AND NOT EXISTS (
                 SELECT 1 FROM sourceEvents intervening WHERE intervening.recordType = 'transactions'
-                    AND intervening.recordId = t.recordId AND intervening.id > t.id AND intervening.id < p.id)))
+                    AND intervening.recordId = t.recordId AND intervening.auditOrder > t.auditOrder AND intervening.auditOrder < p.auditOrder)))
         AND ((COALESCE(json_extract(p.afterValues, '$.kind'), 'transaction') = 'transaction'
-                AND json_type(p.afterValues, '$.transactionId') = 'integer'
+                AND json_type(p.afterValues, '$.transactionId') IN ('integer', 'text')
                 AND t.recordId = CAST(json_extract(p.afterValues, '$.transactionId') AS TEXT)
                 AND json_extract(t.afterValues, '$.transferId') IS NULL)
             OR (json_extract(p.afterValues, '$.kind') = 'transfer'
@@ -4682,7 +5095,7 @@ auditGroupSql = """WITH sourceEvents AS (
         ELSE 'event:' || id END AS groupKey
     FROM sourceEvents e LEFT JOIN approvalMembers a ON a.eventId = e.id
 ), eventGroups AS (
-    SELECT groupKey, MAX(id) AS lastId, MAX(changedAt) AS lastChangedAt FROM eventKeys GROUP BY groupKey
+    SELECT groupKey, MAX(auditOrder) AS lastId, MAX(changedAt) AS lastChangedAt FROM eventKeys GROUP BY groupKey
 ) """
 
 
@@ -4701,7 +5114,7 @@ def auditSnapshotValues(snapshot, transaction=False, currentCategories=None, pre
         if currentRole:
             snapshot["reportingRole"] = currentCategory["reportingRole"]
     hiddenFields = {"id", "eventToken", "eventIdentity", "transferId", "operationId", "authVersion", "integrationId", "transactionId", "executedTransactionId", "movedEventToken", "originalContent", "reviewContent", "movedSnapshot", "revision"}
-    booleanFields = {"active", "enabled", "accessEnabled", "loginEnabled", "pinned", "pinnedForSelection", "offerReimbursement", "prefillAmount", "executed", "revoked", "ignoreExpectedIncome"}
+    booleanFields = {"active", "enabled", "accessEnabled", "loginEnabled", "pinned", "pinnedForSelection", "offerReimbursement", "prefillAmount", "executed", "revoked", "ignoreExpectedIncome", "autoIncoming", "coverShortfalls"}
     labels = {"accountName": "Account", "categoryName": "Category", "accessEnabled": "Ledger access", "loginEnabled": "Login", "name": "Name", "username": "Username", "role": "Role", "amountCents": "Amount", "enteredAmountCents": "Amount", "savedCents": "Saved amount", "roundingCents": "Round target up to", "accountId": "Account reference", "categoryId": "Category reference", "fromAccountId": "From Account reference", "toAccountId": "To Account reference", "originalRole": "Original reporting role"}
     for field, value in snapshot.items():
         if (transaction and field == "reportingRole") or field in hiddenFields or any(word in field.casefold() for word in ("secret", "password", "token")):
@@ -4775,11 +5188,17 @@ def auditPendingValues(snapshot, currentCategories, currentAccounts, preferences
     for field, label in (("date", "Date"), ("description", "Description")):
         if field in content:
             values[label] = str(content[field])
-    references = (("fromAccountId", "From Account", currentAccounts), ("toAccountId", "To Account", currentAccounts)) if snapshot.get("kind") == "transfer" else (("accountId", "Account", currentAccounts), ("categoryId", "Category", currentCategories))
+    if snapshot.get("kind") == "goal":
+        values["Savings Goal reference"] = str(content.get("goalId", "—"))
+        references = ()
+    elif snapshot.get("kind") == "transfer":
+        references = (("fromAccountId", "From Account", currentAccounts), ("toAccountId", "To Account", currentAccounts))
+    else:
+        references = (("accountId", "Account", currentAccounts), ("categoryId", "Category", currentCategories))
     for field, label, records in references:
         reference = content.get(field)
-        record = records.get(reference) if type(reference) is int else None
-        values[label] = record["name"] if record is not None else f"Recorded reference {reference}" if type(reference) is int else "—"
+        record = records.get(reference) if type(reference) is int or isRecordUuid(reference) else None
+        values[label] = record["name"] if record is not None else f"Recorded reference {reference}" if type(reference) is int or isRecordUuid(reference) else "—"
     try:
         values["Amount"] = formatLedgerMoney(parseMoneyCents(content["amount"]), preferences) if "amount" in content else "—"
     except (ValidationError, TypeError, ValueError):
@@ -4818,6 +5237,8 @@ def auditDisplayEvent(events, currentCategories=None, currentAccounts=None, pref
         if last["recordType"] == "pendingSubmissions":
             original = json.loads(last["beforeValues"]) if last["beforeValues"] else None
             updated = json.loads(last["afterValues"]) if last["afterValues"] else None
+            if (updated or original).get("kind") == "goal":
+                recordType = "Pending Savings Goal"
             before = auditPendingValues(original, currentCategories or {}, currentAccounts or {}, preferences)
             after = auditPendingValues(updated, currentCategories or {}, currentAccounts or {}, preferences)
             if original is None and updated is not None:
@@ -4862,7 +5283,7 @@ def auditLogPage(connection, page="1", perPage="50"):
         selectedEvents = connection.execute(auditGroupSql + """, selectedGroups AS (
             SELECT * FROM eventGroups ORDER BY lastChangedAt DESC, lastId DESC LIMIT ? OFFSET ?
         ) SELECT e.* FROM eventKeys e JOIN selectedGroups g ON g.groupKey = e.groupKey
-          ORDER BY g.lastChangedAt DESC, g.lastId DESC, e.id""", (pageSize, (pageNumber - 1) * pageSize)).fetchall()
+          ORDER BY g.lastChangedAt DESC, g.lastId DESC, e.auditOrder""", (pageSize, (pageNumber - 1) * pageSize)).fetchall()
         groups = {}
         for event in selectedEvents:
             groups.setdefault(event["groupKey"], []).append(event)
@@ -5051,7 +5472,7 @@ def sendSharingInvitation(connection, username, role, now=None):
             raise ValidationError("User already has access")
         if connection.execute("SELECT 1 FROM sharingInvitations WHERE ledgerId = ? AND recipientUserId = ? AND status = 'Pending' AND expiresAt > ?", (ledgerId, recipient["id"], now)).fetchone():
             raise ValidationError("Invitation already pending")
-        invitationId = connection.execute("INSERT INTO sharingInvitations (ledgerId, recipientUserId, invitedBy, role, createdAt, expiresAt) VALUES (?, ?, ?, ?, ?, ?)", (ledgerId, recipient["id"], connection.actorId, role, now, now + 604800)).lastrowid
+        invitationId = connection.execute("INSERT INTO sharingInvitations (ledgerId, recipientUserId, invitedBy, role, createdAt, expiresAt) VALUES (?, ?, ?, ?, ?, ?) RETURNING id", (ledgerId, recipient["id"], connection.actorId, role, now, now + 604800)).fetchone()["id"]
         invitation = connection.execute("SELECT * FROM sharingInvitations WHERE id = ?", (invitationId,)).fetchone()
         recordSharingEvent(connection, ledgerId, "invitation-sent", "sharingInvitations", invitationId, None, invitationSnapshot(connection, invitation))
         return invitationId
@@ -5061,7 +5482,7 @@ def recipientInvitations(connection, userId, now=None):
     now = int(time.time()) if now is None else now
     return [dict(row) for row in connection.execute("""SELECT i.id, i.ledgerId, l.name AS ledgerName, u.username AS inviter, i.role, i.expiresAt
         FROM sharingInvitations i JOIN ledgers l ON l.id = i.ledgerId JOIN users u ON u.id = i.invitedBy
-        WHERE i.recipientUserId = ? AND i.status = 'Pending' AND i.expiresAt > ? ORDER BY i.createdAt, i.id""", (userId, now))]
+        WHERE i.recipientUserId = ? AND i.status = 'Pending' AND i.expiresAt > ? ORDER BY i.createdAt, i.rowid""", (userId, now))]
 
 
 def decideSharingInvitation(connection, invitationId, userId, decision, now=None):
@@ -5188,7 +5609,7 @@ def startOwnershipTransfer(connection, recipientUserId, currentPassword, expecte
     from werkzeug.security import check_password_hash
     if not isinstance(currentPassword, str) or len(currentPassword) > 128:
         raise ValidationError("Current password is incorrect", code="incorrect_current_password")
-    if type(recipientUserId) is not int or recipientUserId <= 0:
+    if not validSubmissionRecordId(connection, "users", recipientUserId):
         raise ValidationError("Choose an enabled Member of this ledger")
     with connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -5207,7 +5628,7 @@ def startOwnershipTransfer(connection, recipientUserId, currentPassword, expecte
                 raise SubmissionConflict("An ownership transfer is already pending")
             finishOwnershipOffer(connection, pending, "Expired")
         transferId = connection.execute("""INSERT INTO ownershipTransfers (ledgerId, ownerUserId, recipientUserId, createdAt, expiresAt)
-            VALUES (?, ?, ?, ?, ?)""", (ledgerId, owner["id"], recipientUserId, now, now + 604800)).lastrowid
+            VALUES (?, ?, ?, ?, ?) RETURNING id""", (ledgerId, owner["id"], recipientUserId, now, now + 604800)).fetchone()["id"]
         offer = pendingOwnershipTransfer(connection, ledgerId)
         recordSharingEvent(connection, ledgerId, "ownership-offer-sent", "ownershipTransfers", transferId, None, ownershipOfferSnapshot(offer, "Pending"))
         return transferId
@@ -5228,7 +5649,7 @@ def receivedOwnershipTransfers(connection, userId, now=None):
     now = int(time.time()) if now is None else now
     rows = connection.execute(ownershipOfferSelect + """ WHERE t.recipientUserId = ? AND t.status = 'Pending' AND t.expiresAt > ?
         AND EXISTS (SELECT 1 FROM ledgerAccess a WHERE a.ledgerId = t.ledgerId AND a.userId = t.ownerUserId AND a.role = 'owner')
-        ORDER BY t.createdAt, t.id""", (userId, now)).fetchall()
+        ORDER BY t.createdAt, t.rowid""", (userId, now)).fetchall()
     return [ownershipOfferDetails(offer) for offer in rows
             if ownershipIdentity(connection, offer["ownerUserId"]) and eligibleOwnershipMember(connection, offer["ledgerId"], userId)]
 
@@ -5306,7 +5727,7 @@ def ownershipRecoveryDetails(connection, ledgerId, recipientUserId):
     if connection.actorKind != "system":
         raise ValidationError("Ownership recovery requires server access")
     owner = currentLedgerOwner(connection, ledgerId)
-    if type(recipientUserId) is not int or recipientUserId <= 0 or recipientUserId == owner["userId"]:
+    if not validSubmissionRecordId(connection, "users", recipientUserId) or recipientUserId == owner["userId"]:
         raise ValidationError("Choose a different user for the new Owner")
     recipient = ownershipIdentity(connection, recipientUserId)
     if not recipient:
@@ -5442,7 +5863,7 @@ def migrateDeviceLabels(connection):
     # Keep the first nonblank label in enrollment order, matching the
     # existing selection rule when the same installation spans ledgers.
     linked = connection.execute("""SELECT id, userId, installationId, subscription
-        FROM pushSubscriptions WHERE installationId != '' ORDER BY id""").fetchall()
+        FROM pushSubscriptions WHERE installationId != '' ORDER BY rowid""").fetchall()
     for row in linked:
         try:
             subscription = json.loads(row["subscription"])
@@ -5469,10 +5890,11 @@ def createOwnershipTransferTable(connection):
 
 
 def createSavingsGoalsTable(connection):
-    connection.execute("""CREATE TABLE savingsGoals (
+    accountType = "TEXT" if recordUsesUuids(connection, "accounts") else "INTEGER"
+    connection.execute(f"""CREATE TABLE savingsGoals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ledgerId TEXT NOT NULL DEFAULT (currentLedgerId()) REFERENCES ledgers(id),
-        accountId INTEGER NOT NULL,
+        accountId {accountType} NOT NULL,
         name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 100),
         fixedTargetCents INTEGER CHECK (fixedTargetCents > 0),
         budgetMonths INTEGER CHECK (budgetMonths > 0),
@@ -5486,6 +5908,7 @@ def createSavingsGoalsTable(connection):
         FOREIGN KEY (ledgerId, accountId) REFERENCES accounts(ledgerId, id)
     )""")
     connection.execute("CREATE INDEX savingsGoalsAccountIndex ON savingsGoals(ledgerId, accountId)")
+    connection.execute("CREATE UNIQUE INDEX savingsGoalsLedgerId ON savingsGoals(ledgerId, id)")
     for action, prefix in (("INSERT", "NEW"), ("UPDATE", "OLD"), ("DELETE", "OLD")):
         connection.execute(f"""CREATE TRIGGER savingsGoalsWriteScope{action} BEFORE {action} ON savingsGoals
             WHEN {prefix}.ledgerId != currentLedgerId() BEGIN SELECT RAISE(ABORT, 'Record does not exist'); END""")
@@ -5539,7 +5962,7 @@ def version32SchemaNeedsCompletion(connection):
     )
 
 
-def migrateToVersion32(connection):
+def migrateToVersion32(connection, *, recordVersion=True):
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         createDailyBackupState(connection)
@@ -5557,7 +5980,290 @@ def migrateToVersion32(connection):
                 connection.execute(f"DROP TRIGGER audittransactionTemplates{action}")
             connection.execute("ALTER TABLE transactionTemplates DROP COLUMN displayOrder")
             installTableAuditTriggers(connection, ("transactionTemplates",))
-        connection.execute("PRAGMA user_version = 32")
+        if recordVersion:
+            connection.execute("PRAGMA user_version = 32")
+
+
+def version33SchemaNeedsCompletion(connection):
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(savingsGoals)")}
+    pending = connection.execute("SELECT sql FROM sqlite_schema WHERE name = 'pendingSubmissions'").fetchone()
+    return not {"autoIncoming", "coverShortfalls"} <= columns or not pending or "'goal'" not in pending[0]
+
+
+def migrateToVersion33(connection):
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(savingsGoals)")}
+        for field in ("autoIncoming", "coverShortfalls"):
+            if field not in columns:
+                connection.execute(f"ALTER TABLE savingsGoals ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0 CHECK ({field} IN (0, 1))")
+            connection.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS savingsGoals_{field} ON savingsGoals(ledgerId, accountId) WHERE {field} = 1")
+        for action in ("INSERT", "UPDATE", "DELETE"):
+            connection.execute(f"DROP TRIGGER IF EXISTS auditsavingsGoals{action}")
+        installTableAuditTriggers(connection, ("savingsGoals",))
+
+        definition = connection.execute("SELECT sql FROM sqlite_schema WHERE name = 'pendingSubmissions'").fetchone()[0]
+        if "'goal'" not in definition:
+            sequence = connection.execute("SELECT rowid, seq FROM sqlite_sequence WHERE name = 'pendingSubmissions'").fetchone()
+            objects = connection.execute("SELECT sql FROM sqlite_schema WHERE tbl_name = 'pendingSubmissions' AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type, name").fetchall()
+            definition = definition[definition.index("("):].replace("kind IN ('transaction', 'transfer')", "kind IN ('transaction', 'transfer', 'goal')").replace(
+                "(kind = 'transfer' AND originalRole IS NULL AND transactionId IS NULL)",
+                "(kind = 'transfer' AND originalRole IS NULL AND transactionId IS NULL) OR "
+                "(kind = 'goal' AND source = 'integration' AND originalRole IS NULL AND transactionId IS NULL AND transferId IS NULL AND pinned = 0)",
+            )
+            connection.execute("DROP VIEW IF EXISTS temp.scopedpendingSubmissions")
+            connection.execute("CREATE TABLE pendingSubmissionsNext " + definition)
+            connection.execute("INSERT INTO pendingSubmissionsNext SELECT * FROM pendingSubmissions")
+            connection.execute("DROP TABLE pendingSubmissions")
+            connection.execute("ALTER TABLE pendingSubmissionsNext RENAME TO pendingSubmissions")
+            connection.execute("DELETE FROM sqlite_sequence WHERE name = 'pendingSubmissions'")
+            if sequence:
+                connection.execute("INSERT INTO sqlite_sequence(rowid, name, seq) VALUES (?, 'pendingSubmissions', ?)", (sequence["rowid"], sequence["seq"]))
+            for row in objects:
+                connection.execute(row[0])
+        installBrowserRecordIds(connection)
+        connection.execute("PRAGMA user_version = 33")
+
+
+uuidReferenceColumns = {
+    "accountId": "accounts", "fromAccountId": "accounts", "toAccountId": "accounts",
+    "categoryId": "categories", "parentCategoryId": "categories", "reimbursementCategoryId": "categories",
+    "goalId": "savingsGoals", "transactionId": "transactions", "executedTransactionId": "transactions",
+    "templateId": "transactionTemplates", "linkedTemplateId": "transactionTemplates",
+    "planId": "simulatorPlans", "duplicatePlanId": "simulatorPlans", "rowId": "simulatorRows",
+    "proposalId": "pendingSubmissions", "lastProposalId": "pendingSubmissions",
+    "integrationId": "integrationSecrets", "secretId": "integrationSecrets",
+    "userId": "users", "creatorUserId": "users", "recipientUserId": "users",
+    "ownerUserId": "users", "invitedBy": "users", "ownerId": "users",
+    "recipientId": "users", "formerOwnerId": "users", "newOwnerId": "users",
+    "invitationId": "sharingInvitations", "lastInvitationId": "sharingInvitations",
+}
+
+budgetKeyTables = {"plan": "sinkingFundPlans", "flexible": "flexibleCategoryBudgets",
+                   "payment": "plannedCreditPayments", "income": "expectedIncomePlans"}
+actorKeyTables = {"user": "users", "integration": "integrationSecrets"}
+singletonKeys = {
+    "dailyBackupState": "cb31d22f-cb1c-4f06-8f78-4206e5d30ecd",
+    "pushConfiguration": "4307ef83-2478-422f-9fc2-4cdcb37b1212",
+}
+
+uuidPrimaryKey = f"""id TEXT PRIMARY KEY NOT NULL DEFAULT ({randomUuidSql})
+    CHECK(length(id) = 36 AND length(replace(id, '-', '')) = 32
+        AND substr(id, 9, 1) = '-' AND substr(id, 14, 1) = '-'
+        AND substr(id, 19, 1) = '-' AND substr(id, 24, 1) = '-'
+        AND substr(id, 15, 1) = '4' AND substr(id, 20, 1) GLOB '[89ab]'
+        AND replace(id, '-', '') NOT GLOB '*[^0-9a-f]*')"""
+
+
+def migrateUuidKeys(connection):
+    """Promote the remaining record identities and their references within schema 33."""
+    for table in (*ledgerTables, "savingsGoals", "users"):
+        connection.execute(f"DROP VIEW IF EXISTS temp.scoped{table}")
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            tables = {row["name"]: row["sql"] for row in connection.execute("""SELECT name, sql FROM sqlite_schema
+                WHERE type = 'table' AND name NOT LIKE 'sqlite_%'""")}
+            columnsByTable = {
+                table: {row["name"]: row for row in connection.execute("SELECT * FROM pragma_table_info(?)", (table,))}
+                for table in tables
+            }
+            promoted = {table for table in uuidKeyTables & tables.keys() if columnsByTable[table]["id"]["type"] != "TEXT"}
+            if not promoted:
+                return
+            aliases, retired = {}, {}
+
+            def identity(table, ledgerId, value):
+                # Notifications store the last invitation across ledger enrollments.
+                scopedLedger = ledgerId if table != "sharingInvitations" and "ledgerId" in columnsByTable.get(table, {}) else None
+                return table, scopedLedger, value
+
+            for row in connection.execute("SELECT * FROM browserRecordIds ORDER BY rowid"):
+                if row["recordType"] in promoted:
+                    registry = aliases if row["active"] else retired
+                    registry[identity(row["recordType"], row["ledgerId"], row["recordId"])] = row["publicId"]
+            for table in sorted(promoted):
+                ledgerColumn = "ledgerId" if "ledgerId" in columnsByTable[table] else "NULL"
+                for row in connection.execute(f'SELECT id, {ledgerColumn} AS scope FROM "{table}"'):
+                    key = identity(table, row["scope"], row["id"])
+                    if key not in aliases:
+                        aliases[key] = singletonKeys.get(table) or str(uuid4())
+            missing = {}
+
+            def historicalId(table, ledgerId, value, *, retiredFirst=False):
+                if table not in promoted:
+                    return value
+                if type(value) is str and value.isascii() and value.isdecimal() and len(value) <= 19:
+                    value = int(value)
+                if type(value) is not int:
+                    return value
+                key = identity(table, ledgerId, value)
+                # A missing or reused legacy identity must never bind a draft to a replacement.
+                if retiredFirst and key in retired:
+                    return retired[key]
+                if key not in aliases and key not in retired and key not in missing:
+                    missing[key] = str(uuid4())
+                return aliases.get(key) or retired.get(key) or missing[key]
+
+            def convertBudgetKey(key, ledgerId):
+                parts = key.removeprefix("removed:").split(":", 1)
+                if len(parts) != 2 or parts[0] not in budgetKeyTables:
+                    return key
+                removed = key.startswith("removed:")
+                identifier = historicalId(budgetKeyTables[parts[0]], ledgerId, parts[1], retiredFirst=removed)
+                return f"{'removed:' if removed else ''}{parts[0]}:{identifier}"
+
+            def migrateJson(raw, ledgerId, recordType=None, *, pending=False):
+                if raw is None:
+                    return None
+                try:
+                    original = json.loads(raw)
+                except (TypeError, ValueError):
+                    return raw
+
+                def rewrite(value, recordType=None):
+                    if isinstance(value, list):
+                        return [rewrite(item, recordType) for item in value]
+                    if not isinstance(value, dict):
+                        return value
+                    result = {}
+                    for field, entry in value.items():
+                        target = recordType if field == "id" else uuidReferenceColumns.get(field)
+                        if field == "actorId":
+                            target = actorKeyTables.get(value.get("actorKind"))
+                        if target in promoted:
+                            result[field] = historicalId(target, ledgerId, entry, retiredFirst=pending)
+                        elif field == "value" and recordType == "applicationSettings" and value.get("key") == "reimbursementCategoryId":
+                            result[field] = historicalId("categories", ledgerId, entry)
+                        elif field == "selectedBudgetItems" and isinstance(entry, dict):
+                            result[field] = {convertBudgetKey(key, ledgerId): name for key, name in entry.items()}
+                        elif field in {"originalContent", "reviewContent", "sourceSnapshot", "movedSnapshot"} and isinstance(entry, str):
+                            nestedType = "transactions" if field in {"sourceSnapshot", "movedSnapshot"} else None
+                            result[field] = migrateJson(entry, ledgerId, nestedType, pending=pending)
+                        else:
+                            result[field] = rewrite(entry)
+                    return result
+
+                if recordType == "budgetSelection" and isinstance(original, dict):
+                    updated = {convertBudgetKey(key, ledgerId): name for key, name in original.items()}
+                else:
+                    updated = rewrite(original, recordType)
+                return json.dumps(updated, ensure_ascii=False, separators=(",", ":"), sort_keys=True) if updated != original else raw
+
+            triggers = connection.execute("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY rowid").fetchall()
+            for trigger in triggers:
+                connection.execute(f'DROP TRIGGER "{trigger["name"]}"')
+
+            sequences = {row["name"]: row for row in connection.execute("SELECT rowid, name, seq FROM sqlite_sequence")} if hasTable(connection, "sqlite_sequence") else {}
+            for table, definition in tables.items():
+                columns = columnsByTable[table]
+                references = {field: target for field, target in uuidReferenceColumns.items() if field in columns}
+                references.update({row["from"]: row["table"] for row in connection.execute("SELECT * FROM pragma_foreign_key_list(?)", (table,))
+                                   if row["to"] == "id" and row["table"] in uuidKeyTables})
+                if table in promoted:
+                    references["id"] = table
+                references = {field: target for field, target in references.items()
+                              if target in promoted and columns[field]["type"] == "INTEGER"}
+                if not references:
+                    continue
+                indexes = connection.execute("SELECT sql FROM sqlite_schema WHERE tbl_name = ? AND type = 'index' AND sql IS NOT NULL ORDER BY rowid", (table,)).fetchall()
+                sequence = sequences.get(table)
+                nextTable = f"{table}UuidMigration"
+                definition = definition[definition.index("("):]
+                for field in references:
+                    if field == "id":
+                        pattern = r"\bid\s+INTEGER\s+PRIMARY KEY(?:\s+AUTOINCREMENT)?\b"
+                        replacement = uuidPrimaryKey
+                        if table in singletonKeys:
+                            fixed = singletonKeys[table]
+                            replacement = f"id TEXT PRIMARY KEY NOT NULL DEFAULT ('{fixed}')"
+                            definition = re.sub(r"\bid INTEGER PRIMARY KEY DEFAULT 1\b", "id INTEGER PRIMARY KEY", definition)
+                            definition = definition.replace("CHECK(id = 1)", f"CHECK(id = '{fixed}')")
+                    elif table == "pushSubscriptions" and field == "lastProposalId":
+                        pattern = r"\blastProposalId\s+INTEGER\s+NOT NULL\b"
+                        replacement = "lastProposalId TEXT"
+                    else:
+                        pattern = rf"\b{field}\s+INTEGER\b"
+                        replacement = f"{field} TEXT"
+                        if columns[field]["pk"] and sum(bool(column["pk"]) for column in columns.values()) == 1:
+                            replacement += " NOT NULL"
+                    definition, changed = re.subn(pattern, replacement, definition, count=1, flags=re.I)
+                    if changed != 1:
+                        raise RuntimeError(f"Unable to migrate the {table}.{field} UUID reference")
+                connection.execute(f'CREATE TABLE "{nextTable}" {definition}')
+                columnList = ", ".join(f'"{column}"' for column in columns)
+                placeholders = ", ".join("?" for _ in columns)
+                preserveRowOrder = table in promoted
+                if preserveRowOrder:
+                    columnList = f"rowid, {columnList}"
+                    placeholders = f"?, {placeholders}"
+
+                def translated(row):
+                    ledgerId = row["ledgerId"] if "ledgerId" in columns else None
+                    values = {column: row[column] for column in columns}
+                    for column, target in references.items():
+                        value = row[column]
+                        if column == "lastProposalId":
+                            values[column] = historicalId(target, ledgerId, value) if value else None
+                        elif value is not None:
+                            values[column] = aliases[identity(target, ledgerId, value)]
+                    return (row["oldRowOrder"], *values.values()) if preserveRowOrder else tuple(values.values())
+
+                connection.executemany(f'INSERT INTO "{nextTable}" ({columnList}) VALUES ({placeholders})',
+                                       (translated(row) for row in connection.execute(f'SELECT rowid AS oldRowOrder, * FROM "{table}" ORDER BY rowid')))
+                connection.execute(f'DROP TABLE "{table}"')
+                connection.execute(f'ALTER TABLE "{nextTable}" RENAME TO "{table}"')
+                if sequence is not None and "id" not in references:
+                    connection.execute("DELETE FROM sqlite_sequence WHERE name = ?", (table,))
+                    connection.execute("INSERT INTO sqlite_sequence(rowid, name, seq) VALUES (?, ?, ?)",
+                                       (sequence["rowid"], table, sequence["seq"]))
+                for index in indexes:
+                    connection.execute(index["sql"])
+
+            if "categories" in promoted:
+                for row in connection.execute("SELECT ledgerId, value FROM applicationSettings WHERE key = 'reimbursementCategoryId'").fetchall():
+                    connection.execute("UPDATE applicationSettings SET value = ? WHERE ledgerId = ? AND key = 'reimbursementCategoryId'",
+                                       (historicalId("categories", row["ledgerId"], row["value"]), row["ledgerId"]))
+
+            for row in connection.execute("SELECT id, ledgerId, selectedBudgetItems FROM savingsGoals WHERE selectedBudgetItems IS NOT NULL").fetchall():
+                selection = migrateJson(row["selectedBudgetItems"], row["ledgerId"], "budgetSelection")
+                if selection != row["selectedBudgetItems"]:
+                    connection.execute("UPDATE savingsGoals SET selectedBudgetItems = ? WHERE id = ?", (selection, row["id"]))
+
+            for row in connection.execute("SELECT id, ledgerId, status, originalContent, reviewContent, sourceSnapshot FROM pendingSubmissions").fetchall():
+                fields = ("originalContent", "reviewContent", "sourceSnapshot")
+                migrated = [migrateJson(row[field], row["ledgerId"], "transactions" if field == "sourceSnapshot" else None,
+                                        pending=row["status"] == "Pending") for field in fields]
+                if migrated != [row[field] for field in fields]:
+                    connection.execute("UPDATE pendingSubmissions SET originalContent=?, reviewContent=?, sourceSnapshot=? WHERE id=?",
+                                       (*migrated, row["id"]))
+
+            for table, recordType in (("auditEvents", None), ("userEvents", "users")):
+                for row in connection.execute(f"SELECT * FROM {table}").fetchall():
+                    ledgerId = row["ledgerId"] if table == "auditEvents" else None
+                    actorId = historicalId(actorKeyTables.get(row["actorKind"]), ledgerId, row["actorId"])
+                    kind = recordType or row["recordType"]
+                    before = migrateJson(row["beforeValues"], ledgerId, kind)
+                    after = migrateJson(row["afterValues"], ledgerId, kind)
+                    connection.execute(f"UPDATE {table} SET actorId=?, beforeValues=?, afterValues=? WHERE id=?",
+                                       (actorId, before, after, row["id"]))
+                    if table == "auditEvents":
+                        key = historicalId(kind, ledgerId, row["recordId"])
+                        connection.execute("UPDATE auditEvents SET recordId = ? WHERE id = ?", (key, row["id"]))
+
+            for row in connection.execute("SELECT id, ledgerId, subscription FROM pushSubscriptions").fetchall():
+                subscription = migrateJson(row["subscription"], row["ledgerId"])
+                if subscription != row["subscription"]:
+                    connection.execute("UPDATE pushSubscriptions SET subscription = ? WHERE id = ?", (subscription, row["id"]))
+
+            for trigger in triggers:
+                if not trigger["name"].startswith("browserId"):
+                    connection.execute(trigger["sql"])
+            if connection.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("UUID migration failed the foreign key check")
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON")
 
 
 def migrateBrowserSessions(connection):

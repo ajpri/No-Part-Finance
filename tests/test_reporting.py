@@ -5,6 +5,7 @@ from tests.test_support import initializeTestDatabase
 from tests.test_support import ownerClient
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -477,7 +478,7 @@ class HistoryReportingTests(unittest.TestCase):
         self.connection.execute("UPDATE accounts SET active = 0 WHERE id = ?", (self.creditId,))
         self.connection.execute("UPDATE categories SET active = 0 WHERE id = ?", (self.expenseId,))
         self.connection.commit()
-        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         for accountId in (self.cashId, self.creditId):
             with self.subTest(accountId=accountId):
                 result = self.history(accountId=accountId, type="transfers", description="Move", amountMode="exact", amount="7.00")
@@ -489,7 +490,7 @@ class HistoryReportingTests(unittest.TestCase):
         self.assertEqual({"Purchase", "Refund"}, {row["description"] for row in categorized["transactions"]})
         self.assertEqual({"expenseCents": 1500, "incomeCents": 0, "transferPaymentCents": 0}, categorized["summary"])
         self.assertEqual([], self.history(categoryId=self.expenseId, type="transfers")["transactions"])
-        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
 
     def testAllHistorySortsUseDisplayedEventValuesWithNullCategoriesLast(self):
         expectedOrders = {
@@ -520,7 +521,7 @@ class HistoryReportingTests(unittest.TestCase):
         self.assertEqual(expected, {row["description"]: row["displayAmountCents"] for row in history["transactions"]})
         self.assertEqual(expected, {row["description"]: row["displayAmountCents"] for row in
             combinedRecentEvents([dict(row) for row in self.connection.execute(
-                "SELECT t.*, a.name AS accountName, c.name AS categoryName, c.reportingRole AS categoryRole FROM transactions t JOIN accounts a ON a.id=t.accountId LEFT JOIN categories c ON c.id=t.categoryId ORDER BY t.id DESC"
+                "SELECT t.*, a.name AS accountName, c.name AS categoryName, c.reportingRole AS categoryRole FROM transactions t JOIN accounts a ON a.id=t.accountId LEFT JOIN categories c ON c.id=t.categoryId ORDER BY t.rowid DESC"
             )], limit=20)})
         for description in ("Purchase", "Refund", "Receipt", "Reversal"):
             self.connection.execute("UPDATE transactions SET pinned = 1 WHERE description = ?", (description,))
@@ -578,7 +579,7 @@ class HistoryReportingTests(unittest.TestCase):
         with patch.object(applicationModule, "connectDatabase", tracedConnect):
             events = self.history()["transactions"]
         self.assertGreater(len(events), 40)
-        self.assertEqual(1, sum("FROM scopedtransactions AS t" in statement for statement in statements))
+        self.assertEqual(1, sum("FROM transactions AS t" in statement for statement in statements))
         self.assertFalse(any("WHERE t.id =" in statement or "WHERE t.transferId =" in statement for statement in statements), "History must not issue one eligibility lookup per event")
         for event in events:
             try:
@@ -600,7 +601,7 @@ class HistoryReportingTests(unittest.TestCase):
              (self.cashId, "2024-02-29", "Newest ID on tied date", -400, self.expenseId)],
         )
         self.connection.commit()
-        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")]
+        ledgerBefore = [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")]
         expectedDescriptions = ["Refund", "Move", "Newest ID on tied date", "Invalid categorized link", "History"]
 
         for refresh in range(2):
@@ -619,10 +620,11 @@ class HistoryReportingTests(unittest.TestCase):
                 self.assertTrue(all(event["simulatorEligible"] == historyEligibility[event["id"]] for event in dashboardEvents))
                 self.assertEqual([False, True, False, False, False], [event["combinedTransfer"] for event in recentEvents])
                 self.assertEqual((self.cashId, self.creditId, 700), tuple(recentEvents[1][key] for key in ("fromAccountId", "toAccountId", "displayAmountCents")))
-                eventOrder = [(event["date"], event["id"]) for event in recentEvents]
+                insertionOrder = dict(self.connection.execute("SELECT id, rowid FROM transactions"))
+                eventOrder = [(event["date"], insertionOrder[event["id"]]) for event in recentEvents]
                 self.assertEqual(sorted(eventOrder, reverse=True), eventOrder)
 
-        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY id")])
+        self.assertEqual(ledgerBefore, [tuple(row) for row in self.connection.execute("SELECT * FROM transactions ORDER BY rowid")])
 
 class TemplateTests(unittest.TestCase):
     def setUp(self):
@@ -717,6 +719,13 @@ class DashboardUiTests(unittest.TestCase):
         self.databasePath = Path(self.temporaryDirectory.name) / "dashboard-ui.db"
         self.client = ownerClient(createApp(self.databasePath))
 
+    def assertInOrder(self, text, *labels):
+        for first, second in zip(labels, labels[1:]):
+            with self.subTest(first=first, second=second):
+                self.assertIn(first, text)
+                self.assertIn(second, text)
+                self.assertLess(text.index(first), text.index(second))
+
     def testDashboardUiContainsRequiredPlainControls(self):
         htmlResponse = self.client.get("/")
         cssResponse = self.client.get("/styles.css")
@@ -724,57 +733,36 @@ class DashboardUiTests(unittest.TestCase):
         css = cssResponse.get_data(as_text=True)
         htmlResponse.close()
         cssResponse.close()
-        self.assertLess(html.index("Cash Accounts"), html.index("Credit Cards and Loans"))
-        self.assertLess(html.index("Credit Cards and Loans"), html.index("Transaction Breakdown"))
-        self.assertLess(html.index("Transaction Breakdown"), html.index("Pinned Transactions"))
-        self.assertLess(html.index("Pinned Transactions"), html.index("Recent Transactions"))
+        self.assertInOrder(html, "Cash Accounts", "Credit Cards and Loans", "Transaction Breakdown",
+                           "Pinned Transactions", "Recent Transactions")
         self.assertIn('id="totalCreditBalance"', html)
         self.assertIn('id="totalCreditUtilization"', html)
-        self.assertLess(html.index("Transaction Breakdown"), html.index("Recent Transactions"))
         self.assertLess(html.index("Template"), html.index("transactionDate"))
         self.assertIn('id="dashboardStartDate" type="date" disabled', html)
         self.assertIn('id="dashboardEndDate" type="date" disabled', html)
         self.assertIn('id="dashboardCustomDates" class="customDateControls" hidden', html)
         self.assertIn("Hide zeros", html)
-        self.assertIn("Expense by Category", html)
-        self.assertIn("Expense by Account", html)
-        self.assertIn("Expense Details by Category", html)
-        self.assertIn("Expense Details by Account", html)
-        self.assertIn("Income by Account", html)
-        self.assertIn("Net Transactions by Account", html)
-        self.assertIn("Balance Change by Account", html)
-        self.assertLess(html.index("Expense by Category</option>"), html.index("Expense Details by Category"))
-        self.assertLess(html.index("Expense Details by Category"), html.index("Expense by Account</option>"))
-        self.assertLess(html.index("Expense by Account</option>"), html.index("Expense Details by Account"))
-        self.assertLess(html.index("Expense Details by Account"), html.index("Income by Account"))
-        self.assertLess(html.index("Income by Account"), html.index("Net Transactions by Account"))
-        self.assertLess(html.index("Net Transactions by Account"), html.index("Balance Change by Account"))
         self.assertIn('<label>Breakdown <select id="dashboardBreakdown">', html)
-        self.assertLess(html.index('id="dashboardBreakdown"'), html.index('id="dashboardPeriod"'))
-        self.assertLess(html.index('id="dashboardPeriod"'), html.index('id="dashboardStartDate"'))
+        options = html.split('<select id="dashboardBreakdown">', 1)[1].split("</select>", 1)[0]
+        self.assertInOrder(options, "Expense by Category</option>", "Expense Details by Category",
+                           "Expense by Account</option>", "Expense Details by Account", "Income by Account",
+                           "Net Transactions by Account", "Balance Change by Account")
+        self.assertInOrder(html, 'id="dashboardBreakdown"', 'id="dashboardPeriod"',
+                           'id="dashboardStartDate"', 'id="dashboardEndDate"')
         dashboardPeriods = html.split('<select id="dashboardPeriod">', 1)[1].split("</select>", 1)[0]
         self.assertIn('<option value="thisQuarter">This Quarter</option>', dashboardPeriods)
         self.assertIn('<option value="lastQuarter">Last Quarter</option>', dashboardPeriods)
-        self.assertLess(dashboardPeriods.index('value="last30Days"'), dashboardPeriods.index("<hr>"))
-        self.assertLess(dashboardPeriods.index("<hr>"), dashboardPeriods.index('value="lastMonth"'))
-        self.assertLess(dashboardPeriods.index('value="lastMonth"'), dashboardPeriods.index('value="custom"'))
-        self.assertLess(html.index('id="dashboardStartDate"'), html.index('id="dashboardEndDate"'))
+        self.assertInOrder(dashboardPeriods, 'value="last30Days"', "<hr>", 'value="lastMonth"', 'value="custom"')
         self.assertNotIn('data-breakdown-view=', html)
         self.assertIn('data-breakdown-panel="expenseCategory"', html)
-        self.assertIn('data-breakdown-panel="expenseAccount" hidden', html)
-        self.assertIn('data-breakdown-panel="expenseAccountCategory" hidden', html)
-        self.assertIn('<th>Account / Category</th><th class="amount">Amount</th>', html)
-        self.assertIn('data-breakdown-panel="expenseCategoryAccount" hidden', html)
-        self.assertIn('<th>Category / Account</th><th class="amount">Amount</th>', html)
-        self.assertIn('data-breakdown-panel="incomeAccount" hidden', html)
-        self.assertIn('data-breakdown-panel="netChangeAccount" hidden', html)
-        self.assertIn('<th>Account</th><th class="amount">Net Change</th>', html)
-        self.assertIn('data-breakdown-panel="balanceChangeAccount" hidden', html)
-        self.assertIn('<th>Account</th><th class="amount">Balance Change</th>', html)
-        self.assertIn("Bulk Entry", html)
-        self.assertIn("Reconcile Balance", html)
-        self.assertIn("Download Backup", html)
-        self.assertIn("Currently calculated balance", html)
+        for panel in ("expenseAccount", "expenseAccountCategory", "expenseCategoryAccount",
+                      "incomeAccount", "netChangeAccount", "balanceChangeAccount"):
+            self.assertIn(f'data-breakdown-panel="{panel}" hidden', html)
+        for title, amount in (("Account / Category", "Amount"), ("Category / Account", "Amount"),
+                              ("Account", "Net Change"), ("Account", "Balance Change")):
+            self.assertIn(f'<th>{title}</th><th class="amount">{amount}</th>', html)
+        for label in ("Bulk Entry", "Reconcile Balance", "Download Backup", "Currently calculated balance"):
+            self.assertIn(label, html)
         self.assertIn('id="actualBalance"', html)
         self.assertNotIn('id="adjustmentDate"', html)
         self.assertNotIn('id="openingDate"', html)
@@ -893,8 +881,7 @@ class MinimumAndPlanningReportTests(unittest.TestCase):
     def testProjectedUtilizationBadgeUsesPercentageOnlyForVisibleLabel(self):
         cashId = createAccount(self.connection, "Cash", "cash", openingBalance="100.00")
         cardId = createAccount(self.connection, "Card", "credit", "Credit Card", creditLimit="100.00", openingBalance="30.00")
-        self.connection.execute("INSERT INTO simulatorPlans (name, planDate) VALUES ('Plan', '2026-08-27')")
-        planId = self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]
+        planId = self.connection.execute("INSERT INTO simulatorPlans (name, planDate) VALUES ('Plan', '2026-08-27') RETURNING id").fetchone()[0]
         self.connection.execute("INSERT INTO simulatorRows (planId, rowType, rowOrder, fromAccountId) VALUES (?, 'live', 1, ?)", (planId, cashId))
         self.connection.execute("INSERT INTO simulatorRows (planId, rowType, rowOrder, fromAccountId, toAccountId, label, amountCents) VALUES (?, 'transfer', 2, ?, ?, 'Payment', 1)", (planId, cashId, cardId))
         self.connection.commit()
@@ -1028,7 +1015,7 @@ class DashboardUtilizationTests(unittest.TestCase):
         ordinaryId = ledger.createTransaction(self.connection, cashId, "2026-10-01", "Example ordinary", expenseId, "4.00")
         transferId = ledger.createTransfer(self.connection, "2026-10-01", cashId, self.cardId, "5.00", "Example payment")
         with self.connection:
-            invalidId = self.connection.execute("INSERT INTO transactions (accountId,date,description,amountCents,transferId) VALUES (?, '2026-10-01', 'Invalid linked fixture', -123, 'invalid-fixture')", (cashId,)).lastrowid
+            invalidId = self.connection.execute("INSERT INTO transactions (accountId,date,description,amountCents,transferId) VALUES (?, '2026-10-01', 'Invalid linked fixture', -123, 'invalid-fixture') RETURNING id", (cashId,)).fetchone()[0]
         before = self.snapshot()
         reference = None
         for client, path, headers in ((self.owner, "/api/dashboard", {}), (self.auditor, "/api/dashboard", {}), (self.agent, "/api/integration/read/dashboard", self.headers)):
@@ -1148,17 +1135,16 @@ class CategoryRollupTests(unittest.TestCase):
         self.assertEqual(0, sum(row[0] for row in self.connection.execute("SELECT amountCents FROM transactions")))
 
     def testWriteLockProtectsHierarchyAndTransactionRevalidation(self):
-        originalPrepare = database.prepareTransaction
-        def stalePrepare(*arguments, **keywords):
-            transactionValues = originalPrepare(*arguments, **keywords)
-            # A second connection establishes a rollup after preflight but before the write lock.
-            otherConnection = connectDatabase(self.databasePath)
-            try:
-                database.createCategory(otherConnection, "Concurrent child", self.parentId)
-            finally:
-                otherConnection.close()
-            return transactionValues
-        with patch.object(database, "prepareTransaction", side_effect=stalePrepare):
+        originalExecute = self.connection.execute
+
+        def concurrentCategory(sql, parameters=()):
+            if sql == "BEGIN IMMEDIATE":
+                # A second connection establishes a rollup before the posting acquires its write lock.
+                with closing(connectDatabase(self.databasePath)) as otherConnection:
+                    database.createCategory(otherConnection, "Concurrent child", self.parentId)
+            return originalExecute(sql, parameters)
+
+        with patch.object(self.connection, "execute", side_effect=concurrentCategory):
             with self.assertRaisesRegex(database.ValidationError, "Rollup"):
                 self.addExpense(self.parentId)
         self.assertFalse(self.connection.in_transaction)
@@ -1172,11 +1158,8 @@ class CategoryRollupTests(unittest.TestCase):
         originalValues = database.optionalTemplateValues
         def staleTemplateValues(*arguments, **keywords):
             templateValues = originalValues(*arguments, **keywords)
-            otherConnection = connectDatabase(self.databasePath)
-            try:
+            with closing(connectDatabase(self.databasePath)) as otherConnection:
                 database.createCategory(otherConnection, "Concurrent template child", self.parentId)
-            finally:
-                otherConnection.close()
             return templateValues
         with patch.object(database, "optionalTemplateValues", side_effect=staleTemplateValues):
             with self.assertRaisesRegex(database.ValidationError, "Rollup"):

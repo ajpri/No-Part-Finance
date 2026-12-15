@@ -1,7 +1,7 @@
 """Integration requests, authentication, Pending decisions, and retry integrity."""
 
 import tests  # Enable the production-database guard before application imports.
-from tests.test_support import snapshotWithoutLoginTime
+from tests.test_support import integrationCredentials, snapshotWithoutLoginTime
 import csv
 import json
 import re
@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 import zipfile
+from contextlib import closing
 from io import BytesIO, StringIO
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -23,30 +24,30 @@ from tests.test_support import connectFixtureDatabase as connectDatabase
 from tests.test_support import resolveOpenApiReference, signIn
 
 
-class IntegrationApiTests(unittest.TestCase):
+def setupIntegrationDatabase(testCase, filename):
+    testCase.directory = tempfile.TemporaryDirectory()
+    testCase.addCleanup(testCase.directory.cleanup)
+    testCase.path = Path(testCase.directory.name) / filename
+    testCase.app = createApp(testCase.path)
+    testCase.connection = connectDatabase(testCase.path)
+    testCase.addCleanup(testCase.connection.close)
+    createUser(testCase.connection, "owner", "Owner", "owner password", firstName="Owner")
+
+
+class IntegrationFixture:
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.path = Path(self.directory.name) / "test-finance.db"
-        self.app = createApp(self.path)
-        self.app.config["PACKAGE_OUTPUT_DIRECTORY"] = str(Path(self.directory.name) / "packages")
-        self.connection = connectDatabase(self.path)
-        createUser(self.connection, "owner", "Owner", "owner password", firstName="Owner")
+        setupIntegrationDatabase(self, "test-finance.db")
+        self.app.config["PACKAGE_OUTPUT_DIRECTORY"] = str(self.path.parent / "packages")
         createUser(self.connection, "auditor", "Auditor", "auditor password", firstName="Auditor")
         self.cashId = createAccount(self.connection, "Example Cash", "cash", openingBalance="100.00")
         self.creditId = createAccount(self.connection, "Example Card", "credit", "Credit Card", openingBalance="50.00")
         self.expenseId = createCategory(self.connection, "Example Expense")
         self.incomeId = createCategory(self.connection, "Example Income", reportingRole="income")
-        self.secretId = createIntegrationSecret(self.connection, "Example Agent")
-        self.secret = self.connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (self.secretId,)).fetchone()[0]
-        self.headers = {"Authorization": "Bearer " + self.secret}
+        self.secretId, self.secret, self.headers = integrationCredentials(self.connection)
         self.owner = self.app.test_client()
         self.assertEqual(302, signIn(self.owner).status_code)
         self.agent = self.app.test_client()
         self.proposed = {"submissionId": "example-1", "date": "2026-10-01", "accountId": self.cashId, "description": "Example expense", "categoryId": self.expenseId, "amount": "50.00"}
-
-    def tearDown(self):
-        self.connection.close()
-        self.directory.cleanup()
 
     def submit(self, proposed=None):
         return self.agent.post("/api/integration/submissions", json=proposed or self.proposed, headers=self.headers)
@@ -58,6 +59,8 @@ class IntegrationApiTests(unittest.TestCase):
         # Compare all authoritative state without printing synthetic credentials on failure.
         return tuple(snapshotWithoutLoginTime(self.connection))
 
+
+class IntegrationApiTests(IntegrationFixture, unittest.TestCase):
     def testMaintainedMutationAuthenticationAndCsrfLeaveDatabaseUnchanged(self):
         otherOwner = self.app.test_client()
         self.assertEqual(302, signIn(otherOwner).status_code)
@@ -139,7 +142,7 @@ class IntegrationApiTests(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         rows = response.get_json()
         self.assertEqual(list(browserById), [row["id"] for row in rows])
-        self.assertEqual(1, sum("FROM scopedtransactionTemplates AS tt" in statement for statement in statements))
+        self.assertEqual(1, sum("FROM transactionTemplates AS tt" in statement for statement in statements))
         self.assertFalse(any("SELECT active, accountClass FROM scopedaccounts WHERE id =" in statement or "SELECT c.*, EXISTS(" in statement for statement in statements))
         for row in rows:
             eligible, role = expected[row["id"]]
@@ -152,6 +155,8 @@ class IntegrationApiTests(unittest.TestCase):
             self.assertFalse({"accountActive", "accountClass", "categoryActive", "categoryRole", "hasChildren"} & row.keys())
         self.assertEqual(before, list(self.connection.iterdump()))
 
+
+class IntegrationApprovalTests(IntegrationFixture, unittest.TestCase):
     def testProposalApprovalUsesAllEntrySignsOnCashAndCredit(self):
         updateCategory(self.connection, self.expenseId, "Income-looking name", reportingRole="expense")
         updateCategory(self.connection, self.incomeId, "Expense-looking name", reportingRole="income")
@@ -178,10 +183,11 @@ class IntegrationApiTests(unittest.TestCase):
         response = self.owner.post("/api/pending/decision", json={"decision": "approve", "rows": decisions, "approveAll": True})
         self.assertEqual(200, response.status_code)
         self.assertEqual(8, response.get_json()["count"])
-        self.assertEqual(expectedLedger, [row[0] for row in self.connection.execute("SELECT amountCents FROM transactions ORDER BY id")])
+        self.assertEqual(expectedLedger, [row[0] for row in self.connection.execute("SELECT amountCents FROM transactions ORDER BY rowid")])
         response = self.agent.get("/api/integration/read/transactions?period=all", headers=self.headers)
         self.assertEqual(200, response.status_code)
-        events = sorted(response.get_json()["transactions"], key=lambda event: event["id"])
+        byId = {event["id"]: event for event in response.get_json()["transactions"]}
+        events = [byId[row[0]] for row in self.connection.execute("SELECT id FROM transactions ORDER BY rowid")]
         self.assertEqual(expectedDisplay, [event["displayAmountCents"] for event in events])
         balances = {row["id"]: row["balanceCents"] for row in self.owner.get("/api/accounts").get_json() if row["accountClass"] != "system"}
         self.assertEqual({self.cashId: 9800, self.creditId: -5200}, balances)
@@ -229,7 +235,7 @@ class IntegrationApiTests(unittest.TestCase):
         for selected, approveAll, failedId in [(rows[:1], False, first), (rows, False, second), (rows, True, second)]:
             with self.subTest(approveAll=approveAll, rowCount=len(selected)):
                 with self.connection:
-                    self.connection.execute(f"CREATE TRIGGER taskFourApprovalFailure BEFORE UPDATE OF status ON pendingSubmissions WHEN NEW.id = {failedId} AND NEW.status = 'Approved' BEGIN SELECT RAISE(ABORT, 'late approval status failure'); END")
+                    self.connection.execute(f"CREATE TRIGGER taskFourApprovalFailure BEFORE UPDATE OF status ON pendingSubmissions WHEN NEW.id = '{failedId}' AND NEW.status = 'Approved' BEGIN SELECT RAISE(ABORT, 'late approval status failure'); END")
                 before = self.taskFourSnapshot()
                 report = self.owner.get("/api/dashboard?period=all").get_json()
                 response = self.owner.post("/api/pending/decision", json={"decision": "approve", "rows": selected, "approveAll": approveAll})
@@ -246,7 +252,7 @@ class IntegrationApiTests(unittest.TestCase):
         first = self.submit().get_json()["id"]
         second = self.submit({**self.proposed, "submissionId": "reject-second"}).get_json()["id"]
         with self.connection:
-            self.connection.execute(f"CREATE TRIGGER taskFourRejectionFailure BEFORE UPDATE OF status ON pendingSubmissions WHEN NEW.id = {second} AND NEW.status = 'Rejected' BEGIN SELECT RAISE(ABORT, 'late rejection status failure'); END")
+            self.connection.execute(f"CREATE TRIGGER taskFourRejectionFailure BEFORE UPDATE OF status ON pendingSubmissions WHEN NEW.id = '{second}' AND NEW.status = 'Rejected' BEGIN SELECT RAISE(ABORT, 'late rejection status failure'); END")
         before = self.taskFourSnapshot()
         report = self.owner.get("/api/dashboard?period=all").get_json()
         request = {"decision": "reject", "rows": [{"id": first, "reviewVersion": 0}, {"id": second, "reviewVersion": 0}]}
@@ -257,9 +263,11 @@ class IntegrationApiTests(unittest.TestCase):
         with self.connection:
             self.connection.execute("DROP TRIGGER taskFourRejectionFailure")
         self.assertEqual(200, self.owner.post("/api/pending/decision", json=request).status_code)
-        self.assertEqual(["Rejected", "Rejected"], [row[0] for row in self.connection.execute("SELECT status FROM pendingSubmissions ORDER BY id")])
+        self.assertEqual(["Rejected", "Rejected"], [row[0] for row in self.connection.execute("SELECT status FROM pendingSubmissions ORDER BY rowid")])
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
 
+
+class IntegrationAuthorizationTests(IntegrationFixture, unittest.TestCase):
     def testPublicDocumentationAndNoOwnerExposure(self):
         emptyApp = createApp(Path(self.directory.name) / "empty.db")
         client = emptyApp.test_client()
@@ -380,6 +388,8 @@ class IntegrationApiTests(unittest.TestCase):
                 self.assertEqual(200, response.status_code)
         self.assertEqual(403, self.agent.get("/api/accounts", headers=self.headers).status_code)
 
+
+class IntegrationReadTests(IntegrationFixture, unittest.TestCase):
     def testReadContractAndPaginationWithoutSecretsOrExternalBalances(self):
         for operationPath, operations in json.loads((Path(__file__).resolve().parents[1] / "openapi.json").read_text()).get("paths").items():
             if "read/" not in operationPath:
@@ -438,7 +448,7 @@ class IntegrationApiTests(unittest.TestCase):
         self.assertEqual((2, 7000, 3000, 4000), tuple(result[key] for key in ("count", "targetCents", "savedCents", "remainingCents")))
         self.assertEqual([{
             "accountId": self.cashId, "accountName": "Example Cash", "count": 2, "balanceCents": 2500,
-            "savedCents": 3000, "unassignedCents": -500, "overAllocated": True, "shortfallCents": 500,
+            "savedCents": 3000, "targetCents": 7000, "unassignedCents": -500, "overAllocated": True, "shortfallCents": 500,
         }], result["accounts"])
         self.assertTrue(before == self.taskFourSnapshot(), "Savings Goals read changed database state")
 
@@ -486,6 +496,8 @@ class IntegrationApiTests(unittest.TestCase):
         ledger.setIntegrationState(self.connection, self.secretId, False)
         self.assertEqual(401, self.agent.get(path, headers=self.headers).status_code)
 
+
+class IntegrationIdentityTests(IntegrationFixture, unittest.TestCase):
     def testPendingHasNoLedgerEffectAndIdentitySurvivesCorrectionRestart(self):
         initialBalance = self.owner.get("/api/accounts").get_json()
         result = self.submit()
@@ -572,6 +584,8 @@ class IntegrationApiTests(unittest.TestCase):
         self.assertEqual(401, restarted.test_client().get("/api/integration/read/accounts", headers=self.headers).status_code)
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
 
+
+class IntegrationReviewTests(IntegrationFixture, unittest.TestCase):
     def testHistoryGroupingArchivedRowsAndInvalidTransferSigns(self):
         transferId = createTransfer(self.connection, "2026-10-01", self.cashId, self.creditId, "10.00", "Example payment")
         createTransaction(self.connection, self.creditId, "2026-10-01", "Example refund", self.expenseId, "-2.00")
@@ -654,16 +668,13 @@ class IntegrationApiTests(unittest.TestCase):
         barrier = threading.Barrier(2)
         from database import savePendingReview
         def save(description):
-            connection = connectDatabase(self.path)
-            try:
+            with closing(connectDatabase(self.path)) as connection:
                 barrier.wait()
                 try:
                     savePendingReview(connection, proposalId, {**fields, "description": description})
                     return "saved"
                 except SubmissionConflict:
                     return "stale"
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertCountEqual(["saved", "stale"], list(pool.map(save, ["First", "Second"])))
         for decision in ["approve", "reject"]:
@@ -691,7 +702,7 @@ class IntegrationApiTests(unittest.TestCase):
         response = self.owner.post("/api/pending/decision", json=request)
         self.assertEqual(200, response.status_code)
         self.assertEqual(2, response.get_json()["count"])
-        self.assertEqual([2000, 3000], [row[0] for row in self.connection.execute("SELECT amountCents FROM transactions ORDER BY id")])
+        self.assertEqual([2000, 3000], [row[0] for row in self.connection.execute("SELECT amountCents FROM transactions ORDER BY rowid")])
         self.assertEqual(0, self.owner.get("/api/pending").get_json()["count"])
         self.assertEqual(409, self.owner.post("/api/pending/decision", json=request).status_code)
         self.assertEqual(2, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
@@ -738,16 +749,13 @@ class IntegrationApiTests(unittest.TestCase):
             self.connection.execute("DROP TRIGGER forceApprovalFailure")
         barrier = threading.Barrier(2)
         def approve():
-            connection = connectDatabase(self.path)
-            try:
+            with closing(connectDatabase(self.path)) as connection:
                 barrier.wait()
                 try:
                     decidePendingTransactions(connection, "approve", [self.approveRow(first)])
                     return "approved"
                 except SubmissionConflict:
                     return "stale"
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=2) as pool:
             outcomes = list(pool.map(lambda _: approve(), range(2)))
         self.assertCountEqual(["approved", "stale"], outcomes)
@@ -756,17 +764,16 @@ class IntegrationApiTests(unittest.TestCase):
     def testConcurrentSubmissionIsOneDurableIdentity(self):
         barrier = threading.Barrier(2)
         def submit():
-            connection = connectDatabase(self.path)
-            try:
+            with closing(connectDatabase(self.path)) as connection:
                 barrier.wait()
                 return submitPendingEntry(connection, self.secretId, self.proposed)
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: submit(), range(2)))
         self.assertEqual(results[0][0]["id"], results[1][0]["id"])
         self.assertCountEqual([True, False], [result[1] for result in results])
 
+
+class IntegrationExportTests(IntegrationFixture, unittest.TestCase):
     def testBackupRestoreIncludesExactCredentialAndSubmissionState(self):
         self.submit()
         backupBytes = self.owner.get("/api/backup").get_data()
@@ -775,31 +782,25 @@ class IntegrationApiTests(unittest.TestCase):
         self.owner.delete(f"/api/integration-secrets/{self.secretId}")
         restored = createApp(backupPath)
         self.assertEqual(401, restored.test_client().get("/api/integration/read/accounts", headers=self.headers).status_code)
-        connection = connectDatabase(backupPath)
-        try:
+        with closing(connectDatabase(backupPath)) as connection:
             self.assertEqual(1, connection.execute("SELECT active FROM integrationSecrets WHERE id=?", (self.secretId,)).fetchone()[0])
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM pendingSubmissions").fetchone()[0])
             self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
-        finally:
-            connection.close()
 
     def testPackagesCarryMatchingVersionAndExactCredentialsOnlyWithDatabase(self):
         from packageApplication import applicationVersion
         response = self.owner.get("/api/package")
         try:
             self.assertEqual(200, response.status_code)
-            self.assertIn("26.12", response.headers["Content-Disposition"])
+            self.assertIn("26.12.15", response.headers["Content-Disposition"])
             with zipfile.ZipFile(BytesIO(response.get_data())) as archive:
                 copiedPath = Path(self.directory.name) / "package-database.db"
                 copiedPath.write_bytes(archive.read("No-Part-Finance/finance.db"))
-                self.assertIn('applicationVersion = "26.12"', archive.read("No-Part-Finance/packageApplication.py").decode())
+                self.assertIn('applicationVersion = "26.12.15"', archive.read("No-Part-Finance/packageApplication.py").decode())
                 self.assertIn("No-Part-Finance/users.py", archive.namelist())
                 self.assertIn("No-Part-Finance/openapi.json", archive.namelist())
-            connection = connectDatabase(copiedPath)
-            try:
+            with closing(connectDatabase(copiedPath)) as connection:
                 self.assertIsNone(connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (self.secretId,)).fetchone()[0])
-            finally:
-                connection.close()
         finally:
             response.close()
         auditor = self.app.test_client()
@@ -809,7 +810,7 @@ class IntegrationApiTests(unittest.TestCase):
             with zipfile.ZipFile(BytesIO(response.get_data())) as archive:
                 self.assertNotIn("No-Part-Finance/finance.db", archive.namelist())
                 self.assertFalse(any(self.secret.encode() in archive.read(name) for name in archive.namelist()))
-        self.assertEqual("26.12", applicationVersion)
+        self.assertEqual("26.12.15", applicationVersion)
 
     def testAuditorAndIntegrationSimulatorReadsNeverWrite(self):
         planId = createSimulatorPlan(self.connection, "Example Plan", "2026-10-01")
@@ -823,25 +824,13 @@ class IntegrationApiTests(unittest.TestCase):
 
 class IntegrationApiFixture(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.databasePath = Path(self.directory.name) / "synthetic.db"
-        self.backupsPath = Path(self.directory.name) / "backups"
-        self.backupsPath.mkdir()
-        self.application = createApp(self.databasePath)
-        self.connection = connectDatabase(self.databasePath)
-        createUser(self.connection, "owner", "Owner", "owner password", firstName="Owner")
+        setupIntegrationDatabase(self, "synthetic.db")
         self.cash = ledger.createAccount(self.connection, "Example Cash", "cash")
         self.expense = ledger.createCategory(self.connection, "Example Expense")
-        self.integrationId = ledger.createIntegrationSecret(self.connection, "Example Agent")
-        self.secret = self.connection.execute("SELECT secret FROM integrationSecrets WHERE id = ?", (self.integrationId,)).fetchone()[0]
-        self.headers = {"Authorization": "Bearer " + self.secret}
-        self.client = self.application.test_client()
-        self.limit = self.application.config["MAX_CONTENT_LENGTH"]
+        self.integrationId, self.secret, self.headers = integrationCredentials(self.connection)
+        self.client = self.app.test_client()
+        self.limit = self.app.config["MAX_CONTENT_LENGTH"]
         self.proposal = {"submissionId": "example", "date": "2026-10-01", "accountId": self.cash, "categoryId": self.expense, "description": "Example purchase", "amount": "1.00"}
-
-    def tearDown(self):
-        self.connection.close()
-        self.directory.cleanup()
 
     def snapshot(self):
         return tuple(snapshotWithoutLoginTime(self.connection))
@@ -909,111 +898,26 @@ class IntegrationRequestSizeTests(IntegrationApiFixture):
         response = self.client.post("/api/integration/submissions", data=b"{invalid", content_type="application/json", headers=self.headers)
         self.assertEqual(400, response.status_code)
         self.assertEqual({"error"}, set(response.get_json()))
-        owner = self.application.test_client()
+        owner = self.app.test_client()
         signIn(owner)
         response = owner.post("/api/transactions", data=self.bodyWithSize(self.limit + 1), content_type="application/json")
         self.assertEqual(413, response.status_code)
         self.assertEqual("text/html", response.mimetype)
         self.assertEqual(before, self.snapshot())
 
-class IntegrationPrintTests(IntegrationApiFixture):
-    prefix = "/api/integration/read/"
-
-    def printReport(self, screen, **filters):
-        return self.client.get(self.prefix + screen + ".html", query_string=filters, headers=self.headers)
-
-    def testDashboardPrintAppliesDateBreakdownAndZeroFilters(self):
-        ledger.createAccount(self.connection, "Zero Cash", "cash")
-        ledger.createTransaction(self.connection, self.cash, "2026-10-01", "Included purchase", self.expense, "10.00")
-        ledger.createTransaction(self.connection, self.cash, "2026-10-31", "Included refund", self.expense, "-1.00")
-        ledger.createTransaction(self.connection, self.cash, "2026-11-01", "Outside period", self.expense, "90.00")
-        filters = {"period": "custom", "startDate": "2026-10-01", "endDate": "2026-10-31"}
-        choices = {
-            "expenseCategory": "Expense by Category",
-            "expenseCategoryAccount": "Expense Details by Category",
-            "expenseAccount": "Expense by Account",
-            "expenseAccountCategory": "Expense Details by Account",
-            "incomeAccount": "Income by Account",
-            "netChangeAccount": "Net Transactions by Account",
-            "balanceChangeAccount": "Balance Change by Account",
-        }
-        for breakdown, label in choices.items():
-            with self.subTest(breakdown=breakdown):
-                response = self.printReport("dashboard", breakdown=breakdown, **filters)
-                self.assertEqual(200, response.status_code)
-                self.assertEqual("text/html; charset=utf-8", response.headers["Content-Type"])
-                html = response.get_data(as_text=True)
-                self.assertIn(f"{label} · 2026-10-01 to 2026-10-31", html)
-                self.assertIn("<dt>Expenses</dt><dd>$9.00</dd>", html)
-                self.assertNotIn("Zero Cash", html)
-        self.assertIn("Zero Cash", self.printReport("dashboard", hideZeros="false", **filters).get_data(as_text=True))
-        for invalid in ({"breakdown": "anything"}, {"hideZeros": "yes"}, {"period": "custom"}, {"ledger": "another"}):
-            error = self.printReport("dashboard", **invalid)
-            self.assertEqual(400, error.status_code)
-            self.assertIn("error", error.get_json())
-
-    def testTransactionsPrintEscapesLedgerTextAndKeepsTotalsWhenPaged(self):
-        ledger.createTransaction(self.connection, self.cash, "2026-10-01", "Printable <script>alert(1)</script>", self.expense, "10.00")
-        ledger.createTransaction(self.connection, self.cash, "2026-10-02", "Printable refund", self.expense, "-2.00")
-        ledger.createTransaction(self.connection, self.cash, "2026-10-03", "Other item", self.expense, "73.00")
-        response = self.printReport("transactions", period="all", description="Printable", sort="amount", direction="desc", limit=1)
-        html = response.get_data(as_text=True)
-        self.assertEqual(200, response.status_code)
-        self.assertIn("Showing 1 of 2 transactions", html)
-        self.assertIn("Printable &lt;script&gt;alert(1)&lt;/script&gt;", html)
-        self.assertIn("<dt>Expenses</dt><dd>$8.00</dd>", html)
-        self.assertIn("Example Expense", html)
-        self.assertNotIn("Printable refund", html)
-        self.assertNotIn("Other item", html)
-        self.assertNotIn("<script>", html)
-
-    def testAllPrintViewsAreDocumentedReadOnlyAndAuthenticated(self):
-        planId = ledger.createSimulatorPlan(self.connection, "Example plan", "2026-10-01")
-        ledger.saveSimulatorRow(self.connection, planId, None, "live", fromAccountId=self.cash)
-        ledger.setPaychecksPerYear(self.connection, 26)
-        templateId = ledger.createTemplate(self.connection, "Example insurance plan", self.cash, "Insurance", self.expense, "88.00")
-        ledger.createSinkingFundPlan(self.connection, templateId, "quarterly", "2026-10-01")
-        before = self.snapshot()
-        contract = self.client.get("/openapi.json").get_json()
-        for screen, filters, expected in (
-            ("dashboard", {}, "Transaction Breakdown"),
-            ("transactions", {"period": "all"}, "Totals for matching transactions"),
-            ("budget", {"date": "2026-10-11"}, "As of date: 2026-10-11"),
-            ("simulator", {"plan": planId}, "Example plan"),
-            ("settings", {}, "<th scope=\"row\">Paychecks Per Year</th><td>26</td>"),
-        ):
+class RetiredStandaloneReportTests(IntegrationApiFixture):
+    def testStandaloneUrlsAreAbsentFromRoutingAndOpenApi(self):
+        browser = self.app.test_client()
+        signIn(browser)
+        paths = self.client.get("/openapi.json").get_json()["paths"]
+        for screen in ("dashboard", "transactions", "budget", "simulator", "settings"):
             with self.subTest(screen=screen):
-                route = self.prefix + screen + ".html"
-                self.assertEqual(401, self.client.get(route).status_code)
-                response = self.printReport(screen, **filters)
-                self.assertEqual(200, response.status_code)
-                documentedResponse = resolveOpenApiReference(contract, contract["paths"][route]["get"]["responses"]["200"])
-                self.assertIn(response.mimetype, documentedResponse["content"])
-                self.assertEqual("no-store", response.headers["Cache-Control"])
-                html = response.get_data(as_text=True)
-                self.assertIn(f"No Part Finance - {screen.title()}", html)
-                self.assertIn(expected, html)
-                self.assertNotIn(self.secret, html)
-        self.assertEqual(before, self.snapshot())
-        self.assertEqual(404, self.printReport("pending").status_code)
-        self.assertEqual(302, self.client.get("/dashboard/print").status_code)
-        self.assertEqual(403, self.client.get("/dashboard/print", headers=self.headers).status_code)
-        browser = self.application.test_client()
-        self.assertEqual(302, signIn(browser).status_code)
-        self.assertEqual(200, browser.get("/dashboard/print", query_string={"breakdown": "incomeAccount"}).status_code)
-        self.assertEqual(403, browser.get("/dashboard/print?ledger=unavailable").status_code)
-        self.assertEqual(401, browser.get(self.prefix + "dashboard.html").status_code)
-        session = browser.get("/api/session").get_json()
-        created = browser.post("/api/ledgers", json={"name": "Separate reporting ledger"},
-                               headers={"X-CSRF-Token": session["csrfToken"]})
-        self.assertEqual(201, created.status_code)
-        self.assertEqual(409, browser.get("/dashboard/print").status_code)
-        other = browser.get("/dashboard/print", query_string={"ledger": created.get_json()["id"], "hideZeros": "false"})
-        self.assertEqual(200, other.status_code)
-        self.assertNotIn("Example Cash", other.get_data(as_text=True))
-        original = browser.get("/dashboard/print", query_string={"ledger": session["ledgerId"], "hideZeros": "false"})
-        self.assertEqual(200, original.status_code)
-        self.assertIn("Example Cash", original.get_data(as_text=True))
+                integrationReport = f"/api/integration/read/{screen}.html"
+                self.assertNotIn(integrationReport, paths)
+                response = self.client.get(integrationReport, headers=self.headers)
+                self.assertEqual(404, response.status_code)
+                self.assertEqual({"error": "Read resource does not exist"}, response.get_json())
+                self.assertEqual(404, browser.get(f"/{screen}/print").status_code)
 
 
 class IntegrationHistoryFilterTests(IntegrationApiFixture):
@@ -1095,7 +999,7 @@ class IntegrationHistoryFilterTests(IntegrationApiFixture):
         self.assertEqual(102, len(complete))
         self.assertEqual([complete[0], complete[-1]], self.csvRows(self.historyCsv(**matches, limit=1, offset=100)))
         self.assertEqual([complete[0], complete[-1]], self.csvRows(self.historyCsv(**matches, offset=100)))
-        self.assertEqual([complete[0]], self.csvRows(self.historyCsv(accountId=999999)))
+        self.assertEqual([complete[0]], self.csvRows(self.historyCsv(accountId="fe2969ad-0c40-49f2-8273-fa9d9e225bd4")))
         for filters in ({"accountId": ""}, {"categoryId": "0"}, {"includeSummary": "true"}, {"limit": "501"},
                         {"offset": "-1"}, {"amountMode": "exact", "amount": "bad"}, {"ledger": "other"}):
             with self.subTest(filters=filters):
@@ -1116,7 +1020,7 @@ class IntegrationHistoryFilterTests(IntegrationApiFixture):
         otherIntegration = ledger.createIntegrationSecret(self.connection, "Second integration")
         otherSecret = self.connection.execute("SELECT secret FROM scopedintegrationSecrets WHERE id = ?", (otherIntegration,)).fetchone()[0]
         self.assertEqual(401, self.client.get(self.csvPath).status_code)
-        owner = self.application.test_client()
+        owner = self.app.test_client()
         self.assertEqual(302, signIn(owner).status_code)
         self.assertEqual(401, owner.get(self.csvPath).status_code)
         rows = self.csvRows(self.client.get(self.csvPath, query_string={"period": "all"}, headers={**self.headers, "X-Ledger-ID": otherLedger}))
@@ -1134,7 +1038,7 @@ class IntegrationHistoryFilterTests(IntegrationApiFixture):
                     response = self.history(**{name: value, "includeSummary": "true", "description": "Example", "limit": "1", "offset": "0"})
                     self.assertEqual(400, response.status_code)
                     self.assertEqual("application/json", response.mimetype)
-                    self.assertEqual({"error": ("Account" if name == "accountId" else "Category") + " ID must be a positive integer"}, response.get_json())
+                    self.assertEqual({"error": "Account ID must be a UUID" if name == "accountId" else "Category ID must be a UUID"}, response.get_json())
                     self.assertEqual(before, self.snapshot())
         for filters in ({"accountId": self.cash, "categoryId": "0"}, {"accountId": "", "categoryId": self.expense}):
             self.assertEqual(400, self.history(**filters).status_code)
@@ -1144,7 +1048,7 @@ class IntegrationHistoryFilterTests(IntegrationApiFixture):
         result = self.history(includeSummary="true").get_json()
         self.assertEqual(4, result["total"])
         self.assertEqual({"expenseCents": 800, "incomeCents": 0, "transferPaymentCents": 500}, result["summary"])
-        for filters in ({"accountId": 999999}, {"categoryId": 999999}, {"accountId": self.cash, "categoryId": 999999}):
+        for filters in ({"accountId": "fe2969ad-0c40-49f2-8273-fa9d9e225bd4"}, {"categoryId": "13e437b0-e48d-4ba8-852c-f4241683d95a"}, {"accountId": self.cash, "categoryId": "13e437b0-e48d-4ba8-852c-f4241683d95a"}):
             with self.subTest(filters=filters):
                 response = self.history(includeSummary="true", **filters)
                 self.assertEqual(200, response.status_code)
@@ -1155,15 +1059,16 @@ class IntegrationHistoryFilterTests(IntegrationApiFixture):
         self.assertEqual(800, result["summary"]["expenseCents"])
         self.assertEqual(before, self.snapshot())
 
-    def testArchivedReferencesStillMatchAndIntegerSyntaxIsPreserved(self):
+    def testArchivedAccountAndCategoryUuidSyntax(self):
         with self.connection:
             self.connection.execute("UPDATE accounts SET active = 0 WHERE id = ?", (self.cash,))
             self.connection.execute("UPDATE categories SET active = 0 WHERE id = ?", (self.expense,))
         before = self.snapshot()
-        for value in (str(self.cash), f"+{self.cash}", f" {self.cash} ", f"0{self.cash}"):
-            response = self.history(accountId=value)
-            self.assertEqual(200, response.status_code)
-            self.assertEqual(4, response.get_json()["total"])
+        response = self.history(accountId=self.cash)
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(4, response.get_json()["total"])
+        self.assertEqual(400, self.history(accountId=f"+{self.cash}").status_code)
+        self.assertEqual(400, self.history(categoryId=f"+{self.expense}").status_code)
         result = self.history(accountId=self.cash, categoryId=self.expense).get_json()
         self.assertEqual(2, result["total"])
         self.assertEqual(before, self.snapshot())
@@ -1197,14 +1102,14 @@ class IntegrationHistoryFilterTests(IntegrationApiFixture):
     def testPermissionsAndBrowserStableIdBehaviorRemainUnchanged(self):
         before = self.snapshot()
         self.assertEqual(401, self.client.get(self.historyPath, query_string={"accountId": "0"}).status_code)
-        owner = self.application.test_client()
+        owner = self.app.test_client()
         signIn(owner)
-        auditor = self.application.test_client()
+        auditor = self.app.test_client()
         signIn(auditor, "Auditor", "auditor password")
         for browser in (owner, auditor):
             self.assertEqual(401, browser.get(self.historyPath, query_string={"accountId": self.cash}).status_code)
-            self.assertEqual(200, browser.get("/api/transactions?period=all&accountId=0").status_code)
-            self.assertEqual([], browser.get("/api/transactions?period=all&accountId=0").get_json())
+            self.assertEqual(400, browser.get("/api/transactions?period=all&accountId=0").status_code)
+            self.assertEqual(200, browser.get("/api/transactions", query_string={"period": "all", "accountId": self.cash}).status_code)
         self.assertEqual(before, self.snapshot())
 
 

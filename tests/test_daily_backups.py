@@ -152,7 +152,7 @@ class DailyBackupTests(unittest.TestCase):
         with patch.object(ledger, "schemaVersion", 31):
             ledger.initializeDatabase(legacy)
         ledger.initializeDatabase(legacy)
-        self.assertEqual(1, len(list(self.backups.glob("pre-migration-v31-to-v32-*.db"))))
+        self.assertEqual(1, len(list(self.backups.glob("pre-migration-v31-to-v33-*.db"))))
         self.assertFalse(list(self.backups.glob("*-daily-*.db")))
 
         with closing(ledger.connectDatabase(self.path)) as connection:

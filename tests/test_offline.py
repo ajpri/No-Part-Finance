@@ -1,17 +1,13 @@
 """Read-only Dashboard snapshots, offline navigation, and cache isolation."""
 
 import tests  # Enable the production-database guard before application imports.
-import os
-import subprocess
+from tests.test_support import appScript, runNode, runNodeCheck
 import unittest
 from pathlib import Path
 from tests.test_support import PwaFixture
 
-class OfflineDashboardTests(PwaFixture, unittest.TestCase):
+class OfflineBrowserTests(unittest.TestCase):
     def testOfflineSnapshotIsolationSelectionsAndNoCredentials(self):
-        node = os.environ.get("NODE_BINARY")
-        if not node:
-            self.skipTest("Set NODE_BINARY for offline storage behavior checks")
         source = Path("offline.js").read_text()
         harness = r'''
 const assert=require("node:assert/strict");
@@ -51,27 +47,11 @@ async function check(){
  await OfflineFinance.save(session,{expensesCents:500},controls);assert.equal((await OfflineFinance.available(1)).snapshots.length,1);assert.equal(OfflineFinance.policy.pushNotificationsEnabled,false);
 }
 '''
-        result = subprocess.run([node, "-e", harness + source + "\ncheck().catch(e=>{console.error(e);process.exit(1)});"], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
-
-    def testPublicOfflineShellAndWorkerContainNoFinancialState(self):
-        signedOut = self.application.test_client()
-        response = signedOut.get("/offline-shell")
-        self.assertEqual(200, response.status_code)
-        self.assertNotIn("owner password", response.get_data(as_text=True))
-        worker = signedOut.get("/service-worker.js")
-        self.assertEqual(200, worker.status_code)
-        self.assertIn("26.12", worker.get_data(as_text=True))
-        self.assertNotIn("__APPLICATION_VERSION__", worker.get_data(as_text=True))
-        self.assertEqual("no-cache", worker.headers["Cache-Control"])
+        runNodeCheck(harness + source)
 
     def testCompactOfflineTimestampKeepsOlderDates(self):
-        node = os.environ.get("NODE_BINARY")
-        if not node:
-            self.skipTest("Set NODE_BINARY for timestamp presentation checks")
-        source = Path("app.js").read_text()
-        localDate = source[source.index("function localCalendarDate("):source.index("const today =")]
-        formatter = source[source.index("function offlineUpdatedLabel("):source.index("function offlineStatus(")]
+        localDate = appScript("function localCalendarDate(", "const today =")
+        formatter = appScript("function offlineUpdatedLabel(", "function offlineStatus(")
         harness = r'''
 const assert=require("node:assert/strict");
 const now=new Date(2026,9,27,16,0);
@@ -80,15 +60,10 @@ assert.match(offlineUpdatedLabel(new Date(2026,9,26,14,35).toISOString(),now),/^
 assert.match(offlineUpdatedLabel(new Date(2025,9,26,14,35).toISOString(),now),/2025/);
 assert.equal(offlineUpdatedLabel("malformed",now),"Updated time unavailable");
 '''
-        result = subprocess.run([node, "-e", localDate + formatter + harness], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
+        runNode(localDate + formatter + harness)
 
     def testOfflineDashboardLinkProtectsDraftsWithoutNetwork(self):
-        node = os.environ.get("NODE_BINARY")
-        if not node:
-            self.skipTest("Set NODE_BINARY for offline navigation checks")
-        source = Path("app.js").read_text()
-        navigation = source[source.index("async function openCachedDashboard()"):source.index("async function showOfflineDashboard(")]
+        navigation = appScript("async function openCachedDashboard()", "async function showOfflineDashboard(")
         harness = r'''
 const assert=require("node:assert/strict");
 let offlineSnapshot={ledgerId:"selected"},offlineColdStart=false,allowDiscard=false,shown=null,closed=0,url=null;
@@ -106,9 +81,20 @@ async function check(){
  shown=null;offlineSnapshot=null;await openCachedDashboard();assert.equal(shown,null);
 }
 '''
-        result = subprocess.run([node, "-e", harness + navigation + "check().catch(e=>{console.error(e);process.exit(1)});"], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
+        runNodeCheck(harness + navigation)
 
+
+class OfflineDashboardTests(PwaFixture, unittest.TestCase):
+    def testPublicOfflineShellAndWorkerContainNoFinancialState(self):
+        signedOut = self.application.test_client()
+        response = signedOut.get("/offline-shell")
+        self.assertEqual(200, response.status_code)
+        self.assertNotIn("owner password", response.get_data(as_text=True))
+        worker = signedOut.get("/service-worker.js")
+        self.assertEqual(200, worker.status_code)
+        self.assertIn("26.12.15", worker.get_data(as_text=True))
+        self.assertNotIn("__APPLICATION_VERSION__", worker.get_data(as_text=True))
+        self.assertEqual("no-cache", worker.headers["Cache-Control"])
 
 if __name__ == "__main__":
     unittest.main()

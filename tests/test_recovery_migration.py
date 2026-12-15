@@ -1,12 +1,14 @@
 """Recovery migration, backup restoration, export, and deletion on synthetic files."""
 import hashlib
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import tests  # Enable the in-process production-database guard first.
+from tests.test_support import expectMigratedUuidReferences
 import database as ledger
 from cliDeletion import deleteTarget
 from users import createUser
@@ -23,8 +25,7 @@ class RecoveryMigrationTests(unittest.TestCase):
         self.path = self.root / "legacy30.db"
         with patch.object(ledger, "schemaVersion", 30):
             ledger.initializeDatabase(self.path)
-        connection = ledger.connectInitialLedgerDatabase(self.path)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(self.path)) as connection:
             self.owner = createUser(connection, "owner", "verified@example.test", "synthetic owner passphrase", firstName="Verified")
             self.userIds = {}
             for name in ("manual", "unconsumed", "changed", "case", "no-proof", "non-email"):
@@ -48,16 +49,14 @@ class RecoveryMigrationTests(unittest.TestCase):
                     connection.execute("INSERT INTO verificationChallenges (userId, purpose, address, verifier, issuedAt, expiresAt, consumedAt, firstName, lastName) VALUES (?, 'registration', ?, 'synthetic verifier', 1, 100, ?, 'Historical', '')", (userId, address, consumedAt))
                 for userId in (self.owner, self.userIds["manual"]):
                     connection.execute("INSERT INTO pushSubscriptions (userId, ledgerId, endpoint, subscription, lastProposalId) VALUES (?, ?, ?, ?, 0)", (userId, self.ledgerId, f"https://push.example.test/{userId}", '{"synthetic":"subscription"}'))
-        finally:
-            connection.close()
 
     def snapshot(self, path=None):
-        connection = ledger.connectDatabase(path or self.path)
-        try:
+        with closing(ledger.connectDatabase(path or self.path)) as connection:
             tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
-            return {table: [tuple(row) for row in connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid')] for table in tables}
-        finally:
-            connection.close()
+            snapshots = {table: [tuple(row) for row in connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid')] for table in tables}
+            if not snapshots.get("sqlite_sequence"):
+                snapshots.pop("sqlite_sequence", None)
+            return snapshots
 
     def assertIntegrity(self, connection, version):
         self.assertEqual(version, connection.execute("PRAGMA user_version").fetchone()[0])
@@ -68,21 +67,24 @@ class RecoveryMigrationTests(unittest.TestCase):
         before = self.snapshot()
         ledger.initializeDatabase(self.path)
         after = self.snapshot()
-        for table, rows in before.items():
-            if table == "pushSubscriptions":
-                self.assertEqual([row + (None, "Unknown client") for row in rows], after[table], table)
-            else:
-                self.assertEqual(rows, after[table], table)
-        connection = ledger.connectDatabase(self.path)
-        try:
-            self.assertEqual([(self.owner, "verified@example.test", "email-code")], [tuple(row) for row in connection.execute("SELECT * FROM recoveryEligibility")])
-            self.assertIntegrity(connection, 32)
-        finally:
-            connection.close()
-        backups = list((self.root / "backups").glob("pre-migration-v30-to-v32-*.db"))
+        with closing(ledger.connectDatabase(self.path)) as connection:
+            for table, rows in before.items():
+                if table == "sqlite_sequence":
+                    self.assertNotIn(table, after)
+                elif table == "pushSubscriptions":
+                    columns = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})")]
+                    expected = expectMigratedUuidReferences(connection, table, [row + (None, "Unknown client") for row in rows], columns)
+                    self.assertEqual(expected, after[table], table)
+                else:
+                    columns = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})")]
+                    self.assertEqual(expectMigratedUuidReferences(connection, table, rows, columns), after[table], table)
+            migratedOwner = connection.execute("SELECT id FROM users WHERE rowid = ?", (self.owner,)).fetchone()[0]
+            self.assertEqual([(migratedOwner, "verified@example.test", "email-code")], [tuple(row) for row in connection.execute("SELECT * FROM recoveryEligibility")])
+            self.assertIntegrity(connection, 33)
+        backups = list((self.root / "backups").glob("pre-migration-v30-to-v33-*.db"))
         self.assertEqual(1, len(backups))
         self.assertEqual(before, self.snapshot(backups[0]))
-        with sqlite3.connect(backups[0]) as backup:
+        with closing(sqlite3.connect(backups[0])) as backup:
             self.assertIntegrity(backup, 30)
         ledger.initializeDatabase(self.path)
         self.assertEqual(after, self.snapshot(), "Repeated initialization changes no historical state")
@@ -100,28 +102,27 @@ class RecoveryMigrationTests(unittest.TestCase):
             with self.assertLogs(level="ERROR"), self.assertRaisesRegex(RuntimeError, "synthetic recovery migration failure"):
                 ledger.initializeDatabase(self.path)
         self.assertEqual(before, self.snapshot())
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             self.assertIntegrity(connection, 30)
             for table in (*recoveryTables, "incompleteRecoveryMigration"):
                 self.assertIsNone(connection.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone())
-        backups = list((self.root / "backups").glob("pre-migration-v30-to-v32-*.db"))
+        backups = list((self.root / "backups").glob("pre-migration-v30-to-v33-*.db"))
         self.assertEqual(1, len(backups))
         self.assertEqual(before, self.snapshot(backups[0]))
 
     def testCombinedUpgradeRollsBackNotificationChangesWithRecoveryFailure(self):
         before = self.snapshot()
-        connection = ledger.connectDatabase(self.path)
-        try:
+        with closing(ledger.connectDatabase(self.path)) as connection:
             with patch.object(ledger, "migratePasswordRecovery", side_effect=RuntimeError("combined upgrade failure")):
                 with self.assertRaisesRegex(RuntimeError, "combined upgrade failure"):
                     ledger.migrateToVersion31(connection)
             self.assertIntegrity(connection, 30)
             self.assertNotIn("installationId", {row[1] for row in connection.execute("PRAGMA table_info(pushSubscriptions)")})
-        finally:
-            connection.close()
         self.assertEqual(before, self.snapshot())
 
     def seedRecoveryState(self, connection):
+        self.owner = connection.execute("SELECT id FROM users WHERE rowid = ?", (self.owner,)).fetchone()[0]
+        self.userIds["manual"] = connection.execute("SELECT id FROM users WHERE rowid = ?", (self.userIds["manual"],)).fetchone()[0]
         with connection:
             for userId in (self.owner, self.userIds["manual"]):
                 username = connection.execute("SELECT username FROM users WHERE id = ?", (userId,)).fetchone()[0]
@@ -131,8 +132,7 @@ class RecoveryMigrationTests(unittest.TestCase):
 
     def testBrowserExportOmitsRecoveryStateAndLeavesSourceUnchanged(self):
         ledger.initializeDatabase(self.path)
-        connection = ledger.connectInitialLedgerDatabase(self.path)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(self.path)) as connection:
             self.seedRecoveryState(connection)
             before = self.snapshot()
             sourceHash = hashlib.sha256(self.path.read_bytes()).digest()
@@ -140,41 +140,33 @@ class RecoveryMigrationTests(unittest.TestCase):
             ledger.exportLedgerDatabase(connection, destination)
             self.assertEqual(sourceHash, hashlib.sha256(self.path.read_bytes()).digest())
             self.assertEqual(before, self.snapshot())
-            with sqlite3.connect(destination) as exported:
-                self.assertIntegrity(exported, 32)
+            with closing(sqlite3.connect(destination)) as exported:
+                self.assertIntegrity(exported, 33)
                 for table in recoveryTables:
                     self.assertEqual(0, exported.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
                 self.assertEqual(before["transactions"], exported.execute("SELECT * FROM transactions ORDER BY rowid").fetchall())
                 self.assertTrue(all(row[0] == "" for row in exported.execute("SELECT passwordHash FROM users")))
             self.assertNotIn(b"PRIVATE_RECOVERY", destination.read_bytes())
-        finally:
-            connection.close()
 
     def testCliUserDeletionClearsOnlyTargetsRecoveryAndPreservesFinancialHistory(self):
         ledger.initializeDatabase(self.path)
-        connection = ledger.connectInitialLedgerDatabase(self.path)
-        try:
+        with closing(ledger.connectInitialLedgerDatabase(self.path)) as connection:
             self.seedRecoveryState(connection)
             before = self.snapshot()
-        finally:
-            connection.close()
         target = self.userIds["manual"]
         backupPath = deleteTarget(self.path, "user", target, str(target), self.root / "deletion-backups")
-        connection = ledger.connectDatabase(self.path)
-        try:
+        with closing(ledger.connectDatabase(self.path)) as connection:
             for table in ("recoveryEligibility", "passwordRecoveryLinks", "pushSubscriptions", "ledgerAccess", "verificationChallenges"):
                 self.assertEqual(0, connection.execute(f"SELECT COUNT(*) FROM {table} WHERE userId = ?", (target,)).fetchone()[0])
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM recoveryEligibility WHERE userId = ?", (self.owner,)).fetchone()[0])
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM passwordRecoveryLinks WHERE userId = ?", (self.owner,)).fetchone()[0])
             self.assertEqual(1, connection.execute("SELECT COUNT(*) FROM pushSubscriptions WHERE userId = ?", (self.owner,)).fetchone()[0])
             self.assertEqual((1, "Deleted user"), tuple(connection.execute("SELECT deleted, username FROM users WHERE id = ?", (target,)).fetchone()))
-            self.assertIntegrity(connection, 32)
-        finally:
-            connection.close()
+            self.assertIntegrity(connection, 33)
         after = self.snapshot()
         for table in ("transactions", "accounts", "categories", "ledgers"):
             self.assertEqual(before[table], after[table], table)
         self.assertTrue(all(row in after["auditEvents"] for row in before["auditEvents"]))
         self.assertEqual(before, self.snapshot(backupPath))
-        with sqlite3.connect(backupPath) as backup:
-            self.assertIntegrity(backup, 32)
+        with closing(sqlite3.connect(backupPath)) as backup:
+            self.assertIntegrity(backup, 33)

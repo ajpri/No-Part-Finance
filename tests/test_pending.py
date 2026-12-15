@@ -2,19 +2,19 @@
 
 import tests  # Enable the production-database guard before application imports.
 from tests.test_support import PendingFixture
-from tests.test_support import useHistoricalSchema21
+from tests.test_support import expectMigratedUuidReferences, useHistoricalSchema21
 import json
 import sqlite3
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from app import createApp
 import database as ledger
 from tests.test_support import signIn
-import os
-import subprocess
+from tests.test_support import appScript, runNodeCheck
 from unittest.mock import patch
 from users import createUser
 from tests.test_support import connectFixtureDatabase as connectDatabase
@@ -32,7 +32,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         self.assertEqual(["Example Agent", "Manual", "Example Agent", "Example Agent"], [row["label"] for row in review["rows"]])
         self.assertEqual(before, self.owner.get("/api/dashboard?period=custom&startDate=1900-01-01&endDate=2100-12-31").get_json())
         ledger.decidePendingTransactions(self.connection, "approve", self.rows(), True)
-        rows = self.connection.execute("SELECT * FROM transactions ORDER BY id").fetchall()
+        rows = self.connection.execute("SELECT * FROM transactions ORDER BY rowid").fetchall()
         self.assertEqual([-5000, 5000, -1000, 500, -300], [row["amountCents"] for row in rows])
         self.assertTrue(all(row["date"] == "2028-02-29" for row in rows))
         self.assertEqual(1, rows[2]["pinned"])
@@ -41,6 +41,111 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         self.assertEqual(500, after["expensesCents"])
         self.assertEqual(-300, after["incomeCents"])
 
+    def testBrowserAndIntegrationShareProposalUuidAndRetainRetryIdentity(self):
+        from uuid import UUID
+
+        browserHeaders = {"X-Browser-Record-Ids": "uuid"}
+        integrationHeaders = {**self.headers, **browserHeaders}
+        path = "/api/integration/submissions"
+        first = self.agent.post(path, headers=integrationHeaders, json=self.ordinary)
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(4, UUID(first.get_json()["id"]).version)
+        review = self.owner.get("/api/pending", headers=browserHeaders).get_json()["rows"][0]
+        self.assertEqual(first.get_json()["id"], review["id"])
+        self.assertEqual(self.ordinary["submissionId"], review["submissionId"])
+        self.assertEqual(4, UUID(review["accountId"]).version)
+        fields = {key: review[key] for key in ("id", "date", "accountId", "categoryId", "description", "amount", "reviewVersion")}
+        approved = self.owner.post("/api/pending/decision", headers=browserHeaders, json={
+            "decision": "approve", "rows": [{**fields, "reviewedRole": review["currentRole"]}]
+        })
+        self.assertEqual(200, approved.status_code, approved.get_json())
+        retry = self.agent.post(path, headers=integrationHeaders, json=self.ordinary)
+        self.assertEqual(200, retry.status_code)
+        self.assertEqual(first.get_json()["id"], retry.get_json()["id"])
+        self.assertEqual(4, UUID(retry.get_json()["transactionId"]).version)
+        self.assertEqual("Approved", retry.get_json()["status"])
+
+
+class PendingGoalTests(PendingFixture, unittest.TestCase):
+    def testGoalProposalChecksCashAtApprovalAndUsesTheCheckedCredit(self):
+        goalId = ledger.saveSavingsGoal(self.connection, {
+            "name": "Buffer", "accountId": self.cash, "targetBasis": "fixed", "fixedTarget": "200", "saved": "80"
+        })
+        goalSubmission = {"submissionId": "buffer", "type": "goal", "goalId": goalId, "goalRevision": 1, "amount": "60"}
+        path = "/api/integration/submissions"
+        snapshotPath = "/api/integration/read/savings-goals"
+        initial = self.agent.get(snapshotPath, headers=self.headers).get_json()
+        self.assertEqual(goalId, initial["goals"][0]["id"])
+        for invalidId in (1, "1"):
+            invalid = self.agent.post(path, json={**goalSubmission, "goalId": invalidId}, headers=self.headers)
+            self.assertEqual(400, invalid.status_code, invalid.get_json())
+        created = self.agent.post(path, json=goalSubmission, headers=self.headers)
+        self.assertEqual(201, created.status_code, created.get_json())
+        self.assertEqual(initial, self.agent.get(snapshotPath, headers=self.headers).get_json())
+        goalProposal = created.get_json()
+        contract = self.agent.get("/openapi.json").get_json()
+        pendingShape = contract["paths"]["/api/integration/pending"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        integrationQueue = self.agent.get("/api/integration/pending", headers=self.headers).get_json()
+        self.assertPendingContractShape(integrationQueue, pendingShape, contract)
+        self.assertEqual(1, integrationQueue["goalCount"])
+        self.assertEqual(404, self.updateThroughIntegration(goalProposal["id"], {
+            "goalId": goalId, "goalRevision": 1, "amount": "-60", "reviewVersion": 0
+        }).status_code)
+        self.assertEqual(409, self.agent.post(path, json={**goalSubmission, "amount": "40"}, headers=self.headers).status_code)
+
+        self.submit({**self.transfer, "fromAccountId": self.card, "toAccountId": self.cash, "amount": "60"})
+        goal, transfer = self.rows()
+        review = [dict(goal, kind="goal", selected=False), dict(transfer, kind="transfer", selected=False)]
+        for goalChecked, transferChecked, expected in ((False, False, 2000), (True, False, -4000),
+                                                        (True, True, 2000), (True, False, -4000)):
+            review[0]["selected"], review[1]["selected"] = goalChecked, transferChecked
+            preview = self.owner.post("/api/pending/goals-preview", json={"rows": review})
+            self.assertEqual(200, preview.status_code, preview.get_json())
+            self.assertEqual(expected, preview.get_json()["unassigned"][str(self.cash)])
+
+        before = self.snapshot()
+        rejected = self.owner.post("/api/pending/decision", json={"decision": "approve", "rows": [goal]})
+        self.assertEqual(400, rejected.status_code, rejected.get_json())
+        self.assertIn("Example Cash is short by $40.00", rejected.get_json()["error"])
+        self.assertEqual(before, self.snapshot())
+        approved = self.owner.post("/api/pending/decision", json={"decision": "approve", "rows": [goal, transfer]})
+        self.assertEqual(200, approved.status_code, approved.get_json())
+        self.assertEqual(14000, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        self.assertEqual([-6000, 6000], [row[0] for row in self.connection.execute("SELECT amountCents FROM transactions ORDER BY rowid")])
+        retry = self.agent.post(path, json=goalSubmission, headers=self.headers)
+        self.assertEqual(200, retry.status_code)
+        self.assertEqual(("Approved", None, None), tuple(retry.get_json()[field] for field in ("status", "transactionId", "transferId")))
+        self.assertEqual(409, self.owner.post("/api/pending/decision", json={"decision": "approve", "rows": [goal]}).status_code)
+        self.assertTrue(any(row["type"] == "Pending Savings Goal" and row["action"] == "Approved"
+                            for row in self.owner.get("/api/audit-log").get_json()["rows"]))
+
+    def testGoalReviewConfirmsNewRevisionAndApprovesMixedSignsByNet(self):
+        goalId = ledger.saveSavingsGoal(self.connection, {
+            "name": "Phone", "accountId": self.cash, "targetBasis": "fixed", "fixedTarget": "100", "saved": "80"
+        })
+        base = {"type": "goal", "goalId": goalId, "goalRevision": 1}
+        increase = self.submit({**base, "submissionId": "increase", "amount": "20"})
+        release = self.submit({**base, "submissionId": "release", "amount": "-10"})
+        ledger.saveSavingsGoal(self.connection, {"name": "Phone reserve", "targetBasis": "fixed",
+            "fixedTarget": "100", "accountId": self.cash, "saved": "80", "revision": 1}, goalId)
+        revision = ledger.readSavingsGoal(self.connection, goalId)["revision"]
+        stale, removal = self.rows()
+        with self.assertRaisesRegex(ledger.SubmissionConflict, "save the row"):
+            ledger.decidePendingTransactions(self.connection, "approve", [{**stale, "goalRevision": revision}])
+        for proposal, amount in ((increase, "30"), (release, "-10")):
+            result = self.owner.patch(f"/api/pending/{proposal['id']}", json={
+                "goalId": goalId, "goalRevision": revision, "amount": amount, "reviewVersion": 0
+            })
+            self.assertEqual(200, result.status_code, result.get_json())
+        increaseRow, releaseRow = self.rows()
+        with self.assertRaisesRegex(ledger.ValidationError, "current target"):
+            ledger.decidePendingTransactions(self.connection, "approve", [increaseRow])
+        ledger.decidePendingTransactions(self.connection, "approve", [releaseRow, increaseRow], approveAll=True)
+        self.assertEqual(10000, ledger.readSavingsGoal(self.connection, goalId)["savedCents"])
+        self.assertEqual(0, self.connection.execute("SELECT count(*) FROM transactions").fetchone()[0])
+
+
+class PendingSummaryTests(PendingFixture, unittest.TestCase):
     def testPendingSummaryUsesAllEnteredSignsAndCountsTransfersOnceWithoutWrites(self):
         self.submit({**self.ordinary, "pinned": False}, manual=True)
         self.submit({**self.ordinary, "submissionId": "refund", "accountId": self.card, "amount": "-5.00"})
@@ -127,20 +232,27 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         self.assertEqual({"transactionCents": 0, "transferCents": 0, "transactionDisplay": "$0.00", "transferDisplay": "$0.00"}, summary())
         self.assertEqual([-1234], [row[0] for row in self.connection.execute("SELECT amountCents FROM transactions")])
 
+
+class PendingSubmissionTests(PendingFixture, unittest.TestCase):
     def testDocumentedRequestsVersionAndOwnerOnlyContract(self):
         from packageApplication import applicationVersion
         contract = self.owner.get("/openapi.json").get_json()
-        self.assertEqual("26.12", applicationVersion)
+        self.assertEqual("26.12.15", applicationVersion)
         self.assertEqual(applicationVersion, contract["info"]["version"])
         body = contract["paths"]["/api/integration/submissions"]["post"]["requestBody"]["content"]["application/json"]
         shapes = body["schema"]["oneOf"]
-        self.assertEqual(2, len(shapes))
+        self.assertEqual(3, len(shapes))
         self.assertTrue(all(shape["additionalProperties"] is False for shape in shapes))
         for index, example in enumerate(body["examples"].values()):
             submitted = dict(example["value"])
             submitted["submissionId"] = f"documented-{index}"
             if submitted.get("type") == "transfer":
                 submitted.update(fromAccountId=self.cash, toAccountId=self.card)
+            elif submitted.get("type") == "goal":
+                goalId = ledger.saveSavingsGoal(self.connection, {
+                    "name": "Example goal", "targetBasis": "fixed", "fixedTarget": "100", "accountId": self.cash
+                })
+                submitted.update(goalId=goalId, goalRevision=1)
             else:
                 submitted.update(accountId=self.cash, categoryId=self.expense)
             response = self.agent.post("/api/integration/submissions", json=submitted, headers=self.headers)
@@ -219,6 +331,48 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
         self.assertEqual(201, self.owner.post("/api/pending/manual", json={**manual, "submissionId": "distinct"}).status_code)
 
+    def testManualReimbursementSavesBothProposalsAndRetriesTogether(self):
+        ledger.updateCategory(self.connection, self.expense, "Example Expense", offerReimbursement=True)
+        self.assertEqual(200, self.owner.put("/api/settings/reimbursement-category", json={"categoryId": self.income}).status_code)
+        reimbursement = {"accountId": self.card, "date": "2028-03-02", "description": "Reimbursement", "amount": "9.25"}
+        entry = {**self.ordinary, "pinned": True, "reimbursement": reimbursement}
+        path = "/api/pending/manual"
+
+        invalid = self.owner.post(path, json={**entry, "reimbursement": {**reimbursement, "amount": "invalid"}})
+        self.assertEqual(400, invalid.status_code)
+        self.assertEqual("reimbursement.amount", invalid.get_json()["field"])
+        self.assertEqual([], self.rows())
+
+        first = self.owner.post(path, json=entry)
+        retry = self.owner.post(path, json=entry)
+        self.assertEqual((201, 200), (first.status_code, retry.status_code))
+        self.assertEqual(first.get_json(), retry.get_json())
+        changed = self.owner.post(path, json={**entry, "reimbursement": {**reimbursement, "amount": "9.24"}})
+        self.assertEqual(409, changed.status_code)
+        self.assertEqual("pendingAlreadySubmitted", changed.get_json()["code"])
+        withoutReimbursement = {key: value for key, value in entry.items() if key != "reimbursement"}
+        self.assertEqual(409, self.owner.post(path, json=withoutReimbursement).status_code)
+
+        review = self.owner.get("/api/pending").get_json()
+        self.assertEqual((2, 2), (review["count"], review["transactionCount"]))
+        expense, receipt = review["rows"]
+        self.assertEqual(first.get_json()["id"], expense["id"])
+        self.assertNotIn("reimbursement", expense)
+        self.assertEqual(("Manual", self.expense, True, -1000),
+                         (expense["label"], expense["categoryId"], expense["pinned"], expense["ledgerAmountCents"]))
+        self.assertEqual(("Manual", self.income, False, 925),
+                         (receipt["label"], receipt["categoryId"], receipt["pinned"], receipt["ledgerAmountCents"]))
+        self.assertEqual((self.card, reimbursement["date"]), (receipt["accountId"], receipt["date"]))
+        self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
+
+        ledger.decidePendingTransactions(self.connection, "approve", self.rows())
+        postings = self.connection.execute("SELECT amountCents FROM transactions ORDER BY rowid").fetchall()
+        self.assertEqual([-1000, 925], [row["amountCents"] for row in postings])
+        self.assertEqual("Approved", self.owner.post(path, json=entry).get_json()["status"])
+        self.assertEqual([], self.rows())
+
+
+class PendingApprovalTests(PendingFixture, unittest.TestCase):
     def testMixedRollbackFirstTransferRowMidBatchAndDecisionFailure(self):
         self.submit({**self.ordinary, "pinned": True}, manual=True); self.submit(self.transfer)
         before = self.snapshot()
@@ -238,16 +392,13 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         self.submit(self.ordinary); self.submit(self.transfer)
         reviewed = self.rows(); barrier = threading.Barrier(2)
         def approve(_):
-            connection = connectDatabase(self.path)
-            try:
+            with closing(connectDatabase(self.path)) as connection:
                 barrier.wait()
                 try:
                     ledger.decidePendingTransactions(connection, "approve", reviewed)
                     return "approved"
                 except ledger.SubmissionConflict:
                     return "stale"
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=2) as executor:
             self.assertCountEqual(["approved", "stale"], list(executor.map(approve, [1, 2])))
         self.assertEqual(3, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
@@ -270,6 +421,8 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
             ledger.decidePendingTransactions(self.connection, "approve", self.rows(), True)
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
 
+
+class PendingMoveTests(PendingFixture, unittest.TestCase):
     def testMoveOrdinaryAllSignsPreservesSnapshotPinOffsetsAndRoundTrip(self):
         for index, (category, amount, expected) in enumerate([(self.expense, "10.00", -1000), (self.expense, "-3.00", 300), (self.income, "9.00", 900), (self.income, "-2.00", -200)]):
             event = ledger.createTransaction(self.connection, self.card, "2020-01-01", "Round trip", category, amount, True)
@@ -356,7 +509,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         ledger.decidePendingTransactions(self.connection, "approve", [row])
         self.assertEqual("2029-01-01", self.connection.execute("SELECT date FROM transactions").fetchone()[0])
         with self.connection:
-            legacyId = self.connection.execute("INSERT INTO transactions (accountId, date, description, amountCents) VALUES (?, '2020-01-01', 'Opening Balance', 100)", (self.card,)).lastrowid
+            legacyId = self.connection.execute("INSERT INTO transactions (accountId, date, description, amountCents) VALUES (?, '2020-01-01', 'Opening Balance', 100) RETURNING id", (self.card,)).fetchone()[0]
         with self.assertRaises(ledger.ValidationError):
             ledger.ledgerMoveSnapshot(self.connection, transactionId=legacyId)
         with self.assertRaises(ledger.ValidationError):
@@ -404,14 +557,17 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
                 self.connection.execute("UPDATE accounts SET pinnedForSelection = 1 WHERE id = ?", (self.external,))
         self.assertEqual(0, self.connection.execute("SELECT COUNT(*) FROM transactions").fetchone()[0])
 
+
+class PendingMigrationTests(PendingFixture, unittest.TestCase):
     def testPendingReviewMigrationPreservesAllStateAndBackup(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "version20.db"
-            ledger.initializeDatabase(path)
+            with patch.object(ledger, "migrateUuidKeys"):
+                ledger.initializeDatabase(path)
             connection = connectDatabase(path)
             with connection:
-                cashId = connection.execute("INSERT INTO accounts (name, accountClass, balanceOffsetCents, displayOrder) VALUES ('Historical Cash', 'cash', 12345, 77)").lastrowid
-                categoryId = connection.execute("INSERT INTO categories (name, reportingRole) VALUES ('Historical Expense', 'expense')").lastrowid
+                cashId = connection.execute("INSERT INTO accounts (name, accountClass, balanceOffsetCents, displayOrder) VALUES ('Historical Cash', 'cash', 12345, 77) RETURNING id").fetchone()[0]
+                categoryId = connection.execute("INSERT INTO categories (name, reportingRole) VALUES ('Historical Expense', 'expense') RETURNING id").fetchone()[0]
                 connection.execute("INSERT INTO transactions (id, accountId, date, description, amountCents, categoryId, pinned) VALUES (42, ?, '2020-01-01', 'Historical purchase', -123, ?, 1)", (cashId, categoryId))
             createUser(connection, "owner", "Historical Owner", "owner password", firstName="Historical Owner")
             secretId = ledger.createIntegrationSecret(connection, "Historical Agent")
@@ -429,29 +585,29 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
             before = {table: [dict(row) for row in connection.execute('SELECT * FROM "' + table + '"')] for table in tables}
             connection.close()
             ledger.initializeDatabase(path)
-            connection = connectDatabase(path)
-            try:
+            with closing(connectDatabase(path)) as connection:
+                migratedAccounts = dict(connection.execute(
+                    "SELECT recordId, publicId FROM browserRecordIds WHERE recordType = 'accounts' AND active = 1"))
+                migratedCashId = migratedAccounts[cashId]
+                migratedCategoryId = connection.execute("SELECT id FROM categories WHERE name = 'Historical Expense'").fetchone()[0]
                 for table, records in before.items():
+                    expected = expectMigratedUuidReferences(connection, table, records)
                     after = [dict(row) for row in connection.execute('SELECT * FROM ' + ('scopedusers' if table == 'users' else '"' + table + '"'))]
-                    self.assertEqual(records, [{key: row[key] for key in records[index]} for index, row in enumerate(after)], table)
+                    self.assertEqual(expected, [{key: row[key] for key in records[index]} for index, row in enumerate(after)], table)
                 migrated = connection.execute("SELECT * FROM pendingSubmissions").fetchone()
                 self.assertEqual(("transaction", "integration", 0, None), (migrated["kind"], migrated["source"], migrated["pinned"], migrated["transferId"]))
                 self.assertEqual(0, connection.execute("SELECT SUM(pinnedForSelection) FROM accounts").fetchone()[0])
                 self.assertEqual([], connection.execute("PRAGMA foreign_key_check").fetchall())
                 self.assertEqual("ok", connection.execute("PRAGMA integrity_check").fetchone()[0])
-                self.assertEqual(32, connection.execute("PRAGMA user_version").fetchone()[0])
-                created = ledger.createTransaction(connection, cashId, "2026-10-02", "New event", categoryId, "1.00")
-                self.assertGreater(created, 42)
-            finally:
-                connection.close()
-            backups = list((Path(directory) / "backups").glob("pre-migration-v20-to-v32-*.db"))
+                self.assertEqual(33, connection.execute("PRAGMA user_version").fetchone()[0])
+                created = ledger.createTransaction(connection, migratedCashId, "2026-10-02", "New event", migratedCategoryId, "1.00")
+                self.assertTrue(ledger.isRecordUuid(created))
+                self.assertNotEqual(migrated["transactionId"], created)
+            backups = list((Path(directory) / "backups").glob("pre-migration-v20-to-v33-*.db"))
             self.assertEqual(1, len(backups))
-            backup = sqlite3.connect(backups[0])
-            try:
+            with closing(sqlite3.connect(backups[0])) as backup:
                 self.assertEqual(20, backup.execute("PRAGMA user_version").fetchone()[0])
                 self.assertEqual(-123, backup.execute("SELECT amountCents FROM transactions WHERE id = 42").fetchone()[0])
-            finally:
-                backup.close()
 
     def testLedgerMigrationFailureRollsBackTableRebuild(self):
         ledger.createTransaction(self.connection, self.cash, "2020-01-01", "Preserved", self.expense, "1.00")
@@ -468,17 +624,16 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         self.assertEqual("ok", self.connection.execute("PRAGMA integrity_check").fetchone()[0])
         self.assertIsNone(self.connection.execute("PRAGMA foreign_key_check").fetchone())
 
+
+class PendingMoveConcurrencyTests(PendingFixture, unittest.TestCase):
     def testConcurrentMovesAndManualSubmissionsUseOneIdentity(self):
         event = ledger.createTransaction(self.connection, self.cash, "2020-01-01", "Move concurrently", self.expense, "10.00")
         snapshot = ledger.ledgerMoveSnapshot(self.connection, transactionId=event)
         barrier = threading.Barrier(2)
         def move(_):
-            connection = connectDatabase(self.path)
-            try:
+            with closing(connectDatabase(self.path)) as connection:
                 barrier.wait()
                 return ledger.moveLedgerToPending(connection, "concurrent-move", snapshot, transactionId=event)
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=2) as executor:
             outcomes = list(executor.map(move, [1,2]))
         self.assertEqual(outcomes[0][0]["id"], outcomes[1][0]["id"])
@@ -486,12 +641,9 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         barrier = threading.Barrier(2)
         manual = {**self.transfer, "submissionId": "concurrent-manual"}
         def submit(_):
-            connection = connectDatabase(self.path)
-            try:
+            with closing(connectDatabase(self.path)) as connection:
                 barrier.wait()
                 return ledger.submitPendingEntry(connection, None, manual)
-            finally:
-                connection.close()
         with ThreadPoolExecutor(max_workers=2) as executor:
             outcomes = list(executor.map(submit, [1,2]))
         self.assertEqual(outcomes[0][0]["id"], outcomes[1][0]["id"])
@@ -526,9 +678,13 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
 
     def testInvalidTransferPairsRefusedWithoutWrites(self):
         group = ledger.createTransfer(self.connection, "2026-10-01", self.cash, self.card, "5.00")
-        for mutation in ["UPDATE transactions SET description = 'Different' WHERE amountCents > 0", "UPDATE transactions SET categoryId = " + str(self.expense) + " WHERE amountCents > 0", "UPDATE transactions SET accountId = " + str(self.cash) + " WHERE amountCents > 0"]:
+        for mutation, parameters in (
+            ("UPDATE transactions SET description = ? WHERE amountCents > 0", ("Different",)),
+            ("UPDATE transactions SET categoryId = ? WHERE amountCents > 0", (self.expense,)),
+            ("UPDATE transactions SET accountId = ? WHERE amountCents > 0", (self.cash,)),
+        ):
             with self.connection:
-                self.connection.execute(mutation)
+                self.connection.execute(mutation, parameters)
             before = self.snapshot()
             with self.assertRaises(ledger.ValidationError):
                 ledger.ledgerMoveSnapshot(self.connection, transferId=group)
@@ -537,9 +693,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
                 self.connection.execute("UPDATE transactions SET description = 'Transfer', categoryId = NULL, accountId = ? WHERE amountCents > 0", (self.card,))
 
 
-
-
-
+class PendingIntegrationTests(PendingFixture, unittest.TestCase):
     def testIntegrationPendingReadAllSourcesWithoutWritesOrSecrets(self):
         self.assertEqual({"count": 0, "transactionCount": 0, "transferCount": 0, "rows": []}, self.agent.get("/api/integration/pending", headers=self.headers).get_json())
         first = self.submit(self.ordinary)
@@ -621,7 +775,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         with self.connection:
             self.connection.execute("DROP TRIGGER failApproval")
         ledger.decidePendingTransactions(self.connection, "approve", self.rows())
-        self.assertEqual(expectedAmounts, [row[0] for row in self.connection.execute("SELECT amountCents FROM transactions ORDER BY id")])
+        self.assertEqual(expectedAmounts, [row[0] for row in self.connection.execute("SELECT amountCents FROM transactions ORDER BY rowid")])
         report = self.owner.get("/api/dashboard?period=custom&startDate=1900-01-01&endDate=2100-12-31").get_json()
         self.assertEqual((2000, 2600, 600), (report["expensesCents"], report["incomeCents"], report["netCents"]))
 
@@ -669,7 +823,7 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
             self.assertEqual(proposal["id"], retried["id"])
             self.assertFalse(created)
         ledger.decidePendingTransactions(self.connection, "approve", self.rows())
-        self.assertTrue(all(row[0] > sourceId for row in self.connection.execute("SELECT id FROM transactions")))
+        self.assertNotIn(sourceId, {row[0] for row in self.connection.execute("SELECT id FROM transactions")})
         self.assertEqual([1, 1], [row[0] for row in self.connection.execute("SELECT pinned FROM transactions WHERE transferId IS NULL")])
         self.assertEqual(simulatorBefore, [dict(row) for row in self.connection.execute("SELECT * FROM simulatorRows")])
 
@@ -768,49 +922,10 @@ class PendingEntryTests(PendingFixture, unittest.TestCase):
         self.assertEqual("ok", self.connection.execute("PRAGMA integrity_check").fetchone()[0])
 
 
-    def assertPendingContractShape(self, value, shape, contract):
-        if "$ref" in shape:
-            shape = contract["components"]["schemas"][shape["$ref"].split("/")[-1]]
-        if "oneOf" in shape:
-            matches = 0
-            for branch in shape["oneOf"]:
-                try:
-                    self.assertPendingContractShape(value, branch, contract)
-                    matches += 1
-                except AssertionError:
-                    pass
-            self.assertEqual(1, matches, value)
-            return
-        types = shape.get("type", [])
-        if isinstance(types, str):
-            types = [types]
-        expected = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool, "null": type(None)}
-        if types:
-            self.assertIn(type(value), [expected[kind] for kind in types], value)
-        if "const" in shape:
-            self.assertEqual(shape["const"], value)
-        if "enum" in shape:
-            self.assertIn(value, shape["enum"])
-        if isinstance(value, dict):
-            properties = shape.get("properties", {})
-            self.assertTrue(set(shape.get("required", [])).issubset(value), value)
-            if shape.get("additionalProperties") is False:
-                self.assertTrue(set(value).issubset(properties), value)
-            for name, item in value.items():
-                if name in properties:
-                    self.assertPendingContractShape(item, properties[name], contract)
-        if isinstance(value, list):
-            for item in value:
-                self.assertPendingContractShape(item, shape["items"], contract)
-        if type(value) is int and "minimum" in shape:
-            self.assertGreaterEqual(value, shape["minimum"])
-        if isinstance(value, str) and "minLength" in shape:
-            self.assertGreaterEqual(len(value), shape["minLength"])
-
     def testIntegrationPendingPublishedContractAndExamples(self):
         from packageApplication import applicationVersion
         contract = self.owner.get("/openapi.json").get_json()
-        self.assertEqual("26.12", applicationVersion)
+        self.assertEqual("26.12.15", applicationVersion)
         self.assertEqual(applicationVersion, contract["info"]["version"])
         pending = contract["paths"]["/api/integration/pending"]["get"]
         update = contract["paths"]["/api/integration/submissions/{proposalId}"]["put"]
@@ -867,7 +982,8 @@ class PendingArrivalTests(PwaFixture, unittest.TestCase):
         self.assertEqual(201, self.submit("second").status_code)
         second = self.client.get("/api/pending/status").get_json()
         self.assertEqual(first["count"], second["count"])
-        self.assertGreater(second["latestId"], first["latestId"])
+        self.assertNotEqual(second["latestId"], first["latestId"])
+        self.assertEqual([second["latestId"]], second["ids"])
         self.login("Auditor", "auditor password")
         self.assertEqual(403, self.client.get("/api/pending/status").status_code)
         self.assertRegex(self.client.get("/api/calendar").get_json()["currentDate"], r"^\d{4}-\d{2}-\d{2}$")
@@ -881,11 +997,7 @@ class PendingArrivalTests(PwaFixture, unittest.TestCase):
         self.assertIn('id="dashboardRefreshRetry"', shell)
 
     def testDashboardLateResponseAndFailureRetainValues(self):
-        node = os.environ.get("NODE_BINARY")
-        if not node:
-            self.skipTest("Set NODE_BINARY to run asynchronous JavaScript checks")
-        source = Path("app.js").read_text()
-        functions = source[source.index("function dashboardQuery()"):source.index("function renderDashboard(dashboard)")]
+        functions = appScript("function dashboardQuery()", "function renderDashboard(dashboard)")
         harness = r'''
 const assert = require("node:assert/strict");
 let dashboardRequestId=0, dashboardCurrentDate=null, lastDashboard=null, lastDashboardQuery=null, cachedBalanceSnapshot=null, offlineMode=false;
@@ -906,15 +1018,10 @@ async function check(){
  assert.equal(displayed.value,200);assert.equal(controls["#dashboardRefreshRetry"].hidden,false);
 }
 '''
-        result = subprocess.run([node, "-e", harness + functions + "check().catch(error=>{console.error(error);process.exit(1)});"], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
+        runNodeCheck(harness + functions)
 
     def testVisibleLifecyclePausesAndHandlesCalendarRollover(self):
-        node = os.environ.get("NODE_BINARY")
-        if not node:
-            self.skipTest("Set NODE_BINARY for browser lifecycle checks")
-        source = Path("app.js").read_text()
-        functions = source[source.index("async function refreshDashboardOnReturn("):source.index('document.addEventListener("visibilitychange"')]
+        functions = appScript("async function refreshDashboardOnReturn(", 'document.addEventListener("visibilitychange"')
         harness = r'''
 const assert=require("node:assert/strict");
 let lifecycleReady=true,offlineMode=false,visibleCheckTimer=null,dashboardRefreshPromise=null;
@@ -938,8 +1045,7 @@ async function check(){
  currentPath="/transactions";await checkVisiblePage(true);assert.equal(refreshes,2);assert.equal(counts,3);
 }
 '''
-        result = subprocess.run([node, "-e", harness + functions + "check().catch(e=>{console.error(e);process.exit(1)});"], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
+        runNodeCheck(harness + functions)
 
 
 if __name__ == "__main__":

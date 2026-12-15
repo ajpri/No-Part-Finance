@@ -2,8 +2,7 @@
 
 import tests  # Enable the production-database guard before application imports.
 import os
-import shutil
-import subprocess
+from tests.test_support import appFunction, appScript, runNode, runNodeCheck
 import unittest
 from pathlib import Path
 import html
@@ -14,14 +13,9 @@ projectRoot = Path(__file__).resolve().parents[1]
 
 class FrontendAsyncTests(unittest.TestCase):
     def testTransferHelperIgnoresOutdatedResponses(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Node.js is unavailable; asynchronous frontend behavior check requires a JavaScript runtime")
-        javascript = (Path(__file__).resolve().parents[1] / "app.js").read_text(encoding="utf-8")
-        helperFunction = "async function refreshTransferAmountHelper()" + javascript.split(
-            "async function refreshTransferAmountHelper()", 1
-        )[1].split("async function editTransfer", 1)[0]
-        counterDeclaration = next((line for line in javascript.splitlines() if line.startswith("let transferHelperRequest =")), "")
+        helperFunction = appFunction("actionButton")
+        helperFunction += appScript("async function refreshTransferAmountHelper()", "async function editTransfer")
+        counterDeclaration = appScript("let transferHelperRequest =", "\n")
         harness = r"""
 const assert = require("node:assert/strict");
 const controls = {
@@ -111,15 +105,10 @@ async function check() {
 }
 check().catch((error) => { console.error(error); process.exitCode = 1; });
 """
-        completed = subprocess.run([nodePath, "-e", counterDeclaration + "\n" + helperFunction + "\n" + harness], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+        runNode(counterDeclaration + "\n" + helperFunction + "\n" + harness)
 
     def testAuditPagingIgnoresStaleResponsesAndUsesSafeText(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Node.js is unavailable; audit pagination requires a JavaScript runtime")
-        javascript = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        auditFunctions = "let auditRequestSequence =" + javascript.split("let auditRequestSequence =", 1)[1].split("function showSettingsSection", 1)[0]
+        auditFunctions = appScript("let auditRequestSequence =", "function showSettingsSection")
         harness = r'''
 const assert = require("node:assert/strict");
 const requests = [];
@@ -159,16 +148,11 @@ async function check() {
   assert.equal(controls["#auditNext"].disabled,true);
 }
 '''
-        result = subprocess.run([nodePath, "-e", harness + auditFunctions + "\ncheck().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True)
-        self.assertEqual(0, result.returncode, result.stderr)
+        runNodeCheck(harness + auditFunctions)
 
     def testAuditTimestampUsesFriendlyDateWithoutChangingServerTime(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Node.js is unavailable; timestamp formatting requires a JavaScript runtime")
-        javascript = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        friendlyDate = "function friendlyCalendarDate" + javascript.split("function friendlyCalendarDate", 1)[1].split("function submittedMoneyValue", 1)[0]
-        auditDate = "function friendlyAuditTimestamp" + javascript.split("function friendlyAuditTimestamp", 1)[1].split("function renderAuditValues", 1)[0]
+        friendlyDate = appScript("function friendlyCalendarDate", "function submittedMoneyValue")
+        auditDate = appScript("function friendlyAuditTimestamp", "function renderAuditValues")
         harness = r'''
 const assert = require("node:assert/strict");
 const browserSession = null;
@@ -178,15 +162,10 @@ assert.equal(friendlyAuditTimestamp(`${year - 1}-12-31 23:59:59 CST`), `Dec 31, 
 assert.equal(friendlyAuditTimestamp("Not recorded"), "Not recorded");
 '''
         for timezone in ("America/Chicago", "Pacific/Kiritimati", "Pacific/Honolulu"):
-            result = subprocess.run([nodePath, "-e", friendlyDate + auditDate + harness], capture_output=True, text=True, env={**os.environ, "TZ": timezone})
-            self.assertEqual(0, result.returncode, result.stderr)
+            runNode(friendlyDate + auditDate + harness, env={**os.environ, "TZ": timezone})
 
     def testCachedDashboardBalancesStayScopedAndRefreshWithoutOfflineNavigation(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Node.js unavailable")
-        source = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        functions = source[source.index("function dashboardRefreshLabel("):source.index("function renderDashboard(dashboard)")]
+        functions = appScript("function dashboardRefreshLabel(", "function renderDashboard(dashboard)")
         harness = r'''
 const assert = require("node:assert/strict");
 let browserSession={userId:7,ledgerId:"one"},currentPath="/",offlineMode=false,lastDashboard=null,lastDashboardQuery=null,cachedBalanceSnapshot=null,dashboardRequestId=0,dashboardCurrentDate=null;
@@ -232,15 +211,10 @@ async function check(){
  browserSession.ledgerId=null;currentPath="/";await showCachedDashboardBalances();assert.equal(cachedBalanceSnapshot,null);
 }
 '''
-        result = subprocess.run([nodePath, "-e", harness + functions + "check().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNodeCheck(harness + functions)
 
     def testDeniedDashboardRequestClearsProvisionalBalances(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Node.js unavailable")
-        source = (Path(__file__).resolve().parents[1] / "app.js").read_text()
-        apiFunction = source[source.index("async function api("):source.index("function option(")]
+        apiFunction = appScript("async function api(", "function option(")
         harness = r'''
 const assert=require("node:assert/strict");
 let browserSession={userId:7,ledgerId:"one"},offlineMode=false,offlineRecovery=false,lifecycleReady=true,cleared=0,redirected=0,status=403;
@@ -250,17 +224,12 @@ function clearCachedDashboardBalances(){cleared++;}
 async function fetch(){return {ok:false,status,async json(){return {error:"Access denied"};}};}
 async function check(){for(const code of [403,401]){status=code;await assert.rejects(api("/api/dashboard"),/Access denied/);}assert.equal(cleared,2);assert.equal(redirected,1);}
 '''
-        result = subprocess.run([nodePath, "-e", harness + apiFunction + "check().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNodeCheck(harness + apiFunction)
 
 class ApplicationFrontendTests(unittest.TestCase):
     def testTransactionCsvPreservesRowOrderAndEscapesSpreadsheetText(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("Node.js is unavailable; CSV formatting requires a JavaScript runtime")
-        javascript = (projectRoot / "app.js").read_text()
-        dollarsFunction = javascript[javascript.index("function dollars("):javascript.index("function friendlyCalendarDate(")]
-        csvFunction = javascript[javascript.index("function transactionCsv("):javascript.index("function exportTransactionsCsv(")]
+        dollarsFunction = appScript("function dollars(", "function friendlyCalendarDate(")
+        csvFunction = appScript("function transactionCsv(", "function exportTransactionsCsv(")
         harness = r"""
 const assert = require("node:assert/strict");
 const rows = [
@@ -275,15 +244,10 @@ assert.equal(transactionCsv(rows), header +
   '"2026-12-01","Cash, Checking","Refund of ""goods""\nSecond line","Expense",-12.34\r\n' +
   "\"2026-12-02\",\"'@Ledger\",\"' =1+1\",\"\",-0.05\r\n");
 """
-        result = subprocess.run([nodePath, "-e", dollarsFunction + csvFunction + harness], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNode(dollarsFunction + csvFunction + harness)
 
     def testAccountBalanceDisplaysStayConsistentAcrossCallers(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
-        javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
-        functions = "\n".join(javascript[javascript.index(start):javascript.index(end)] for start, end in (
+        functions = "\n".join(appScript(start, end) for start, end in (
             ("function dollars(", "function friendlyCalendarDate("),
             ("function friendlyAccountBalance(", "async function loadSimulator("),
             ("function renderSimulatorResults(", "function openSimulatorPlanDialog("),
@@ -354,16 +318,13 @@ async function check(){
  assert.equal(JSON.stringify(accounts),originalAccounts,"Formatting must never change account balances or records");
 }
 '''
-        result = subprocess.run([nodePath, "-e", functions + harness + "check().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNodeCheck(functions + harness)
 
+
+class EntryFrontendTests(unittest.TestCase):
     def testDashboardEditorsUsePythonAmountsAndPreserveSavePayloads(self):
         from app import combinedRecentEvents
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
-        javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
-        functions = "\n".join(javascript[javascript.index(start):javascript.index(end)] for start, end in (
+        functions = "\n".join(appScript(start, end) for start, end in (
             ("function dollars(", "function friendlyCalendarDate("),
             ("function showTransactionCategoryError(", "async function newTransaction("),
             ("function editOrdinaryTransaction(", "async function removeEditedTransaction("),
@@ -472,17 +433,10 @@ async function check(){
 }
 '''
         fixtures = "const events=" + json.dumps(events) + ";const expectedAmounts=" + json.dumps(expectedAmounts) + ";\n"
-        result = subprocess.run([nodePath, "-e", functions + fixtures + harness + "check().catch(error=>{console.error(error);process.exitCode=1;});"], capture_output=True, text=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        runNodeCheck(functions + fixtures + harness)
 
     def testCreditDestinationPresentationAndSavedDescription(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
-        javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
-        presentation = "function updateTransferPresentation(" + javascript.split(
-            "function updateTransferPresentation(", 1
-        )[1].split("async function refreshTransferAmountHelper", 1)[0]
+        presentation = appScript("function updateTransferPresentation(", "async function refreshTransferAmountHelper")
         harness = r'''
 const assert = require("node:assert/strict");
 const accounts = [
@@ -526,27 +480,95 @@ controls["#transferToAccount"].selectedOptions=[];
 updateTransferPresentation(true);
 assert.equal(controls["#transferDescription"].value,"Transfer");
 '''
-        balanceFunction = javascript[javascript.index("function friendlyAccountBalance("):javascript.index("async function ledgerNotification(")]
-        result = subprocess.run([nodePath, "-e", balanceFunction + presentation + harness], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        balanceFunction = appFunction("friendlyAccountBalance")
+        runNode(balanceFunction + presentation + harness)
+
+    def testDescriptionPopoverStaysNextToItsFieldWhenTheViewportPans(self):
+        position = appScript("function positionFloatingPanel(", "function closeFormDescriptionSuggestions(")
+        harness = r'''
+const assert = require("node:assert/strict");
+const window = {scrollX: 20, scrollY: 200, visualViewport: {
+  offsetLeft: 36, offsetTop: 120, pageLeft: 56, pageTop: 320, width: 300, height: 300
+}};
+const document = {documentElement: {clientWidth: 390, clientHeight: 840}};
+for (const [originLeft, originTop] of [[-20, -200], [-56, -320]]) {
+  const trigger = {
+    getBoundingClientRect() {
+      return {left: 80 + originLeft, right: 320 + originLeft, top: 500 + originTop,
+              bottom: 540 + originTop, width: 240};
+    },
+    closest() {return null;}
+  };
+  const panel = {
+    scrollTop: 10,
+    style: {},
+    getBoundingClientRect() {
+      return {left: originLeft + (parseFloat(this.style.left) || 0),
+              top: originTop + (parseFloat(this.style.top) || 0), height: 160};
+    }
+  };
+  window.visualViewport.height = 300;
+  assert.equal(positionFloatingPanel(panel, trigger, {documentPositioned: true}), true);
+  assert.equal(panel.style.left, "80px");
+  assert.equal(panel.style.top, "340px");
+  assert.equal(panel.style.maxHeight, "160px");
+  assert.equal(panel.scrollTop, 10);
+  window.visualViewport.height = 500;
+  assert.equal(positionFloatingPanel(panel, trigger, {documentPositioned: true}), true);
+  assert.equal(panel.style.top, "540px");
+}
+'''
+        runNode(position + harness)
+
+
+class ReportingFrontendTests(unittest.TestCase):
+    def testBudgetSortingAndPlanActions(self):
+        sorting = appScript("const budgetSortValues =", "function prepareBudgetSort(")
+        actions = appFunction("actionButton")
+        actions += appScript("function budgetEntryButton(", "async function createTransactionFromPlan(")
+        runNode(sorting + actions + r"""
+const assert = require("node:assert/strict");
+const filters = new URLSearchParams("sort=fund&direction=desc");
+assert.equal(budgetSortState("budget", filters).sort, "fund");
+assert.equal(budgetSortState("budget", filters).direction, "desc");
+filters.set("sort", "unknown");
+assert.equal(budgetSortState("budget", filters).sort, "nextDate");
+const document = {createElement(){return {addEventListener(event,callback){this[event]=callback;}};}};
+const edits = [], entries = [];
+const openSinkingFund = plan => edits.push(["expense",plan]);
+const openExpectedIncome = plan => edits.push(["income",plan]);
+const openPlannedPayment = plan => edits.push(["payment",plan]);
+const createTransactionFromPlan = plan => entries.push(["transaction",plan]);
+const makePlannedPayment = plan => entries.push(["transfer",plan]);
+for (const kind of ["expense","income","payment"]) for (const active of [true,false]) {
+  const plan = {active,kind};
+  const actions = {append(...buttons){this.buttons = buttons;}};
+  appendBudgetPlanActions({insertCell:()=>actions}, plan, kind);
+  assert.deepEqual(actions.buttons.map(button=>button.textContent), [kind==="payment" ? "+ Transfer" : "+ Transaction", "Edit"]);
+  const [create,edit] = actions.buttons;
+  assert.equal(create.disabled, !active);
+  assert.equal(create.className,"positiveAction");
+  assert.equal(actions.className,kind==="expense" ? "rowActions" : undefined);
+  edit.click();
+  assert.deepEqual(edits.pop(),[kind,plan]);
+  if (active) {
+    create.click();
+    assert.deepEqual(entries.pop(),[kind==="payment" ? "transfer" : "transaction",plan]);
+  }
+}
+""")
 
     def testSimulatorSummaryLabelOrderAndSignedValues(self):
         source = (projectRoot / "index.html").read_text(encoding="utf-8")
         summary = source.split('class="summaryTable simulatorSummary"', 1)[1].split("</dl>", 1)[0]
         self.assertEqual(
             [html.unescape(label) for label in re.findall(r"<dt>(.*?)</dt>", summary)],
-            ["Starting Cash", "Planned Income", "Planned Spending & Buffer", "Transfers & Payments", "Unallocated Money"],
+            ["Starting Cash", "Planned Income", "Planned Spending & Buffer", "Transfers & Payments", "Savings Goals", "Unallocated Money"],
         )
         self.assertEqual(re.findall(r'<dd id="(.*?)"', summary), [
-            "simulatorStartingCash", "simulatorIncomeTotal", "simulatorSpendingTotal", "simulatorTransferTotal", "simulatorUnallocated",
+            "simulatorStartingCash", "simulatorIncomeTotal", "simulatorSpendingTotal", "simulatorTransferTotal", "simulatorSavingsGoalsTotal", "simulatorUnallocated",
         ])
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
-        javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
-        renderFunction = "function renderSimulatorResults()" + javascript.split(
-            "function renderSimulatorResults()", 1
-        )[1].split("function openSimulatorPlanDialog", 1)[0]
+        renderFunction = appScript("function renderSimulatorResults()", "function openSimulatorPlanDialog")
         harness = r'''
 const assert = require("node:assert/strict");
 const controls = {};
@@ -555,23 +577,35 @@ function dollars(cents){return `$${(cents/100).toFixed(2)}`;}
 const simulator = {plan:{results:[],totals:{startingCashCents:9000,plannedIncomeCents:0,plannedSpendingCents:0,transfersPaymentsCents:0,unallocatedMoneyCents:9000}}};
 for (const transferCents of [0, -5000, 5000]) {
  simulator.plan.totals.transfersPaymentsCents=transferCents;
- simulator.plan.totals.unallocatedMoneyCents=9000-transferCents;
+ simulator.plan.totals.savingsGoalsCents=2000;
+ simulator.plan.totals.unallocatedMoneyCents=7000-transferCents;
  renderSimulatorResults();
+ assert.equal(controls["#simulatorSavingsGoalsTotal"].textContent,dollars(2000));
  assert.equal(controls["#simulatorTransferTotal"].textContent,dollars(transferCents));
- assert.equal(controls["#simulatorUnallocated"].textContent,dollars(9000-transferCents));
+ assert.equal(controls["#simulatorUnallocated"].textContent,dollars(7000-transferCents));
+}
+const cells = [];
+controls["#simulatorResultRows"].insertRow = () => ({
+ classList:{add(){}}, insertCell(){const cell={append(...parts){this.textContent=parts.join("");}};cells.push(cell);return cell;}
+});
+function friendlyAccountBalance(account,cents){return cents;}
+function statusBadge(status){return status;}
+simulator.plan.results = ["cash", "credit"].map(accountClass => ({
+ accountClass, active:true, name:"Example", projectedBalanceCents:5000, bufferCents:1200, minimumStatus:"Low"
+}));
+for (const exclude of [true, false]) {
+ cells.length=0;
+ controls["#excludeBufferFromProjectedBalances"].checked=exclude;
+ renderSimulatorResults();
+ assert.match(cells[0].textContent,/Low/);
+ assert.equal(cells[1].textContent,exclude ? 3800 : 5000);
+ assert.equal(cells[3].textContent,5000);
 }
 '''
-        result = subprocess.run([nodePath, "-e", renderFunction + harness], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        runNode(renderFunction + harness)
 
     def testLegacyRollupErrorSuppressesOnlyCategoryFiguresAndRecovers(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
-        javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
-        renderFunction = "function renderDashboardCategories(dashboard)" + javascript.split(
-            "function renderDashboardCategories(dashboard)", 1
-        )[1].split("function renderDashboardAccountTotals", 1)[0]
+        renderFunction = appScript("function renderDashboardCategories(dashboard)", "function renderDashboardAccountTotals")
         harness = r'''
 const assert = require("node:assert/strict");
 const controls = {
@@ -593,15 +627,10 @@ assert.equal(controls["#categoryReportingError"].hidden,true);
 assert.equal(controls["#expenseCategoryTable"].hidden,false);
 assert.deepEqual(controls["#expenseCategoryRows"].children,["Child"]);
 '''
-        result = subprocess.run([nodePath, "-e", renderFunction + harness], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        runNode(renderFunction + harness)
 
     def testDashboardGroupedBreakdownsPreserveLabelsSignsAndZeros(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
-        javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
-        renderFunction = javascript[javascript.index("function renderDashboardAmountGroups("):javascript.index("function showDashboardBreakdown(")]
+        renderFunction = appScript("function renderDashboardAmountGroups(", "function showDashboardBreakdown(")
         harness = r'''
 const assert = require("node:assert/strict");
 const rows = [];
@@ -626,13 +655,9 @@ assert.equal(rows[0].cells[0].scope,"row");
 renderDashboardAmountGroups("#rows",groups,false,{...options,signed:false});
 assert.deepEqual(labels(),[["Checking","100"],["Expense","100"],["Active net zero","0"],["Unused","0"],["Hidden","0"],["Unused","0"]]);
 '''
-        result = subprocess.run([nodePath, "-e", renderFunction + harness], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        runNode(renderFunction + harness)
 
     def testThemeMetadataTracksPreferenceSystemAndStorageFallback(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
         javascript = (projectRoot / "theme.js").read_text(encoding="utf-8")
         harness = r'''
 const assert = require("node:assert/strict");
@@ -671,20 +696,11 @@ for(const legacy of [false,true]) {
  blocked.window.applyThemePreference("system");blocked.media.matches=false;blocked.media.change();assert.equal(blocked.meta.content,"#FFFFFF");
 }
 '''
-        result = subprocess.run([nodePath, "-e", "const themeSource=" + json.dumps(javascript) + ";\n" + harness], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        runNode("const themeSource=" + json.dumps(javascript) + ";\n" + harness)
 
     def testDashboardUsesBackendUtilizationStateAndLabel(self):
-        nodePath = os.environ.get("NODE_BINARY") or shutil.which("node") or shutil.which("nodejs")
-        if not nodePath:
-            self.skipTest("JavaScript runtime unavailable")
-        javascript = (projectRoot / "app.js").read_text(encoding="utf-8")
-        renderFunction = "function renderDashboardAccounts(dashboard)" + javascript.split(
-            "function renderDashboardAccounts(dashboard)", 1
-        )[1].split("function renderDashboardCategories", 1)[0]
-        badgeFunction = "function statusBadge(" + javascript.split(
-            "function statusBadge(", 1
-        )[1].split("function renderSimulatorResults", 1)[0]
+        renderFunction = appScript("function renderDashboardAccounts(dashboard)", "function renderDashboardCategories")
+        badgeFunction = appScript("function statusBadge(", "function renderSimulatorResults")
         harness = r'''
 const assert = require("node:assert/strict");
 function element(){return {children:[],attributes:{},replaceChildren(){this.children=[];},append(...children){this.children.push(...children);},setAttribute(name,value){this.attributes[name]=value;},getAttribute(name){return this.attributes[name];},insertRow(){const row=element();this.children.push(row);row.insertCell=()=>{const cell=element();row.children.push(cell);return cell;};return row;}};}
@@ -710,9 +726,8 @@ renderDashboardAccounts(dashboard);
 assert.equal(controls["#creditAccountRows"].children[0].children[0].children.length,0);
 assert.equal(controls["#totalCreditUtilizationRow"].hidden,true);
 '''
-        balanceFunction = javascript[javascript.index("function friendlyAccountBalance("):javascript.index("async function ledgerNotification(")]
-        result = subprocess.run([nodePath, "-e", badgeFunction + "\n" + balanceFunction + renderFunction + harness], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        balanceFunction = appFunction("friendlyAccountBalance")
+        runNode(badgeFunction + "\n" + balanceFunction + renderFunction + harness)
 
 
 if __name__ == "__main__":

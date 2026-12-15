@@ -2,6 +2,7 @@
 import tests
 from tests.test_support import RecoveryFixture
 import sqlite3
+from contextlib import closing
 import unittest
 
 from platformConfiguration import ConfigurationError, loadConfiguration
@@ -71,6 +72,6 @@ class RecoveryRouteTests(RecoveryFixture, unittest.TestCase):
         exported = self.root / "exported.db"
         exported.write_bytes(response.get_data())
         response.close()
-        with sqlite3.connect(exported) as connection:
+        with closing(sqlite3.connect(exported)) as connection:
             for table in ("recoveryEligibility", "passwordRecoveryLinks", "passwordRecoveryAttempts"):
                 self.assertEqual(0, connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
